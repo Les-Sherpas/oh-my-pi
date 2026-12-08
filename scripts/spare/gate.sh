@@ -13,4 +13,5 @@ bun test \
   packages/coding-agent/test/rpc-composer-prediction-e2e.test.ts \
   packages/coding-agent/test/composer-prediction-controller.test.ts \
   packages/coding-agent/test/rpc-wire \
-  packages/coding-agent/test/update-cli.test.ts
+  packages/coding-agent/test/update-cli.test.ts \
+  scripts/spare/spare.test.ts
