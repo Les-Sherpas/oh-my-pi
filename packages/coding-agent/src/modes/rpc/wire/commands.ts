@@ -437,6 +437,21 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		params: { text: "string", cursor: "number.integer", suggestion: "string", accepted: "boolean" },
 	},
 	{
+		name: "get_composer_prediction",
+		doc: "The composer's current next-prompt offer (alternatives, most likely first); null when none is ready. The first call opts the host in: omp requests offers (one extra billed request per completed turn, as in the TUI, subject to `composer.predictions`) and pushes them as `composer_prediction` frames only for hosts that called it, and revives the offer journaled for the open conversation.",
+		result: { choices: "string[] | null" },
+		unwrap: "choices",
+	},
+	{
+		name: "composer_prediction_shown",
+		doc: "Report that the host painted the current next-prompt offer (omp journals and counts it as shown).",
+	},
+	{
+		name: "composer_prediction_accepted",
+		doc: "Report that the host inserted alternative `rank` (0-based) of the current next-prompt offer into its draft.",
+		params: { rank: "number.integer" },
+	},
+	{
 		name: "btw",
 		doc: "Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running.",
 		params: {

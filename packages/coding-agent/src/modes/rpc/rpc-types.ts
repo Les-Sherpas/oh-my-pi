@@ -192,7 +192,12 @@ export type RpcCommand =
 	// Side questions (/btw); answers stream as `btw_delta` / `btw_record` frames
 	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean }
 	| { id?: string; type: "btw_cancel"; recordId?: string }
-	| { id?: string; type: "get_btw_history" };
+	| { id?: string; type: "get_btw_history" }
+
+	// Composer predictions (next-prompt offers); pushed as `composer_prediction` frames
+	| { id?: string; type: "get_composer_prediction" }
+	| { id?: string; type: "composer_prediction_shown" }
+	| { id?: string; type: "composer_prediction_accepted"; rank: number };
 
 // ============================================================================
 // RPC State
@@ -417,6 +422,8 @@ export interface RpcReadyFrame {
 	maxReassembledFrameBytes: number;
 	/** `bash` accepts `excludeFromContext`; older runtimes omit this capability. Require exactly `true`. */
 	supportsBashExcludeFromContext?: boolean;
+	/** `get_composer_prediction` and `composer_prediction` frames exist; older runtimes omit this capability. Require exactly `true`. */
+	supportsComposerPredictions?: boolean;
 }
 
 export interface RpcChunkFrame {
@@ -724,6 +731,17 @@ export type RpcResponse =
 			data: { records: readonly RpcBtwHistoryRecord[] };
 	  }
 
+	// Composer predictions
+	| {
+			id?: string;
+			type: "response";
+			command: "get_composer_prediction";
+			success: true;
+			data: { choices: readonly string[] | null };
+	  }
+	| { id?: string; type: "response"; command: "composer_prediction_shown"; success: true }
+	| { id?: string; type: "response"; command: "composer_prediction_accepted"; success: true }
+
 	// Error response (any command can fail); `code` is an optional machine-readable reason.
 	| { id?: string; type: "response"; command: string; success: false; error: string; code?: string };
 
@@ -750,6 +768,16 @@ export interface RpcBtwRecordFrame {
 	record: RpcBtwHistoryRecord;
 	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`. */
 	inject?: string;
+}
+
+// ============================================================================
+// Composer prediction frames (stdout)
+// ============================================================================
+
+/** The next-prompt offer changed; `choices` is `null` when the offer was retired. */
+export interface RpcComposerPredictionFrame {
+	type: "composer_prediction";
+	choices: string[] | null;
 }
 
 // ============================================================================

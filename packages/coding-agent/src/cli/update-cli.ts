@@ -43,6 +43,7 @@ import {
 	fetchBuild,
 	type UpdateChannel,
 } from "./build-service";
+import { FORK_TAP_FORMULA, IS_FORK } from "../fork";
 import { isSourceCheckout, managedInstallName } from "./managed-install";
 import {
 	DEFAULT_NPM_REGISTRY,
@@ -2430,6 +2431,11 @@ async function runManagedUpdate(
  * fails, or when another update holds the install lock.
  */
 export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutcome> {
+	if (IS_FORK) {
+		const reason = `omp ${VERSION} is the spare-cycles fork; update it with \`brew upgrade ${FORK_TAP_FORMULA}\`.`;
+		console.log(chalk.yellow(reason));
+		return { kind: "unsupported", reason };
+	}
 	const ompPath = resolveOmpPath();
 	const manager = ompPath ? await managedInstallName(ompPath) : undefined;
 	if (manager) {

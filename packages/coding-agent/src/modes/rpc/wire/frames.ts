@@ -19,6 +19,10 @@ export const frameDefs = {
 				"boolean",
 				"`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.",
 			),
+			"supportsComposerPredictions?": doc(
+				"boolean",
+				"`get_composer_prediction` and `composer_prediction` frames exist; require exactly true before offering next-prompt predictions.",
+			),
 		},
 		"First frame after startup; transport fields are absent on servers without protocol v2.",
 	),
@@ -137,6 +141,10 @@ export const frameDefs = {
 			),
 		},
 		"Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins.",
+	),
+	ComposerPredictionEvent: doc(
+		{ type: "'composer_prediction'", choices: "string[] | null" },
+		"The composer's next-prompt offer changed: alternatives (most likely first, one unless `composer.predictionAlternatives`) after a completed turn, or null when retired (typing past it, a new turn, a session change, predictions turned off). Show it over an empty draft or a prefix of the offered text; Tab or Right inserts it without sending.",
 	),
 	CommandOutputEvent: doc({ type: "'command_output'", text: "string" }, "Output of a builtin slash command."),
 	SessionInfoUpdateEvent: doc(

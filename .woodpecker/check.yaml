@@ -1,0 +1,14 @@
+# The fork's merge gate (scripts/spare/gate.sh) on every pull request and on spare-cycles. See FORK.md.
+when:
+  - event: pull_request
+  - event: push
+    branch: spare-cycles
+  - event: manual
+
+steps:
+  - name: gate
+    image: oven/bun:1.4.4
+    commands:
+      - apt-get update -qq && apt-get install -y -qq git ca-certificates >/dev/null
+      - bun install --frozen-lockfile
+      - bash scripts/spare/gate.sh

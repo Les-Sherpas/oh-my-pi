@@ -50,7 +50,8 @@ The initial ready frame uses protocol v1 and advertises the opt-in lossless tran
 	"supportedProtocolVersions": [1, 2],
 	"maxFrameBytes": 1048576,
 	"maxReassembledFrameBytes": 67108864,
-	"supportsBashExcludeFromContext": true
+	"supportsBashExcludeFromContext": true,
+	"supportsComposerPredictions": true
 }
 ```
 
@@ -97,6 +98,7 @@ Clients MUST keep reading stdout, including after closing stdin. Normal EOF and 
 10.   Session quiescence (`{ type: "session_settled" }`); see [Yield vs settled](#yield-vs-settled)
 11.   Subagent frames (`subagent_lifecycle`, `subagent_progress`, `subagent_event`), gated by `set_subagent_subscription`
 12.   Side-question frames (`btw_delta`, `btw_record`); see [Side questions](#side-questions-btw)
+    Composer-prediction frames (`composer_prediction`); see [Composer predictions](#composer-predictions-next-prompt-offers)
 13.   Builtin slash-command side channels (`command_output`, `session_info_update`, `config_update`)
 14.   Transport overflow notifications (`rpc_frame_error`), when an event cannot fit within the transport limits
 15.   Live voice frames (`live_phase`, `live_levels`, `live_transcript`, `live_end`); see [Live Voice Sub-Protocol](#live-voice-sub-protocol)
@@ -335,6 +337,14 @@ they typed past it. Feedback tunes the engine's learned state.
 - `{ id?, type: "get_btw_history" }` → `data: { records: BtwHistoryRecord[] }`
 
 See [Side questions (`/btw`)](#side-questions-btw).
+
+### Composer predictions
+
+- `{ id?, type: "get_composer_prediction" }` → `data: { choices: string[] | null }`
+- `{ id?, type: "composer_prediction_shown" }`
+- `{ id?, type: "composer_prediction_accepted", rank: number }`
+
+See [Composer predictions (next-prompt offers)](#composer-predictions-next-prompt-offers).
 
 ## Response Schema
 
@@ -1291,6 +1301,48 @@ shutdown the process exits anyway and reports the loss as another such notice.
 If the retry finds the topic deleted or rewritten on disk (for example by
 another process), it can never succeed: the answer is reported lost as another
 such notice and dropped, and the `btw` or session change proceeds.
+
+### Composer predictions (next-prompt offers)
+
+The terminal composer's ghost text of the user's likely next message (setting `composer.predictions`, default on;
+`composer.predictionAlternatives` asks for up to four). RPC hosts get the same offers from the same code: after a
+turn completes, omp runs one ephemeral side turn on the session's model and context and parses its reply. The offer
+is journaled in the session like the TUI's, so the TUI and RPC hosts see the same ones after a resume.
+
+Each offer is one extra billed request per completed turn (counted in `/stats`), so omp asks for none until the
+host's first `get_composer_prediction`; a host that never calls it pays nothing. The first call also revives the offer
+journaled for the open conversation. `composer.predictions: false` turns offers off for every host.
+
+Hosts SHOULD check `ready.supportsComposerPredictions === true` before calling `get_composer_prediction`; runtimes without the feature omit it and reject the command.
+
+```jsonc
+{ "id": "req_1", "type": "get_composer_prediction" }
+{ "id": "req_1", "type": "response", "command": "get_composer_prediction", "success": true, "data": { "choices": null } }
+// … a turn completes …
+{ "type": "composer_prediction", "choices": ["run the tests", "show the diff"] }
+{ "type": "composer_prediction_shown" }                      // host painted it
+{ "type": "composer_prediction_accepted", "rank": 0 }         // host inserted choices[0]
+// … the user sends, a turn starts …
+{ "type": "composer_prediction", "choices": null }
+```
+
+`composer_prediction` frames carry the whole offer: `choices` (most likely first; one entry unless alternatives are
+on), or `null` when it was retired (a turn or compaction started, the session changed, the setting was turned off). omp
+cannot see the draft, so the host renders the offer exactly as the TUI composer does:
+
+- The ghost text is the rest of the first choice that the draft is a strict prefix of (an empty draft: the first choice),
+  shown only for a single-line draft with the caret at its end and no other completion open. Typing anything that is not
+  a prefix of a choice hides it; there is no dismiss key.
+- Tab or Right inserts the ghost's rest into the draft without sending; Enter is never affected.
+- With several choices, Tab over a draft equal to one of them lists all choices (that one selected); picking one
+  replaces the draft. Right only inserts.
+
+Report `composer_prediction_shown` once a frame has painted the ghost, and `composer_prediction_accepted` with the
+inserted choice's 0-based `rank` on every insert or pick, so omp's journal and metrics match the TUI's; both are ignored
+when no offer is current. `get_composer_prediction` reads the current offer (for example after a reconnect).
+
+Nothing is offered after an aborted or failed turn, while an auto-retry is pending, or while the session is
+streaming or compacting.
 
 ## Prompt/Queue Concurrency and Ordering
 
