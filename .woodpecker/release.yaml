@@ -1,7 +1,8 @@
 # Builds every formula binary of a fork release and publishes it to the Les-Sherpas tap when its tag
-# (v<upstream>-spare.<n>, on spare-cycles) is pushed. Runs on the Mac agent: darwin binaries must be ad-hoc signed on
-# macOS, and bun cross-compiles the linux ones there. Needs the repository secret homebrew_tap_token (contents
-# read-write on Les-Sherpas/homebrew-tap). See FORK.md.
+# (v<upstream>-spare.<n>) is pushed. Runs on the Mac agent: darwin binaries must be ad-hoc signed on macOS, and bun
+# cross-compiles the linux ones there. Needs the repository secret homebrew_tap_token: a fine-grained PAT scoped to
+# Les-Sherpas/homebrew-tap only (contents read-write), exposed to the publish step alone; the build steps never see it.
+# See FORK.md.
 labels:
   backend: local
   platform: darwin/arm64
@@ -11,15 +12,37 @@ when:
     ref: refs/tags/v*-spare.*
 
 steps:
-  - name: release
+  # A tag on a commit outside spare-cycles must never publish.
+  - name: on-branch
+    image: local
+    commands:
+      - bash scripts/spare/check-tag.sh "$CI_COMMIT_SHA"
+
+  - name: bun
+    image: local
+    environment:
+      BUN_VERSION: "1.4.4"
+      BUN_DARWIN_AARCH64_SHA256: c240d7f0ccb90c263a849fcdb09b7ee62630d921348ed6aafda86b9d577bc510
+    commands:
+      - mkdir -p "$CI_WORKSPACE/.ci/bun/bin"
+      - curl -fsSLo "$CI_WORKSPACE/.ci/bun.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-darwin-aarch64.zip"
+      - echo "$BUN_DARWIN_AARCH64_SHA256  $CI_WORKSPACE/.ci/bun.zip" | shasum -a 256 -c -
+      - unzip -oj "$CI_WORKSPACE/.ci/bun.zip" -d "$CI_WORKSPACE/.ci/bun/bin"
+
+  - name: build
+    image: local
+    commands:
+      - export PATH="$CI_WORKSPACE/.ci/bun/bin:$PATH"
+      - test "$(bun --version)" = "1.4.4"
+      - bun install --frozen-lockfile
+      - bash scripts/spare/gate.sh
+      - bun scripts/spare/build-release.ts "$CI_COMMIT_TAG"
+
+  - name: publish
     image: local
     environment:
       HOMEBREW_TAP_TOKEN:
         from_secret: homebrew_tap_token
     commands:
-      - export BUN_INSTALL="$CI_WORKSPACE/.ci/bun" PATH="$CI_WORKSPACE/.ci/bun/bin:$PATH"
-      - curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.4" >/dev/null
-      - bun install --frozen-lockfile
-      - bash scripts/spare/gate.sh
-      - bun scripts/spare/build-release.ts "$CI_COMMIT_TAG"
+      - export PATH="$CI_WORKSPACE/.ci/bun/bin:$PATH"
       - bun scripts/spare/publish-tap.ts "$CI_COMMIT_TAG"

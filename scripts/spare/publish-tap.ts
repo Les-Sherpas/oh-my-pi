@@ -11,6 +11,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import { tapGithub } from "./tap-github";
 import { FORMULA_TARGETS, parseForkVersion, REPO_ROOT } from "./version";
 
 const TAP_REPO = "Les-Sherpas/homebrew-tap";
@@ -46,17 +47,9 @@ if (dryRun) {
 
 const token = Bun.env.HOMEBREW_TAP_TOKEN;
 if (!token) throw new Error(`HOMEBREW_TAP_TOKEN is not set: it must push contents and releases to ${TAP_REPO}`);
-const headers = { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" };
+const github = tapGithub(token).request;
 
-async function github(url: string, init: RequestInit = {}): Promise<Response> {
-	const response = await fetch(url, { ...init, headers: { ...headers, ...init.headers } });
-	if (!response.ok && response.status !== 404) {
-		throw new Error(`${init.method ?? "GET"} ${url}: HTTP ${response.status} ${await response.text()}`);
-	}
-	return response;
-}
-
-let found = await github(`${API}/releases/tags/${releaseTag}`);
+let found = await github(`${API}/releases/tags/${releaseTag}`, {}, true);
 if (found.status === 404) {
 	found = await github(`${API}/releases`, {
 		method: "POST",
@@ -82,7 +75,7 @@ for (const target of FORMULA_TARGETS) {
 	console.log(`uploaded ${asset} to ${TAP_REPO}@${releaseTag}`);
 }
 
-const current = await github(`${API}/contents/Formula/omp.rb`);
+const current = await github(`${API}/contents/Formula/omp.rb`, {}, true);
 const previousSha = current.status === 404 ? undefined : ContentsFile.assert(await current.json()).sha;
 await github(`${API}/contents/Formula/omp.rb`, {
 	method: "PUT",
