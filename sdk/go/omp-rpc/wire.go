@@ -5218,6 +5218,8 @@ type ReadyEvent struct {
 	MaxReassembledFrameBytes  *int64  `json:"maxReassembledFrameBytes,omitempty"`
 	// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	SupportsBashExcludeFromContext *bool `json:"supportsBashExcludeFromContext,omitempty"`
+	// `get_composer_prediction` and `composer_prediction` frames exist; require exactly true before offering next-prompt predictions.
+	SupportsComposerPredictions *bool `json:"supportsComposerPredictions,omitempty"`
 }
 
 func (v *ReadyEvent) UnmarshalJSON(data []byte) error {
@@ -5233,6 +5235,7 @@ func (v *ReadyEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("maxFrameBytes", &out.MaxFrameBytes)
 	d.optional("maxReassembledFrameBytes", &out.MaxReassembledFrameBytes)
 	d.optional("supportsBashExcludeFromContext", &out.SupportsBashExcludeFromContext)
+	d.optional("supportsComposerPredictions", &out.SupportsComposerPredictions)
 	if d.err != nil {
 		return d.err
 	}
@@ -5940,6 +5943,32 @@ func (v *BtwRecordEvent) decodeFrom(raw map[string]json.RawMessage) error {
 func (v BtwRecordEvent) MarshalJSON() ([]byte, error) {
 	type plain BtwRecordEvent
 	return encodeObject(plain(v), `"type":"btw_record"`, nil)
+}
+
+// The composer's next-prompt offer changed: alternatives (most likely first, one unless `composer.predictionAlternatives`) after a completed turn, or null when retired (typing past it, a new turn, a session change, predictions turned off). Show it over an empty draft or a prefix of the offered text; Tab or Right inserts it without sending.
+type ComposerPredictionEvent struct {
+	Choices []string `json:"choices"`
+}
+
+func (v *ComposerPredictionEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ComposerPredictionEvent", v.decodeFrom)
+}
+
+func (v *ComposerPredictionEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ComposerPredictionEvent
+	d := fieldDecoder{raw: raw, owner: "ComposerPredictionEvent"}
+	d.constant("type", "composer_prediction")
+	d.nullable("choices", &out.Choices)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v ComposerPredictionEvent) MarshalJSON() ([]byte, error) {
+	type plain ComposerPredictionEvent
+	return encodeObject(plain(v), `"type":"composer_prediction"`, nil)
 }
 
 // Output of a builtin slash command.
@@ -7369,6 +7398,7 @@ func (DictationTranscriptEvent) isRpcNotification()     {}
 func (DictationEndEvent) isRpcNotification()            {}
 func (BtwDeltaEvent) isRpcNotification()                {}
 func (BtwRecordEvent) isRpcNotification()               {}
+func (ComposerPredictionEvent) isRpcNotification()      {}
 func (CommandOutputEvent) isRpcNotification()           {}
 func (SessionInfoUpdateEvent) isRpcNotification()       {}
 func (ConfigUpdateEvent) isRpcNotification()            {}
@@ -7458,6 +7488,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[BtwDeltaEvent](raw)
 	case "btw_record":
 		value, err = decodeVariant[BtwRecordEvent](raw)
+	case "composer_prediction":
+		value, err = decodeVariant[ComposerPredictionEvent](raw)
 	case "command_output":
 		value, err = decodeVariant[CommandOutputEvent](raw)
 	case "session_info_update":
@@ -7580,6 +7612,7 @@ func (DictationTranscriptEvent) isRpcServerFrame()     {}
 func (DictationEndEvent) isRpcServerFrame()            {}
 func (BtwDeltaEvent) isRpcServerFrame()                {}
 func (BtwRecordEvent) isRpcServerFrame()               {}
+func (ComposerPredictionEvent) isRpcServerFrame()      {}
 func (CommandOutputEvent) isRpcServerFrame()           {}
 func (SessionInfoUpdateEvent) isRpcServerFrame()       {}
 func (ConfigUpdateEvent) isRpcServerFrame()            {}
@@ -7679,6 +7712,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[BtwDeltaEvent](raw)
 	case "btw_record":
 		value, err = decodeVariant[BtwRecordEvent](raw)
+	case "composer_prediction":
+		value, err = decodeVariant[ComposerPredictionEvent](raw)
 	case "command_output":
 		value, err = decodeVariant[CommandOutputEvent](raw)
 	case "session_info_update":
@@ -8338,6 +8373,25 @@ func (v *PredictWordResult) decodeFrom(raw map[string]json.RawMessage) error {
 	var out PredictWordResult
 	d := fieldDecoder{raw: raw, owner: "PredictWordResult"}
 	d.nullable("suffix", &out.Suffix)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type GetComposerPredictionResult struct {
+	Choices []string `json:"choices"`
+}
+
+func (v *GetComposerPredictionResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetComposerPredictionResult", v.decodeFrom)
+}
+
+func (v *GetComposerPredictionResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetComposerPredictionResult
+	d := fieldDecoder{raw: raw, owner: "GetComposerPredictionResult"}
+	d.nullable("choices", &out.Choices)
 	if d.err != nil {
 		return d.err
 	}
@@ -9194,6 +9248,28 @@ type PredictWordFeedbackCommand struct {
 // PredictWordFeedback sends "predict_word_feedback": Report a shown suggestion as accepted or typed past.
 func (c Commands) PredictWordFeedback(ctx context.Context, p PredictWordFeedbackCommand) error {
 	return c.call(ctx, "predict_word_feedback", p, 0, nil)
+}
+
+// GetComposerPrediction sends "get_composer_prediction": The composer's current next-prompt offer (alternatives, most likely first); null when none is ready. The first call opts the host in: omp requests offers (one extra billed request per completed turn, as in the TUI, subject to `composer.predictions`) and pushes them as `composer_prediction` frames only for hosts that called it, and revives the offer journaled for the open conversation.
+func (c Commands) GetComposerPrediction(ctx context.Context) ([]string, error) {
+	var out GetComposerPredictionResult
+	err := c.call(ctx, "get_composer_prediction", nil, 0, &out)
+	return out.Choices, err
+}
+
+// ComposerPredictionShown sends "composer_prediction_shown": Report that the host painted the current next-prompt offer (omp journals and counts it as shown).
+func (c Commands) ComposerPredictionShown(ctx context.Context) error {
+	return c.call(ctx, "composer_prediction_shown", nil, 0, nil)
+}
+
+// ComposerPredictionAcceptedCommand holds the parameters of "composer_prediction_accepted".
+type ComposerPredictionAcceptedCommand struct {
+	Rank int64 `json:"rank"`
+}
+
+// ComposerPredictionAccepted sends "composer_prediction_accepted": Report that the host inserted alternative `rank` (0-based) of the current next-prompt offer into its draft.
+func (c Commands) ComposerPredictionAccepted(ctx context.Context, p ComposerPredictionAcceptedCommand) error {
+	return c.call(ctx, "composer_prediction_accepted", p, 0, nil)
 }
 
 // BtwCommand holds the parameters of "btw".

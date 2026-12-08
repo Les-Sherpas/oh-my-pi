@@ -837,6 +837,39 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_composer_prediction",
+				"doc": "The composer's current next-prompt offer (alternatives, most likely first); null when none is ready. The first call opts the host in: omp requests offers (one extra billed request per completed turn, as in the TUI, subject to `composer.predictions`) and pushes them as `composer_prediction` frames only for hosts that called it, and revives the offer journaled for the open conversation.",
+				"params": null,
+				"result": "GetComposerPredictionResult",
+				"nullable": false,
+				"unwrap": "choices",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "composer_prediction_shown",
+				"doc": "Report that the host painted the current next-prompt offer (omp journals and counts it as shown).",
+				"params": null,
+				"result": null,
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "composer_prediction_accepted",
+				"doc": "Report that the host inserted alternative `rank` (0-based) of the current next-prompt offer into its draft.",
+				"params": "ComposerPredictionAcceptedParams",
+				"result": null,
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "btw",
 				"doc": "Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running.",
 				"params": "BtwParams",
@@ -5048,6 +5081,10 @@
 				"supportsBashExcludeFromContext": {
 					"type": "boolean",
 					"description": "`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."
+				},
+				"supportsComposerPredictions": {
+					"type": "boolean",
+					"description": "`get_composer_prediction` and `composer_prediction` frames exist; require exactly true before offering next-prompt predictions."
 				}
 			},
 			"required": [
@@ -5536,6 +5573,32 @@
 				"record"
 			],
 			"description": "Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins."
+		},
+		"ComposerPredictionEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "composer_prediction"
+				},
+				"choices": {
+					"anyOf": [
+						{
+							"type": "array",
+							"items": {
+								"type": "string"
+							}
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"type",
+				"choices"
+			],
+			"description": "The composer's next-prompt offer changed: alternatives (most likely first, one unless `composer.predictionAlternatives`) after a completed turn, or null when retired (typing past it, a new turn, a session change, predictions turned off). Show it over an empty draft or a prefix of the offered text; Tab or Right inserts it without sending."
 		},
 		"CommandOutputEvent": {
 			"type": "object",
@@ -6685,6 +6748,9 @@
 					"$ref": "#/$defs/BtwRecordEvent"
 				},
 				{
+					"$ref": "#/$defs/ComposerPredictionEvent"
+				},
+				{
 					"$ref": "#/$defs/CommandOutputEvent"
 				},
 				{
@@ -7811,6 +7877,38 @@
 				"cursor",
 				"suggestion",
 				"accepted"
+			]
+		},
+		"GetComposerPredictionResult": {
+			"type": "object",
+			"properties": {
+				"choices": {
+					"anyOf": [
+						{
+							"type": "array",
+							"items": {
+								"type": "string"
+							}
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"choices"
+			]
+		},
+		"ComposerPredictionAcceptedParams": {
+			"type": "object",
+			"properties": {
+				"rank": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"rank"
 			]
 		},
 		"BtwParams": {

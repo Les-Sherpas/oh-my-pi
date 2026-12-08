@@ -1454,6 +1454,8 @@ class ReadyEvent:
     max_reassembled_frame_bytes: int | None = None
     supports_bash_exclude_from_context: bool | None = None
     """`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."""
+    supports_composer_predictions: bool | None = None
+    """`get_composer_prediction` and `composer_prediction` frames exist; require exactly true before offering next-prompt predictions."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1628,6 +1630,13 @@ class BtwRecordEvent:
     record: BtwHistoryRecord
     inject: str | None = None
     """Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ComposerPredictionEvent:
+    """The composer's next-prompt offer changed: alternatives (most likely first, one unless `composer.predictionAlternatives`) after a completed turn, or null when retired (typing past it, a new turn, a session change, predictions turned off). Show it over an empty draft or a prefix of the offered text; Tab or Right inserts it without sending."""
+    type: Literal["composer_prediction"] = "composer_prediction"
+    choices: tuple[str, ...] | None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1951,7 +1960,7 @@ RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | Tu
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
-RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
+RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
 """Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`."""
 
 
@@ -3098,6 +3107,7 @@ def parse_ready_event(value: object, path: str = "ReadyEvent") -> ReadyEvent:
         max_frame_bytes=optional(payload, "maxFrameBytes", decode_int, path),
         max_reassembled_frame_bytes=optional(payload, "maxReassembledFrameBytes", decode_int, path),
         supports_bash_exclude_from_context=optional(payload, "supportsBashExcludeFromContext", decode_bool, path),
+        supports_composer_predictions=optional(payload, "supportsComposerPredictions", decode_bool, path),
     )
 
 
@@ -3291,6 +3301,14 @@ def parse_btw_record_event(value: object, path: str = "BtwRecordEvent") -> BtwRe
     return BtwRecordEvent(
         record=required(payload, "record", parse_btw_history_record, path),
         inject=optional(payload, "inject", decode_str, path),
+    )
+
+
+def parse_composer_prediction_event(value: object, path: str = "ComposerPredictionEvent") -> ComposerPredictionEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["composer_prediction"]]', literal(frozenset({"composer_prediction"}))), path)
+    return ComposerPredictionEvent(
+        choices=required(payload, "choices", nullable(array(decode_str)), path),
     )
 
 
@@ -3703,6 +3721,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "dictation_end": parse_dictation_end_event,
         "btw_delta": parse_btw_delta_event,
         "btw_record": parse_btw_record_event,
+        "composer_prediction": parse_composer_prediction_event,
         "command_output": parse_command_output_event,
         "session_info_update": parse_session_info_update_event,
         "config_update": parse_config_update_event,
@@ -4216,6 +4235,22 @@ class WireClient:
         params["accepted"] = accepted
         self._command("predict_word_feedback", params)
 
+    def get_composer_prediction(self) -> tuple[str, ...] | None:
+        """The composer's current next-prompt offer (alternatives, most likely first); null when none is ready. The first call opts the host in: omp requests offers (one extra billed request per completed turn, as in the TUI, subject to `composer.predictions`) and pushes them as `composer_prediction` frames only for hosts that called it, and revives the offer journaled for the open conversation."""
+        params: dict[str, object] = {}
+        return required(expect_object(self._command("get_composer_prediction", params), "get_composer_prediction"), "choices", nullable(array(decode_str)), "get_composer_prediction")
+
+    def composer_prediction_shown(self) -> None:
+        """Report that the host painted the current next-prompt offer (omp journals and counts it as shown)."""
+        params: dict[str, object] = {}
+        self._command("composer_prediction_shown", params)
+
+    def composer_prediction_accepted(self, rank: int) -> None:
+        """Report that the host inserted alternative `rank` (0-based) of the current next-prompt offer into its draft."""
+        params: dict[str, object] = {}
+        params["rank"] = rank
+        self._command("composer_prediction_accepted", params)
+
     def btw(self, question: str, *, record_id: str | None = None, inject: bool | None = None) -> BtwHistoryRecord:
         """Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running."""
         params: dict[str, object] = {}
@@ -4309,6 +4344,10 @@ class WireClient:
     def on_btw_record(self, listener: Callable[[BtwRecordEvent], None]) -> Callable[[], None]:
         """Subscribe to `btw_record`: Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins."""
         return self._listen("btw_record", listener)
+
+    def on_composer_prediction(self, listener: Callable[[ComposerPredictionEvent], None]) -> Callable[[], None]:
+        """Subscribe to `composer_prediction`: The composer's next-prompt offer changed: alternatives (most likely first, one unless `composer.predictionAlternatives`) after a completed turn, or null when retired (typing past it, a new turn, a session change, predictions turned off). Show it over an empty draft or a prefix of the offered text; Tab or Right inserts it without sending."""
+        return self._listen("composer_prediction", listener)
 
     def on_command_output(self, listener: Callable[[CommandOutputEvent], None]) -> Callable[[], None]:
         """Subscribe to `command_output`: Output of a builtin slash command."""
@@ -4534,6 +4573,7 @@ __all__ = [
     "CommandOutputEvent",
     "CompactionResult",
     "CompactionSummaryMessage",
+    "ComposerPredictionEvent",
     "ConfigUpdateEvent",
     "ConfigWarningsChangedEvent",
     "ConfiguredThinkingLevel",
@@ -4744,6 +4784,7 @@ __all__ = [
     "parse_command_output_event",
     "parse_compaction_result",
     "parse_compaction_summary_message",
+    "parse_composer_prediction_event",
     "parse_config_update_event",
     "parse_config_warnings_changed_event",
     "parse_confirm_ui_request",

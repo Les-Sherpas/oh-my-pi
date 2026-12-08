@@ -4501,6 +4501,9 @@ pub struct ReadyEvent {
 	/// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	#[serde(rename = "supportsBashExcludeFromContext", default, skip_serializing_if = "Option::is_none")]
 	pub supports_bash_exclude_from_context: Option<bool>,
+	/// `get_composer_prediction` and `composer_prediction` frames exist; require exactly true before offering next-prompt predictions.
+	#[serde(rename = "supportsComposerPredictions", default, skip_serializing_if = "Option::is_none")]
+	pub supports_composer_predictions: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -4777,6 +4780,13 @@ pub struct BtwRecordEvent {
 	/// Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub inject: Option<String>,
+}
+
+/// The composer's next-prompt offer changed: alternatives (most likely first, one unless `composer.predictionAlternatives`) after a completed turn, or null when retired (typing past it, a new turn, a session change, predictions turned off). Show it over an empty draft or a prefix of the offered text; Tab or Right inserts it without sending.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComposerPredictionEvent {
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub choices: Option<Vec<String>>,
 }
 
 /// Output of a builtin slash command.
@@ -5501,6 +5511,8 @@ pub enum RpcNotification {
 	BtwDelta(BtwDeltaEvent),
 	/// Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins.
 	BtwRecord(BtwRecordEvent),
+	/// The composer's next-prompt offer changed: alternatives (most likely first, one unless `composer.predictionAlternatives`) after a completed turn, or null when retired (typing past it, a new turn, a session change, predictions turned off). Show it over an empty draft or a prefix of the offered text; Tab or Right inserts it without sending.
+	ComposerPrediction(ComposerPredictionEvent),
 	/// Output of a builtin slash command.
 	CommandOutput(CommandOutputEvent),
 	/// A builtin slash command changed the session title.
@@ -5537,6 +5549,7 @@ impl RpcNotification {
 			Some("dictation_end") => |value| serde_json::from_value(value).map(Self::DictationEnd),
 			Some("btw_delta") => |value| serde_json::from_value(value).map(Self::BtwDelta),
 			Some("btw_record") => |value| serde_json::from_value(value).map(Self::BtwRecord),
+			Some("composer_prediction") => |value| serde_json::from_value(value).map(Self::ComposerPrediction),
 			Some("command_output") => |value| serde_json::from_value(value).map(Self::CommandOutput),
 			Some("session_info_update") => |value| serde_json::from_value(value).map(Self::SessionInfoUpdate),
 			Some("config_update") => |value| serde_json::from_value(value).map(Self::ConfigUpdate),
@@ -5569,6 +5582,7 @@ impl Serialize for RpcNotification {
 			Self::DictationEnd(member) => serialize_tagged(member, &[("type", "dictation_end")], serializer),
 			Self::BtwDelta(member) => serialize_tagged(member, &[("type", "btw_delta")], serializer),
 			Self::BtwRecord(member) => serialize_tagged(member, &[("type", "btw_record")], serializer),
+			Self::ComposerPrediction(member) => serialize_tagged(member, &[("type", "composer_prediction")], serializer),
 			Self::CommandOutput(member) => serialize_tagged(member, &[("type", "command_output")], serializer),
 			Self::SessionInfoUpdate(member) => serialize_tagged(member, &[("type", "session_info_update")], serializer),
 			Self::ConfigUpdate(member) => serialize_tagged(member, &[("type", "config_update")], serializer),
@@ -5604,7 +5618,7 @@ impl RpcServerFrame {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
 			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
-			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
+			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "composer_prediction" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -6159,6 +6173,17 @@ pub struct PredictWordFeedbackParams {
 	pub cursor: i64,
 	pub suggestion: String,
 	pub accepted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetComposerPredictionResult {
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub choices: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComposerPredictionAcceptedParams {
+	pub rank: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7965,6 +7990,52 @@ pub struct PredictWordFeedbackCommand {
 
 impl Command for PredictWordFeedbackCommand {
 	const NAME: &'static str = "predict_word_feedback";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
+/// The composer's current next-prompt offer (alternatives, most likely first); null when none is ready. The first call opts the host in: omp requests offers (one extra billed request per completed turn, as in the TUI, subject to `composer.predictions`) and pushes them as `composer_prediction` frames only for hosts that called it, and revives the offer journaled for the open conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetComposerPredictionCommand {}
+
+impl Command for GetComposerPredictionCommand {
+	const NAME: &'static str = "get_composer_prediction";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = Option<Vec<String>>;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<GetComposerPredictionResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.choices)
+	}
+}
+
+/// Report that the host painted the current next-prompt offer (omp journals and counts it as shown).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ComposerPredictionShownCommand {}
+
+impl Command for ComposerPredictionShownCommand {
+	const NAME: &'static str = "composer_prediction_shown";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
+/// Report that the host inserted alternative `rank` (0-based) of the current next-prompt offer into its draft.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComposerPredictionAcceptedCommand {
+	pub rank: i64,
+}
+
+impl Command for ComposerPredictionAcceptedCommand {
+	const NAME: &'static str = "composer_prediction_accepted";
 	const TIMEOUT_MS: Option<u64> = None;
 	type Output = ();
 

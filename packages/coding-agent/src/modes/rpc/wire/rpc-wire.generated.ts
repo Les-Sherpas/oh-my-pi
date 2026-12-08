@@ -1233,6 +1233,8 @@ export interface ReadyEvent {
 	maxReassembledFrameBytes?: number;
 	/** `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands. */
 	supportsBashExcludeFromContext?: boolean;
+	/** `get_composer_prediction` and `composer_prediction` frames exist; require exactly true before offering next-prompt predictions. */
+	supportsComposerPredictions?: boolean;
 }
 
 export type PromptStatus = "completed" | "aborted" | "error";
@@ -1395,6 +1397,12 @@ export interface BtwRecordEvent {
 	record: BtwHistoryRecord;
 	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it. */
 	inject?: string;
+}
+
+/** The composer's next-prompt offer changed: alternatives (most likely first, one unless `composer.predictionAlternatives`) after a completed turn, or null when retired (typing past it, a new turn, a session change, predictions turned off). Show it over an empty draft or a prefix of the offered text; Tab or Right inserts it without sending. */
+export interface ComposerPredictionEvent {
+	type: "composer_prediction";
+	choices: string[] | null;
 }
 
 /** Output of a builtin slash command. */
@@ -1737,7 +1745,7 @@ export interface HostUriSchemeDefinition {
 }
 
 /** Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`. */
-export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent;
+export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent;
 
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;
@@ -2122,6 +2130,14 @@ export interface PredictWordFeedbackParams {
 	accepted: boolean;
 }
 
+export interface GetComposerPredictionResult {
+	choices: string[] | null;
+}
+
+export interface ComposerPredictionAcceptedParams {
+	rank: number;
+}
+
 export interface BtwParams {
 	question: string;
 	recordId?: string;
@@ -2222,6 +2238,9 @@ export interface RpcWireCommands {
 	logout: { params: LogoutParams; result: LogoutResult };
 	predict_word: { params: PredictWordParams; result: PredictWordResult };
 	predict_word_feedback: { params: PredictWordFeedbackParams; result: undefined };
+	get_composer_prediction: { params: undefined; result: GetComposerPredictionResult };
+	composer_prediction_shown: { params: undefined; result: undefined };
+	composer_prediction_accepted: { params: ComposerPredictionAcceptedParams; result: undefined };
 	btw: { params: BtwParams; result: BtwResult };
 	btw_cancel: { params: BtwCancelParams; result: BtwCancelResult };
 	get_btw_history: { params: undefined; result: GetBtwHistoryResult };

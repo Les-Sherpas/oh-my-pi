@@ -103,6 +103,7 @@ import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from 
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { RpcBtwController } from "./rpc-btw";
+import { RpcComposerPredictions } from "./rpc-composer-prediction";
 import { RpcGoalController } from "./rpc-goal";
 import { RpcPlanController } from "./rpc-plan";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
@@ -1766,6 +1767,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			maxFrameBytes: MAX_RPC_FRAME_BYTES,
 			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
 			supportsBashExcludeFromContext: true,
+			supportsComposerPredictions: true,
 		}),
 	);
 	const encodeFrames = (frame: object) => frameEncoder.encodeFrames(frame);
@@ -1796,6 +1798,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
 	const wordPredictor = new RpcWordPredictor();
 	const btw = new RpcBtwController(session, output);
+	const composerPredictions = new RpcComposerPredictions(session, output);
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
 	const goalController = new RpcGoalController(session, () => void settleWatcher.check());
 	// A scheduled or held goal turn will start a turn: every settle report treats it as busy,
@@ -2129,6 +2132,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		): Promise<T> =>
 			withSessionChange(async () => {
 				await stopDictationForSessionChange();
+				composerPredictions.beforeSessionChange();
 				await btw.close();
 				await goalController.beginSessionChange();
 				using runEnd = watchRunEnd(session);
@@ -2142,6 +2146,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					await goalController.endSessionChange({
 						detachedRun: detachesRun && (result ? !result.cancelled : runEnd.ended || !session.isStreaming),
 					});
+					composerPredictions.afterSessionChange();
 					// A reconcile this change queued behind a running one can outlast every handler's hold:
 					// hold settlement until it has run. Never awaited here, since an extension hook inside
 					// that running reconcile may be what started this change.
@@ -2181,6 +2186,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		goalController.observe(event);
 		promptResults.observe(event);
 		settleWatcher.observe(event);
+		composerPredictions.observe(event);
 	});
 	await goalController.reconcile();
 	await goalController.settled();
@@ -2206,6 +2212,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const disposeAndExit = async (): Promise<never> => {
 		try {
 			// The process ends regardless; report an unsaved side answer instead of skipping dispose.
+			composerPredictions.dispose();
 			await btw.close().catch(btwError => {
 				const message = toError(btwError).message;
 				logger.error(message);
@@ -2580,6 +2587,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				// Validation first: a refused change must not cancel the running side question.
 				await stopDictationForSessionChange();
+				composerPredictions.beforeSessionChange();
 				await btw.close();
 				await goalController.beginSessionChange();
 				using runEnd = watchRunEnd(session);
@@ -2600,6 +2608,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					await goalController.endSessionChange({
 						detachedRun: detaches && (result ? !result.data.cancelled : runEnd.ended || !session.isStreaming),
 					});
+					composerPredictions.afterSessionChange();
 					// Respond only once this change's reattach (and any queued ahead of it) has run.
 					await goalController.settled();
 				}
@@ -2627,6 +2636,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				// Held from the first await to the response, as a session change holds it.
 				const releaseSettle = settleWatcher.hold();
+				composerPredictions.beforeSessionChange();
 				try {
 					await btw.close();
 					// A goal continuation waiting to start is held until the navigation ends, then resumes (same session).
@@ -2665,6 +2675,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						editorText: result.editorText,
 					});
 				} finally {
+					composerPredictions.afterSessionChange();
 					releaseSettle();
 				}
 			}
@@ -2689,6 +2700,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const target = await findRpcOpenSessionTarget(session, command);
 				await stopDictationForSessionChange();
 				const fileBeforeOpen = session.sessionFile;
+				composerPredictions.beforeSessionChange();
 				await btw.close();
 				await goalController.beginSessionChange();
 				let result: RpcOpenSessionResult | undefined;
@@ -2697,6 +2709,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				} finally {
 					// Opening the session that is already open leaves a live run going (see below).
 					await goalController.endSessionChange({ detachedRun: session.sessionFile !== fileBeforeOpen });
+					composerPredictions.afterSessionChange();
 					// Respond only once this change's reattach (and any queued ahead of it) has run.
 					await goalController.settled();
 				}
@@ -3354,6 +3367,25 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "get_btw_history":
 				return success(id, "get_btw_history", { records: await btw.history() });
+
+			// =================================================================
+			// Composer predictions (next-prompt offers)
+			// =================================================================
+
+			case "get_composer_prediction":
+				return success(id, "get_composer_prediction", { choices: composerPredictions.get() });
+
+			case "composer_prediction_shown":
+				composerPredictions.shown();
+				return success(id, "composer_prediction_shown");
+
+			case "composer_prediction_accepted": {
+				if (!Number.isInteger(command.rank) || command.rank < 0) {
+					return error(id, "composer_prediction_accepted", "rank must be a non-negative integer");
+				}
+				composerPredictions.accepted(command.rank);
+				return success(id, "composer_prediction_accepted");
+			}
 
 			// =================================================================
 			// Word prediction

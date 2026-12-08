@@ -213,6 +213,7 @@ import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder, cfgModel
 import { cfgTaskAgentIdleTtlMs, cfgTaskMaxRecursionDepth } from "./task/settings";
 import { canSpawnAtDepth } from "./task/types";
 import { cfgSkillsIncludeSkills } from "./extensibility/settings";
+import { IS_FORK } from "./fork";
 import { cfgWorkspaceAdditionalDirectories } from "./session/context-settings";
 import { ensureTheme, getTerminalAppearance, initTheme, stopThemeWatcher } from "./ui/theme/service";
 
@@ -318,8 +319,8 @@ async function checkForNewVersion(currentVersion: string): Promise<string | unde
 		return;
 	}
 	try {
-		// Checkouts update through git and a manager (Tern) updates its own omp.
-		if (isSourceCheckout() || (await managedInstallName(process.execPath))) return;
+		// Checkouts update through git, a manager (Tern) updates its own omp, and Homebrew updates the fork's.
+		if (IS_FORK || isSourceCheckout() || (await managedInstallName(process.execPath))) return;
 		const channel = cfgUpdateChannel.get(settings);
 		// Naming the running version lets the build service prepare the patch `omp update` will use.
 		let version: string;

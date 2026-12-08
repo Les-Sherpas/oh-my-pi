@@ -1,0 +1,25 @@
+# Builds every formula binary of a fork release and publishes it to the Les-Sherpas tap when its tag
+# (v<upstream>-spare.<n>, on spare-cycles) is pushed. Runs on the Mac agent: darwin binaries must be ad-hoc signed on
+# macOS, and bun cross-compiles the linux ones there. Needs the repository secret homebrew_tap_token (contents
+# read-write on Les-Sherpas/homebrew-tap). See FORK.md.
+labels:
+  backend: local
+  platform: darwin/arm64
+
+when:
+  - event: tag
+    ref: refs/tags/v*-spare.*
+
+steps:
+  - name: release
+    image: local
+    environment:
+      HOMEBREW_TAP_TOKEN:
+        from_secret: homebrew_tap_token
+    commands:
+      - export BUN_INSTALL="$CI_WORKSPACE/.ci/bun" PATH="$CI_WORKSPACE/.ci/bun/bin:$PATH"
+      - curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.4" >/dev/null
+      - bun install --frozen-lockfile
+      - bash scripts/spare/gate.sh
+      - bun scripts/spare/build-release.ts "$CI_COMMIT_TAG"
+      - bun scripts/spare/publish-tap.ts "$CI_COMMIT_TAG"
