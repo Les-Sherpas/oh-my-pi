@@ -65,7 +65,10 @@ interface Prediction {
 	rank: number | undefined;
 }
 
-type PredictionContext = Pick<InteractiveModeContext, "settings" | "viewSession" | "focusedAgentId" | "composer">;
+/** What a prediction reads of its host: the TUI passes its composer, an RPC host (which owns the draft) an always-empty one. */
+export type PredictionContext = Pick<InteractiveModeContext, "settings" | "viewSession" | "focusedAgentId"> & {
+	composer: Pick<InteractiveModeContext["composer"], "text">;
+};
 
 /**
  * Composer predictions: once a turn completes, run an ephemeral side turn on

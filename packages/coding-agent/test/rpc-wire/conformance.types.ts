@@ -34,6 +34,7 @@ import type {
 	RpcBtwDeltaFrame,
 	RpcBtwHistoryRecord,
 	RpcBtwRecordFrame,
+	RpcComposerPredictionFrame,
 	RpcCommand,
 	RpcDictationEndFrame,
 	RpcDictationStateFrame,
@@ -228,6 +229,7 @@ export type Frames = Assert<
 		btwDelta: Outbound<RpcBtwDeltaFrame, Wire.BtwDeltaEvent>;
 		btwRecord: Outbound<RpcBtwRecordFrame, Wire.BtwRecordEvent>;
 		loopUpdated: Outbound<RpcLoopUpdatedFrame, Wire.LoopUpdatedEvent>;
+		composerPrediction: Outbound<RpcComposerPredictionFrame, Wire.ComposerPredictionEvent>;
 		hostToolCall: Outbound<RpcHostToolCallRequest, Wire.HostToolCallRequest>;
 		hostToolCancel: Outbound<RpcHostToolCancelRequest, Wire.HostToolCancelRequest>;
 		hostUriRequest: Outbound<RpcHostUriRequest, Wire.HostUriRequest>;

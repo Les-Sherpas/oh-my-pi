@@ -34,6 +34,7 @@ import type {
 	RpcBtwDeltaFrame,
 	RpcBtwHistoryRecord,
 	RpcBtwRecordFrame,
+	RpcComposerPredictionFrame,
 	RpcAvailableSlashCommand,
 	RpcCommand,
 	RpcDictationFrame,
@@ -300,6 +301,14 @@ function isRpcBtwRecordFrame(value: unknown): value is RpcBtwRecordFrame {
 	return isRecord(value) && value.type === "btw_record" && isRecord(value.record);
 }
 
+function isRpcComposerPredictionFrame(value: unknown): value is RpcComposerPredictionFrame {
+	return (
+		isRecord(value) &&
+		value.type === "composer_prediction" &&
+		(value.choices === null || (Array.isArray(value.choices) && value.choices.every(c => typeof c === "string")))
+	);
+}
+
 function isRpcHostToolCallRequest(value: unknown): value is RpcHostToolCallRequest {
 	if (!isRecord(value)) return false;
 	return (
@@ -366,6 +375,7 @@ export class RpcClient {
 	#btwDeltaListeners = new Set<(frame: RpcBtwDeltaFrame) => void>();
 	#btwRecordListeners = new Set<(record: RpcBtwHistoryRecord, inject?: string) => void>();
 	#loopUpdatedListeners = new Set<(loop: RpcLoopUpdatedFrame["loop"]) => void>();
+	#composerPredictionListeners = new Set<(choices: readonly string[] | null) => void>();
 	#promptResultListeners = new Set<RpcPromptResultListener>();
 	#sessionSettledListeners = new Set<RpcSessionSettledListener>();
 	#liveListeners = new Set<RpcLiveListener>();
@@ -381,6 +391,7 @@ export class RpcClient {
 	#requestId = 0;
 	#protocolVersion: RpcProtocolVersion = 1;
 	#supportsBashExcludeFromContext = false;
+	#supportsComposerPredictions = false;
 	#extensionUiListeners: Set<(req: RpcExtensionUIRequest) => void> = new Set();
 	#abortController = new AbortController();
 
@@ -407,6 +418,7 @@ export class RpcClient {
 		this.#abortController = new AbortController();
 		this.#protocolVersion = 1;
 		this.#supportsBashExcludeFromContext = false;
+		this.#supportsComposerPredictions = false;
 
 		const cliPath = this.options.cliPath ?? "dist/cli.js";
 		const args = ["--mode", "rpc"];
@@ -471,6 +483,7 @@ export class RpcClient {
 				if (!readySettled && isRecord(line) && line.type === "ready") {
 					protocolV2Supported = supportsRpcProtocolV2(line);
 					this.#supportsBashExcludeFromContext = line.supportsBashExcludeFromContext === true;
+					this.#supportsComposerPredictions = line.supportsComposerPredictions === true;
 					readySettled = true;
 					readyResolve();
 					continue;
@@ -703,6 +716,15 @@ export class RpcClient {
 	onBtwRecord(listener: (record: RpcBtwHistoryRecord, inject?: string) => void): () => void {
 		this.#btwRecordListeners.add(listener);
 		return () => this.#btwRecordListeners.delete(listener);
+	}
+
+	/**
+	 * Subscribe to `composer_prediction` frames: the next-prompt offer (alternatives, most likely first) after a
+	 * completed turn, or `null` once it is retired. Show it over an empty draft or a prefix of the offered text.
+	 */
+	onComposerPrediction(listener: (choices: readonly string[] | null) => void): () => void {
+		this.#composerPredictionListeners.add(listener);
+		return () => this.#composerPredictionListeners.delete(listener);
 	}
 
 	/** Subscribe to `prompt_result` frames: the terminal outcome of each prompt, correlated by request id. */
@@ -1261,6 +1283,27 @@ export class RpcClient {
 		return this.#getData<{ records: readonly RpcBtwHistoryRecord[] }>(response).records;
 	}
 
+	/** Whether the runtime's ready frame advertised composer predictions; older and stock runtimes do not. */
+	get supportsComposerPredictions(): boolean {
+		return this.#supportsComposerPredictions;
+	}
+
+	/** The current next-prompt offer, or `null` when none is ready; offers are also pushed via {@link onComposerPrediction}. */
+	async getComposerPrediction(): Promise<readonly string[] | null> {
+		const response = await this.#send({ type: "get_composer_prediction" });
+		return this.#getData<{ choices: readonly string[] | null }>(response).choices;
+	}
+
+	/** Report that the offer was painted, so omp journals it as shown. */
+	async composerPredictionShown(): Promise<void> {
+		this.#getData(await this.#send({ type: "composer_prediction_shown" }));
+	}
+
+	/** Report that alternative `rank` (0-based) of the offer was inserted into the draft. */
+	async composerPredictionAccepted(rank: number): Promise<void> {
+		this.#getData(await this.#send({ type: "composer_prediction_accepted", rank }));
+	}
+
 	/**
 	 * Summarize the session into a handoff document and compact it in place, or with `local` save a model-free brief
 	 * and leave the session unchanged.
@@ -1742,6 +1785,11 @@ export class RpcClient {
 
 		if (isRpcLoopUpdatedFrame(data)) {
 			for (const listener of this.#loopUpdatedListeners) listener(data.loop);
+			return;
+		}
+
+		if (isRpcComposerPredictionFrame(data)) {
+			for (const listener of this.#composerPredictionListeners) listener(data.choices);
 			return;
 		}
 

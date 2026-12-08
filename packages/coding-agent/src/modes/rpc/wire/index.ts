@@ -81,6 +81,7 @@ const notificationDefs = {
 			"DictationEndEvent",
 			"BtwDeltaEvent",
 			"BtwRecordEvent",
+			"ComposerPredictionEvent",
 			"CommandOutputEvent",
 			"SessionInfoUpdateEvent",
 			"ConfigUpdateEvent",

@@ -972,6 +972,9 @@
 - Pressing F5 (Alt+R) during an active request now aborts it and triggers an automatic retry.
 - Automatically named background jobs with single-word names now get a numeric suffix, such as `test-1`, so replies can mention them without turning ordinary words into job chips. Names such as `bun-test` are unchanged.
 - `ask` forms now appear in the transcript as the model writes them, including questions, options, and SVG images in Tern and image-capable terminals.
+### Added
+
+- RPC hosts can show the composer's next-prompt offers: `get_composer_prediction` opts a host in, the `composer_prediction` frame pushes each offer (and `null` when it is retired), and `composer_prediction_shown` / `composer_prediction_accepted` keep omp's journal and metrics as in the TUI
 
 ### Fixed
 

@@ -1,0 +1,48 @@
+require_relative "../lib/github_release_asset"
+
+# omp built from the spare-cycles fork (https://github.com/spare-cycles/oh-my-pi) of can1357/oh-my-pi, MIT licensed.
+# Written by scripts/spare/publish-tap.ts in the fork from scripts/spare/omp.rb.template: edit the template, not this.
+class Omp < Formula
+  desc "Coding agent with the IDE wired in (spare-cycles fork of oh-my-pi)"
+  homepage "https://github.com/spare-cycles/oh-my-pi"
+  version "{{VERSION}}"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "{{URL:darwin-arm64}}",
+          using: GitHubReleaseAssetDownloadStrategy
+      sha256 "{{SHA256:darwin-arm64}}"
+    end
+    on_intel do
+      url "{{URL:darwin-x64}}",
+          using: GitHubReleaseAssetDownloadStrategy
+      sha256 "{{SHA256:darwin-x64}}"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "{{URL:linux-arm64}}",
+          using: GitHubReleaseAssetDownloadStrategy
+      sha256 "{{SHA256:linux-arm64}}"
+    end
+    on_intel do
+      url "{{URL:linux-x64}}",
+          using: GitHubReleaseAssetDownloadStrategy
+      sha256 "{{SHA256:linux-x64}}"
+    end
+  end
+
+  def install
+    bin.install Dir["omp-*"].first => "omp"
+    (bin/"omp").chmod 0555
+    with_env(HOME: buildpath) do
+      generate_completions_from_executable(bin/"omp", "completions", shells: [:bash, :zsh, :fish])
+    end
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/omp --version")
+  end
+end
