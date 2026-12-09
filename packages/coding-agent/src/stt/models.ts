@@ -53,6 +53,8 @@ export interface SherpaSttModelSpec extends SttModelBase {
 	externalData: readonly string[];
 	/** Hub commit the files are fetched from (`main` when omitted); pinned files cache under `<repo>/<revision>`. */
 	revision?: string;
+	/** SHA-256 and exact size of every file fetched (`files` and `externalData`), checked before a download is kept. */
+	checksums?: Readonly<Record<string, { readonly sha256: string; readonly bytes: number }>>;
 	/** Longest waveform the graph accepts; longer audio decodes in consecutive windows of this length. */
 	maxInputSeconds?: number;
 }
@@ -114,6 +116,37 @@ export const STT_MODELS = [
 			tokens: "vocab.txt",
 		},
 		externalData: ["encoder-model.int8.onnx.data", "decoder.int8.onnx.data", "joiner.int8.onnx.data"],
+		revision: "fa588e9f87f1b9ad0ca2e2d8f7eaf84dc3803581",
+		checksums: {
+			"encoder-model.int8.onnx": {
+				sha256: "07ad77459bd3bb165c2c53e978ed1dfd64c6e129b18af2ec5ee38343be1d4451",
+				bytes: 955592,
+			},
+			"encoder-model.int8.onnx.data": {
+				sha256: "d2f8bfbb1fa399f207cde85aa3fabee0d67f6730cb31cbf31832c10de69f9c3c",
+				bytes: 745971712,
+			},
+			"decoder.int8.onnx": {
+				sha256: "0bd3e225124a8a90373e500f62516270fd85fdf42237aa569489b232d21cac08",
+				bytes: 4797,
+			},
+			"decoder.int8.onnx.data": {
+				sha256: "632c3cbf59d3e52d2f7f4dda3bf8e28c045f7a3bb3dbef0f44529ba63926efaa",
+				bytes: 47251456,
+			},
+			"joiner.int8.onnx": {
+				sha256: "c0e995b659ed5e15fc0c38408ee56cd9a03e6d3329f304c32b9d5017c8cdd381",
+				bytes: 2754,
+			},
+			"joiner.int8.onnx.data": {
+				sha256: "7473427ab99417fae8cf7025ba11507cb5dcc223194bae2f79064dde0936d0af",
+				bytes: 6564352,
+			},
+			"vocab.txt": {
+				sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+				bytes: 93939,
+			},
+		},
 		englishOnly: false,
 		label: "Fluid Speech Pro (SoTA)",
 		description:
