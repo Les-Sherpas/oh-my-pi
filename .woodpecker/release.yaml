@@ -3,8 +3,9 @@
 #
 # Runs in a Mac VM of the pool (`pool: vm`; sherpas-infrastructure, environments/aws/k3s/README.md, "The macOS agent"):
 # a fresh macOS VM deleted after the workflow, steps run as the unprivileged user `ci`, with no Homebrew, no gh and no
-# host state. darwin binaries must be ad-hoc signed on macOS, and bun cross-compiles the linux ones there. `size: large`
-# (7 cores, 10 GiB): the gate and four compiles.
+# host state. darwin binaries are signed with the fork's pinned identity (team G8B3Z5UKYV, scripts/spare/sign-darwin.ts:
+# an ad-hoc omp cannot open the credentials an earlier fork build sealed in the Keychain); bun cross-compiles the linux
+# ones there. `size: large` (7 cores, 10 GiB): the gate and four compiles.
 #
 # Triggers:
 #   tag      the release tag. Publishes.
@@ -18,6 +19,10 @@
 #                       `fetch` step does, with the token in a header that lives in that step's environment alone.
 #   homebrew_tap_token  event tag. A fine-grained PAT scoped to Les-Sherpas/homebrew-tap only (Contents read-write),
 #                       exposed to the publish step alone; the build steps never see either token.
+#   macos_signing_p12, macos_signing_p12_password
+#                       events tag, manual. The fork's codesigning identity (.p12, base64) and its password, exposed to the
+#                       `signing identity` step alone, which imports them into a throwaway keychain of the VM. Without
+#                       them build-release.ts fails before compiling: no ad-hoc darwin binary is ever built or published.
 #
 # Woodpecker substitutes every dollar-brace expression at compile time: shell expansions are written with two dollar signs.
 labels:
@@ -85,6 +90,16 @@ steps:
       - echo "$BUN_DARWIN_AARCH64_SHA256  $HOME/bun.zip" | shasum -a 256 -c -
       - unzip -oj "$HOME/bun.zip" -d "$HOME/bun/bin"
       - test "$("$HOME/bun/bin/bun" --version)" = "$BUN_VERSION"
+
+  - name: signing identity
+    image: bash
+    environment:
+      MACOS_SIGNING_P12:
+        from_secret: macos_signing_p12
+      MACOS_SIGNING_P12_PASSWORD:
+        from_secret: macos_signing_p12_password
+    commands:
+      - bash scripts/spare/import-signing-identity.sh
 
   - name: build
     image: bash

@@ -922,6 +922,9 @@
 - `omp size-bench` gives models that reason despite disabled reasoning enough room to answer and marks truncated non-answers as unscored.
 - Anthropic remote compaction preserves retained tool results in summaries when an extension adds messages through a `context` hook ([#22308](https://github.com/can1357/oh-my-pi/issues/22308)).
 - `edit.autoRepair` no longer overwrites concurrent saves. Auto-repair and magic edits also omit prompt and reply contents from `model_usage.completion` entries ([#22270](https://github.com/can1357/oh-my-pi/pull/22270) by [@asuffield](https://github.com/asuffield)).
+### Fixed
+
+- A login sealed for another omp build (stored by an omp signed by a different team) now reports "credential present but sealed for another omp build: log in again or use the signed build" on MCP connects, `/mcp test` and at startup, instead of a bare 401 or a missing login.
 
 ## [19.4.9] - 2026-12-08
 
@@ -972,6 +975,7 @@
 - Pressing F5 (Alt+R) during an active request now aborts it and triggers an automatic retry.
 - Automatically named background jobs with single-word names now get a numeric suffix, such as `test-1`, so replies can mention them without turning ordinary words into job chips. Names such as `bun-test` are unchanged.
 - `ask` forms now appear in the transcript as the model writes them, including questions, options, and SVG images in Tern and image-capable terminals.
+
 ### Added
 
 - RPC hosts can show the composer's next-prompt offers: `get_composer_prediction` opts a host in, the `composer_prediction` frame pushes each offer (and `null` when it is retired), and `composer_prediction_shown` / `composer_prediction_accepted` keep omp's journal and metrics as in the TUI

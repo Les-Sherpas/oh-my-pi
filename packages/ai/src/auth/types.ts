@@ -995,6 +995,11 @@ export interface CredentialsApi {
 	/** Check whether stored credentials use a subscription (OAuth or an opted-in login API key). */
 	hasSubscription(provider: string): boolean;
 	/**
+	 * Providers with stored credentials sealed for another omp build (a master key
+	 * this process cannot read from the OS vault); `get`/`has` treat them as absent.
+	 */
+	sealedProviders(): string[];
+	/**
 	 * Get OAuth credentials for a provider.
 	 */
 	getOAuth(provider: string): OAuthCredential | undefined;
