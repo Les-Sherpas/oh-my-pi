@@ -7,10 +7,13 @@
  * Usage: HOMEBREW_TAP_TOKEN=<token with Les-Sherpas/homebrew-tap contents read-write> \
  *          bun scripts/spare/publish-tap.ts <upstream>-spare.<n> [--dry-run]
  * --dry-run prints the formula and touches nothing.
+ * Refuses (dry run included) when an asset differs from SHA256SUMS or a darwin binary is not signed by the fork's
+ * pinned identity (sign-darwin.ts): an ad-hoc omp cannot open the credentials earlier fork builds sealed. Runs on macOS.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import { verifyDarwinBinary } from "./sign-darwin";
 import { tapGithub } from "./tap-github";
 import { FORMULA_TARGETS, parseForkVersion, REPO_ROOT } from "./version";
 
@@ -36,6 +39,10 @@ for (const target of FORMULA_TARGETS) {
 	const asset = `omp-${target}`;
 	const sha = shaByAsset.get(asset);
 	if (!sha) throw new Error(`${distDir}/SHA256SUMS has no ${asset}: build every formula target first`);
+	const file = path.join(distDir, asset);
+	const actual = new Bun.CryptoHasher("sha256").update(await fs.readFile(file)).digest("hex");
+	if (actual !== sha) throw new Error(`${file} has sha256 ${actual}, but SHA256SUMS says ${sha}: rebuild the release`);
+	if (target.startsWith("darwin-")) await verifyDarwinBinary(file, target);
 	formula = formula
 		.replaceAll(`{{URL:${target}}}`, `https://github.com/${TAP_REPO}/releases/download/${releaseTag}/${asset}`)
 		.replaceAll(`{{SHA256:${target}}}`, sha);

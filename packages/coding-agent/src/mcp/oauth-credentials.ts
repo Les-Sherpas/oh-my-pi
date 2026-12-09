@@ -130,6 +130,20 @@ export async function isMcpOAuthLoginRefreshRejected(
 	return newest?.cause.startsWith(MCP_OAUTH_REFRESH_REJECTED_CAUSE) === true;
 }
 
+/**
+ * The id of a stored login for `config`'s server that exists but is sealed for
+ * another omp build (see `CredentialsApi.sealedProviders`), so a lookup finds nothing.
+ */
+export function findSealedMcpOAuthCredentialId(
+	authStorage: AuthStorage | null | undefined,
+	config: MCPServerConfig,
+): string | undefined {
+	if (!authStorage) return undefined;
+	const sealed = authStorage.credentials.sealedProviders();
+	if (sealed.length === 0) return undefined;
+	return mcpOAuthCredentialIdsForConfig(config).find(id => sealed.includes(id));
+}
+
 export function selectMcpOAuthRefreshMaterial(
 	credential: MCPStoredOAuthCredential,
 	auth: MCPAuthConfig | undefined,

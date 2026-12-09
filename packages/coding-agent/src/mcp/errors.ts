@@ -49,6 +49,23 @@ const SECRET_KEY =
 	/(?:authorization|bearer|cookie|secret|passw(?:or)?d|pwd|token|credential|api[-_]?key|private[-_]?key|access[-_]?key|signature)/i;
 const TRACE_KEYS = /^(?:trace[-_]?id|request[-_]?id|correlation[-_]?id|traceparent)$/i;
 
+/**
+ * A server's stored OAuth login exists but is sealed under a credential master key
+ * this omp cannot read (typically a build signed by another team than the one that
+ * stored it), so connecting would only earn a bare 401.
+ */
+export class MCPSealedCredentialError extends Error {
+	readonly credentialId: string;
+
+	constructor(credentialId: string) {
+		super(
+			"credential present but sealed for another omp build (this build cannot read the credential vault key that sealed it): log in again with /mcp reauth, or use the signed build that stored it",
+		);
+		this.name = "MCPSealedCredentialError";
+		this.credentialId = credentialId;
+	}
+}
+
 export class MCPTransportError extends Error {
 	/** Transport implementation handling the failed operation. */
 	readonly transport: MCPTransportKind;
