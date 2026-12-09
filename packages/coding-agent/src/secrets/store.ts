@@ -157,13 +157,19 @@ export class UserSecretStore {
 	#openRow(row: SecretRow, id: string): string | undefined {
 		if (row.salt === null) return row.data;
 		if (!this.#cipher) {
-			logger.warn("Could not decrypt stored named secret (OS keychain unavailable)", { id });
+			logger.warn(
+				"Named secret is sealed for another omp build: this build cannot read the credential vault key that sealed it; set it again or use the signed build that stored it",
+				{ id },
+			);
 			return undefined;
 		}
 		try {
 			return this.#cipher.open({ data: row.data, salt: row.salt });
 		} catch {
-			logger.warn("Could not decrypt stored named secret", { id });
+			logger.warn(
+				"Named secret is sealed for another omp build: the vault key does not open it; set it again or use the signed build that stored it",
+				{ id },
+			);
 			return undefined;
 		}
 	}

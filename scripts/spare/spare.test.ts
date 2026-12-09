@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $ } from "bun";
+import { darwinSignatureProblem, parseCodesignDisplay, SIGNING_TEAM_ID, verifyDarwinBinary } from "./sign-darwin";
 import { tapGithub } from "./tap-github";
 
 const checkTag = path.join(import.meta.dir, "check-tag.sh");
@@ -58,5 +59,137 @@ describe("check-tag.sh", () => {
 		const result = await $`bash ${checkTag} ${offBranch}`.cwd(dir!).quiet().nothrow();
 		expect(result.exitCode).toBe(1);
 		expect(result.stderr.toString()).toContain("not on origin/spare-cycles");
+	});
+});
+
+describe("darwin release signatures", () => {
+	const display = (identifier: string, flags: string, signature: string, team: string) =>
+		[
+			`Executable=/tmp/${identifier}`,
+			`Identifier=${identifier}`,
+			"Format=Mach-O thin (arm64)",
+			`CodeDirectory v=20500 size=2285244 flags=${flags} hashes=71403+7 location=embedded`,
+			signature,
+			"Info.plist=not bound",
+			`TeamIdentifier=${team}`,
+			"Sealed Resources=none",
+		].join("\n");
+	const fork = display("omp-darwin-arm64", "0x10000(runtime)", "Signature size=4779", SIGNING_TEAM_ID);
+	const adhoc = display("omp-darwin-arm64", "0x2(adhoc)", "Signature=adhoc", "not set");
+	const stock = display("omp-darwin-arm64", "0x10000(runtime)", "Signature size=8964", "VTLHGQC72S");
+
+	test("ships a hardened-runtime binary signed by the fork's team under its target identifier", () => {
+		expect(darwinSignatureProblem(parseCodesignDisplay(fork), "darwin-arm64")).toBeUndefined();
+	});
+
+	test.each([
+		["an ad-hoc build", adhoc, "darwin-arm64", "ad-hoc signed"],
+		["another team's build", stock, "darwin-arm64", "team VTLHGQC72S"],
+		["another target's identifier", fork, "darwin-x64", "signing identifier omp-darwin-arm64"],
+		[
+			"a build without the hardened runtime",
+			display("omp-darwin-arm64", "0x0(none)", "Signature size=4779", SIGNING_TEAM_ID),
+			"darwin-arm64",
+			"hardened runtime",
+		],
+	])("refuses %s", (_label, output, target, reason) => {
+		expect(darwinSignatureProblem(parseCodesignDisplay(output), target)).toContain(reason);
+	});
+
+	test.skipIf(process.platform !== "darwin")("refuses to ship a real ad-hoc signed binary", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "spare-sign-"));
+		try {
+			const file = path.join(dir, "omp-darwin-arm64");
+			await fs.copyFile("/usr/bin/true", file);
+			await $`codesign --force --sign - --identifier omp-darwin-arm64 ${file}`.quiet();
+			await expect(verifyDarwinBinary(file, "darwin-arm64")).rejects.toThrow(
+				"refusing to ship: omp-darwin-arm64 is ad-hoc signed",
+			);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("migrate-credential-key.sh", () => {
+	const script = path.join(import.meta.dir, "migrate-credential-key.sh");
+	const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+	let home: string | undefined;
+
+	afterEach(async () => {
+		if (home) await fs.rm(home, { recursive: true, force: true });
+		home = undefined;
+	});
+
+	/** A PATH of shims for omp, security, codesign and sqlite3 that log every call to `calls`. */
+	async function shims(version: string, team: string) {
+		home = await fs.mkdtemp(path.join(os.tmpdir(), "spare-migrate-"));
+		const bin = path.join(home, "bin");
+		await fs.mkdir(bin);
+		await Bun.write(path.join(home, "vault"), `${KEY}\n`);
+		const shim = async (name: string, body: string) => {
+			const file = path.join(bin, name);
+			await Bun.write(
+				file,
+				`#!/bin/bash
+echo "${name} $*" >>"${home}/calls"
+${body}
+`,
+			);
+			await fs.chmod(file, 0o755);
+		};
+		await shim(
+			"omp",
+			`case "$*" in
+  --version) echo "omp/${version}" ;;
+  "auth key") cat "${home}/vault" ;;
+  "auth key -") cat >"${home}/vault" ;;
+esac`,
+		);
+		await shim("security", `rm -f "${home}/vault"`);
+		await shim("codesign", `echo "TeamIdentifier=${team}" >&2`);
+		await shim("sqlite3", `touch "${home}/db.pre-fork-migration"`);
+		const env = {
+			...process.env,
+			HOME: home,
+			PATH: `${bin}:/usr/bin:/bin`,
+			OMP_KEY_MIGRATION_FILE: path.join(home, "key.migration"),
+			OMP_AGENT_DB: path.join(home, "db"),
+		};
+		const run = (phase: string) => $`bash ${script} ${phase}`.env(env).quiet().nothrow();
+		const calls = async () => (await Bun.file(path.join(home!, "calls")).text()).trim().split("\n");
+		return { run, calls, keyfile: env.OMP_KEY_MIGRATION_FILE };
+	}
+
+	test("export saves the key owner-only and import re-stores it under the fork only after the old item is gone", async () => {
+		const stock = await shims("19.4.9", "VTLHGQC72S");
+		expect((await stock.run("export")).exitCode).toBe(0);
+		expect((await fs.stat(stock.keyfile)).mode & 0o777).toBe(0o600);
+		expect(await Bun.file(stock.keyfile).text()).toBe(`${KEY}\n`);
+
+		const fork = await shims("19.4.9-spare.2", "G8B3Z5UKYV");
+		await fs.writeFile(fork.keyfile, `${KEY}\n`);
+		const result = await fork.run("import");
+		expect(result.exitCode).toBe(0);
+		const calls = await fork.calls();
+		const deleted = calls.findIndex(c => c.startsWith("security delete-generic-password -s sh.omp.agent"));
+		const stored = calls.indexOf("omp auth key -");
+		expect(deleted).toBeGreaterThan(-1);
+		expect(stored).toBeGreaterThan(deleted);
+		expect(await Bun.file(fork.keyfile).exists()).toBe(false);
+	});
+
+	test.each([
+		["a stock build", "19.4.9", "VTLHGQC72S", "is not a fork build"],
+		["a fork build signed by another team", "19.4.9-spare.2", "VTLHGQC72S", "not G8B3Z5UKYV"],
+		["an unsigned fork build", "19.4.9-spare.2", "", "not G8B3Z5UKYV"],
+	])("import refuses %s before touching the Keychain", async (_label, version, team, reason) => {
+		const { run, calls, keyfile } = await shims(version, team);
+		await fs.writeFile(keyfile, `${KEY}\n`);
+		const result = await run("import");
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr.toString()).toContain(reason);
+		expect((await calls()).some(c => c.startsWith("security"))).toBe(false);
+		expect(await Bun.file(keyfile).exists()).toBe(true);
 	});
 });

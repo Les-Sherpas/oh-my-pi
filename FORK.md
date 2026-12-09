@@ -62,6 +62,40 @@ Natives: the stack changes no Rust, so a release embeds upstream's published add
 `build-release.ts` refuses a stack that changes `crates/`, `Cargo.toml` or `Cargo.lock`; such a patch must first
 teach it to build the natives from source.
 
+## Signing and credentials
+
+omp seals stored logins (provider OAuth, MCP OAuth, named secrets) under a master key in the login Keychain item
+`sh.omp.agent` / `credential-key` (`packages/ai/src/auth/credential-cipher.ts`). That item is bound to the **Team ID and
+designated requirement of the program that created it**: macOS opens it without a prompt only for the same team, and a
+build with no Team ID (ad-hoc, every unsigned build) is refused the vault by omp itself and reads sealed rows as absent.
+So an unsigned fork build, or a fork signed by another team than the stock one, cannot open anything the stock build sealed.
+
+Every fork darwin binary is therefore signed by team `G8B3Z5UKYV` ("Apple Development: Loup Peluso (J7X92RUMDZ)") with
+identifier `omp-<target>`, hardened runtime and omp's entitlements: the designated requirement stays identical across
+releases, so the Keychain access granted once survives every upgrade. `scripts/spare/sign-darwin.ts` signs and verifies;
+`build-release.ts` fails before compiling when the identity is missing, and `publish-tap.ts` refuses (dry run included) any
+darwin asset that is ad-hoc, signed by another team or identifier, or differs from `SHA256SUMS`. The Woodpecker release
+imports the identity from the secrets `macos_signing_p12` (base64 .p12) and `macos_signing_p12_password` into a throwaway
+keychain (`import-signing-identity.sh`). By hand on a Mac that holds the identity nothing is needed beyond the build.
+
+An Apple Development certificate is enough for a Homebrew install (formula downloads carry no quarantine) on Macs that
+trust it. It expires on 2027-11-29; the Keychain requirement names the certificate's CN and the Team ID, both unchanged by a
+renewal of the same account, so renewing needs no migration. Moving to another team or account does: re-run the migration.
+
+## Switching from stock
+
+The stock item is owned by team `VTLHGQC72S`; the fork can neither read nor overwrite it (macOS blocks on a password
+dialog), but `security` can delete it. `scripts/spare/migrate-credential-key.sh` moves the key without any dialog:
+
+```sh
+bash scripts/spare/migrate-credential-key.sh export     # STOCK omp installed: saves its key (0600), backs up agent.db
+brew uninstall can1357/tap/omp && brew install les-sherpas/tap/omp
+bash scripts/spare/migrate-credential-key.sh import     # checks the fork is signed by G8B3Z5UKYV, swaps the Keychain item
+```
+
+Nothing may run the stock omp between the two steps. Rows that already became unreadable (see the startup warning
+"Stored logins are present but sealed for another omp build") need a re-login: `/mcp reauth <name>`, `/login`.
+
 ## Moving to a new upstream release
 
 ```sh

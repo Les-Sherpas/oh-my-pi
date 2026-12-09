@@ -740,6 +740,10 @@ export class CredentialPool implements CredentialsApi {
 		return this.credentials(provider).some(credential => credential.type === "oauth");
 	}
 
+	sealedProviders(): string[] {
+		return this.#store.listSealedProviders?.() ?? [];
+	}
+
 	/** OAuth and provider-opted-in login API keys use subscription billing. */
 	hasSubscription(provider: string): boolean {
 		const credentials = this.credentials(provider);
