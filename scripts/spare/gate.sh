@@ -14,4 +14,7 @@ bun test \
   packages/coding-agent/test/composer-prediction-controller.test.ts \
   packages/coding-agent/test/rpc-wire \
   packages/coding-agent/test/update-cli.test.ts \
+  packages/coding-agent/test/stt-cli.test.ts \
+  packages/coding-agent/test/stt-hub-download.test.ts \
+  packages/coding-agent/test/stt-wav.test.ts \
   scripts/spare/spare.test.ts

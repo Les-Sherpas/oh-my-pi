@@ -21,6 +21,7 @@ import { resolveTinyModelDtypeOverride, type TinyModelDtype } from "../tiny/dtyp
 import { runFramedStdioWorker } from "../daemon/modules/speech-frames";
 import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "./asr-protocol";
 import { type EndpointerEvent, StreamEndpointer } from "./endpointer";
+import { downloadVerifiedFile } from "./hub-download";
 import {
 	getSttModelSpec,
 	type SherpaSttModelSpec,
@@ -247,63 +248,57 @@ async function loadTransformersModel(
 	return { engine: "transformers", pipeline, languageDetector };
 }
 
+/** Where a model file comes from on the Hub, and the sizes and digests it must have when they are pinned. */
+interface HubSource {
+	repo: string;
+	revision: string;
+	checksums?: SherpaSttModelSpec["checksums"];
+}
+
+function hubSource(spec: SherpaSttModelSpec): HubSource {
+	return { repo: spec.repo, revision: spec.revision ?? "main", checksums: spec.checksums };
+}
+
 /**
- * Stream a single sherpa-onnx model file from the Hub into the cache, writing to
- * a `.part` sidecar and renaming on completion so an interrupted fetch never
- * reads as cached. Emits coalesced per-file progress for the aggregating client.
+ * Fetch a single sherpa-onnx model file from the Hub into the cache through {@link downloadVerifiedFile}: a `.part`
+ * sidecar (resumed after an interruption), the pinned size and SHA-256 when the tier has them, and coalesced per-file
+ * progress for the aggregating client.
  */
 async function downloadSherpaFile(
-	repo: string,
-	revision: string,
+	source: HubSource,
 	filename: string,
 	dest: string,
 	modelKey: SttModelKey,
 	transport: SttTransport,
 	requestId: string,
 ): Promise<void> {
-	const url = `${HF_RESOLVE_BASE}/${repo}/resolve/${revision}/${filename}`;
-	const response = await fetch(url, { redirect: "follow" });
-	if (!response.ok || !response.body) {
-		throw new Error(`Failed to download ${filename} (${repo}): HTTP ${response.status}`);
-	}
-	const total = Number(response.headers.get("content-length") ?? 0);
+	const pinned = source.checksums?.[filename];
+	const name = `${source.repo}/${filename}`;
 	transport.send({
 		type: "progress",
 		id: requestId,
-		event: { modelKey, status: "download", name: `${repo}/${filename}`, file: filename },
+		event: { modelKey, status: "download", name, file: filename },
 	});
-	const part = `${dest}.part`;
-	const handle = await fs.open(part, "w");
-	let loaded = 0;
 	let lastEmitted = 0;
-	const reader = response.body.getReader();
-	try {
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			if (!value) continue;
-			await handle.write(value);
-			loaded += value.byteLength;
-			if (loaded - lastEmitted >= PROGRESS_EMIT_BYTES || (total > 0 && loaded >= total)) {
+	await downloadVerifiedFile(
+		{
+			url: `${HF_RESOLVE_BASE}/${source.repo}/resolve/${source.revision}/${filename}`,
+			dest,
+			sha256: pinned?.sha256,
+			bytes: pinned?.bytes,
+		},
+		{
+			onProgress: (loaded, total) => {
+				if (loaded - lastEmitted < PROGRESS_EMIT_BYTES && loaded < total) return;
 				lastEmitted = loaded;
 				transport.send({
 					type: "progress",
 					id: requestId,
-					event: {
-						modelKey,
-						status: "progress",
-						name: `${repo}/${filename}`,
-						file: filename,
-						loaded,
-						total: total || loaded,
-					},
+					event: { modelKey, status: "progress", name, file: filename, loaded, total },
 				});
-			}
-		}
-	} finally {
-		await handle.close();
-	}
-	await fs.rename(part, dest);
+			},
+		},
+	);
 }
 
 /**
@@ -317,23 +312,21 @@ async function ensureSherpaModelFiles(
 	requestId: string,
 ): Promise<{ encoder: string; decoder: string; joiner: string; tokens: string }> {
 	const dir = sttModelCacheDir(spec);
-	const revision = spec.revision ?? "main";
 	await fs.mkdir(dir, { recursive: true });
 	const resolved = {} as { encoder: string; decoder: string; joiner: string; tokens: string };
 	for (const role in spec.files) {
 		const key = role as keyof typeof spec.files;
-		resolved[key] = await ensureHubFile(spec.repo, revision, dir, spec.files[key], modelKey, transport, requestId);
+		resolved[key] = await ensureHubFile(hubSource(spec), dir, spec.files[key], modelKey, transport, requestId);
 	}
 	for (const filename of spec.externalData) {
-		await ensureHubFile(spec.repo, revision, dir, filename, modelKey, transport, requestId);
+		await ensureHubFile(hubSource(spec), dir, filename, modelKey, transport, requestId);
 	}
 	return resolved;
 }
 
 /** Cache path of one Hub file in `dir`, downloading it first when missing or empty. */
 async function ensureHubFile(
-	repo: string,
-	revision: string,
+	source: HubSource,
 	dir: string,
 	filename: string,
 	modelKey: SttModelKey,
@@ -345,7 +338,7 @@ async function ensureHubFile(
 		.stat(dest)
 		.then(stats => stats.size > 0)
 		.catch(() => false);
-	if (!present) await downloadSherpaFile(repo, revision, filename, dest, modelKey, transport, requestId);
+	if (!present) await downloadSherpaFile(source, filename, dest, modelKey, transport, requestId);
 	return dest;
 }
 
@@ -357,7 +350,16 @@ function ensureVadModel(modelKey: SttModelKey, transport: SttTransport, requestI
 		const dir = path.join(getTinyModelsCacheDir(), SILERO_VAD_REPO);
 		const pending = fs
 			.mkdir(dir, { recursive: true })
-			.then(() => ensureHubFile(SILERO_VAD_REPO, "main", dir, SILERO_VAD_FILE, modelKey, transport, requestId));
+			.then(() =>
+				ensureHubFile(
+					{ repo: SILERO_VAD_REPO, revision: "main" },
+					dir,
+					SILERO_VAD_FILE,
+					modelKey,
+					transport,
+					requestId,
+				),
+			);
 		pending.catch(() => {
 			if (vadModel === pending) vadModel = undefined;
 		});
