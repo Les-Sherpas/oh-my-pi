@@ -43,10 +43,15 @@ git switch spare-cycles && git pull
 git tag v19.4.9-spare.2 && git push origin v19.4.9-spare.2
 ```
 
-`.woodpecker/release.yaml` runs on the Mac agent: refuses a tag off `spare-cycles` (`check-tag.sh`), installs checksum-pinned bun, gate, `scripts/spare/build-release.ts` (darwin-arm64, darwin-x64,
-linux-x64, linux-arm64 into `dist/spare/<version>/` with `SHA256SUMS`), then `scripts/spare/publish-tap.ts` (binaries
-to the tap's `omp-v<version>` release, then `Formula/omp.rb` from `scripts/spare/omp.rb.template`). It needs the
-Woodpecker repository secret `homebrew_tap_token`: a fine-grained PAT scoped to `Les-Sherpas/homebrew-tap` only (contents read-write), exposed to the publish step alone. Publishing stays on the Mac agent because the build output is local there; moving it to a Linux agent needs an artifact hand-off between workflows.
+`.woodpecker/release.yaml` runs in a fresh macOS VM of the Mac VM pool (labels `pool: vm`, `size: large`; as the
+unprivileged user `ci`, no host state): fetches the tags and refuses a tag off `spare-cycles` (`check-tag.sh`), installs
+checksum-pinned bun, gate, `scripts/spare/build-release.ts` (darwin-arm64, darwin-x64, linux-x64, linux-arm64 into
+`dist/spare/<version>/` with `SHA256SUMS`), then `scripts/spare/publish-tap.ts` (binaries to the tap's `omp-v<version>`
+release, then `Formula/omp.rb` from `scripts/spare/omp.rb.template`). It needs two Woodpecker repository secrets:
+`source_token` (events tag and manual; a fine-grained PAT with Contents read on `spare-cycles/oh-my-pi`, which the VM
+needs to fetch from the private repository) and `homebrew_tap_token` (event tag; scoped to `Les-Sherpas/homebrew-tap`
+only, contents read-write, exposed to the publish step alone). A dry run: Run pipeline with the variable
+`TAG=v19.4.9-spare.1` builds that tag and prints the formula without publishing.
 
 By hand on a Mac, same steps: `bun scripts/spare/build-release.ts 19.4.9-spare.2`, then
 `HOMEBREW_TAP_TOKEN=$(gh auth token -u <account with tap write>) bun scripts/spare/publish-tap.ts 19.4.9-spare.2`
