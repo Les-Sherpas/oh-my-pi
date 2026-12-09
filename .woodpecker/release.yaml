@@ -1,48 +1,123 @@
 # Builds every formula binary of a fork release and publishes it to the Les-Sherpas tap when its tag
-# (v<upstream>-spare.<n>) is pushed. Runs on the Mac agent: darwin binaries must be ad-hoc signed on macOS, and bun
-# cross-compiles the linux ones there. Needs the repository secret homebrew_tap_token: a fine-grained PAT scoped to
-# Les-Sherpas/homebrew-tap only (contents read-write), exposed to the publish step alone; the build steps never see it.
-# See FORK.md.
+# (v<upstream>-spare.<n>) is pushed. See FORK.md.
+#
+# Runs in a Mac VM of the pool (`pool: vm`; sherpas-infrastructure, environments/aws/k3s/README.md, "The macOS agent"):
+# a fresh macOS VM deleted after the workflow, steps run as the unprivileged user `ci`, with no Homebrew, no gh and no
+# host state. darwin binaries must be ad-hoc signed on macOS, and bun cross-compiles the linux ones there. `size: large`
+# (7 cores, 10 GiB): the gate and four compiles.
+#
+# Triggers:
+#   tag      the release tag. Publishes.
+#   manual   Run pipeline with the variable TAG=v<upstream>-spare.<n>: builds that tag's own tree and prints the formula
+#            it would write; publishes nothing. A failed release is re-run by restarting its tag pipeline.
+#
+# Secrets (repository, never printed):
+#   source_token        events tag, manual. A fine-grained PAT with Contents read on spare-cycles/oh-my-pi. The repository
+#                       is private and the clone step's credentials do not outlive it on this backend: check-tag.sh and
+#                       build-release.ts fetch spare-cycles, the release tag and the upstream tag, which only the
+#                       `fetch` step does, with the token in a header that lives in that step's environment alone.
+#   homebrew_tap_token  event tag. A fine-grained PAT scoped to Les-Sherpas/homebrew-tap only (Contents read-write),
+#                       exposed to the publish step alone; the build steps never see either token.
+#
+# Woodpecker substitutes every dollar-brace expression at compile time: shell expansions are written with two dollar signs.
 labels:
   backend: local
   platform: darwin/arm64
+  pool: vm
+  size: large
 
 when:
   - event: tag
     ref: refs/tags/v*-spare.*
+  - event: manual
 
 steps:
-  # A tag on a commit outside spare-cycles must never publish.
-  - name: on-branch
-    image: local
+  - name: read the tag
+    image: bash
     commands:
-      - bash scripts/spare/check-tag.sh "$CI_COMMIT_SHA"
+      - |
+        set -euo pipefail
+        case "$CI_PIPELINE_EVENT" in
+          tag) tag="$CI_COMMIT_TAG"; publish=1 ;;
+          manual)
+            tag="$${TAG:-}"; publish=0
+            [ -n "$tag" ] || { echo "FATAL: a manual run builds the tag named by the TAG variable (TAG=v19.4.9-spare.1)" >&2; exit 1; }
+            ;;
+          *) echo "FATAL: unexpected event $CI_PIPELINE_EVENT" >&2; exit 1 ;;
+        esac
+        [[ $tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-spare\.[0-9]+$ ]] || { echo "FATAL: '$tag' is not v<upstream>-spare.<n>" >&2; exit 1; }
+        { printf 'TAG=%q\n' "$tag"; printf 'UPSTREAM_TAG=%q\n' "v$${BASH_REMATCH[1]}"; printf 'PUBLISH=%q\n' "$publish"; } >"$HOME/release.env"
+        cat "$HOME/release.env"
+
+  # Fetches spare-cycles, the release tag and the upstream tag the stack sits on, checks the tag out (a manual run starts
+  # on a branch), refuses a tag off spare-cycles, and lets the partial clone fetch the trees build-release.ts diffs, so
+  # no later step needs the network for git.
+  - name: fetch
+    image: bash
+    environment:
+      SOURCE_TOKEN:
+        from_secret: source_token
+    commands:
+      - |
+        set -euo pipefail
+        . "$HOME/release.env"
+        : "$${SOURCE_TOKEN:?the source_token secret is empty: a PAT with Contents read on spare-cycles/oh-my-pi}"
+        auth="$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 | tr -d '\n')"
+        # git reads the header from its environment: an argument would show the token to every process list on the host.
+        export GIT_CONFIG_COUNT=1
+        export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+        export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+        git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG" "+refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
+        git checkout --quiet --detach "refs/tags/$TAG"
+        git log -1 --format='%H %s'
+        bash scripts/spare/check-tag.sh "$(git rev-parse HEAD)"
+        git diff --name-only "$UPSTREAM_TAG" HEAD -- crates Cargo.toml Cargo.lock >/dev/null
 
   - name: bun
-    image: local
+    image: bash
     environment:
       BUN_VERSION: "1.4.4"
       BUN_DARWIN_AARCH64_SHA256: c240d7f0ccb90c263a849fcdb09b7ee62630d921348ed6aafda86b9d577bc510
     commands:
-      - mkdir -p "$CI_WORKSPACE/.ci/bun/bin"
-      - curl -fsSLo "$CI_WORKSPACE/.ci/bun.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-darwin-aarch64.zip"
-      - echo "$BUN_DARWIN_AARCH64_SHA256  $CI_WORKSPACE/.ci/bun.zip" | shasum -a 256 -c -
-      - unzip -oj "$CI_WORKSPACE/.ci/bun.zip" -d "$CI_WORKSPACE/.ci/bun/bin"
+      - set -euo pipefail
+      - mkdir -p "$HOME/bun/bin"
+      - curl -fsSLo "$HOME/bun.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-darwin-aarch64.zip"
+      - echo "$BUN_DARWIN_AARCH64_SHA256  $HOME/bun.zip" | shasum -a 256 -c -
+      - unzip -oj "$HOME/bun.zip" -d "$HOME/bun/bin"
+      - test "$("$HOME/bun/bin/bun" --version)" = "$BUN_VERSION"
 
   - name: build
-    image: local
+    image: bash
     commands:
-      - export PATH="$CI_WORKSPACE/.ci/bun/bin:$PATH"
-      - test "$(bun --version)" = "1.4.4"
+      - set -euo pipefail
+      - . "$HOME/release.env"
+      - export PATH="$HOME/bun/bin:$PATH"
       - bun install --frozen-lockfile
       - bash scripts/spare/gate.sh
-      - bun scripts/spare/build-release.ts "$CI_COMMIT_TAG"
+      - bun scripts/spare/build-release.ts "$TAG"
+      - (cd "dist/spare/$${TAG#v}" && shasum -a 256 -c SHA256SUMS && file omp-*)
+
+  - name: formula
+    image: bash
+    when:
+      - event: manual
+    commands:
+      - set -euo pipefail
+      - . "$HOME/release.env"
+      - export PATH="$HOME/bun/bin:$PATH"
+      - echo "dry run, nothing published; the formula a tag would write:"
+      - bun scripts/spare/publish-tap.ts "$TAG" --dry-run
 
   - name: publish
-    image: local
+    image: bash
+    when:
+      - event: tag
     environment:
       HOMEBREW_TAP_TOKEN:
         from_secret: homebrew_tap_token
     commands:
-      - export PATH="$CI_WORKSPACE/.ci/bun/bin:$PATH"
-      - bun scripts/spare/publish-tap.ts "$CI_COMMIT_TAG"
+      - set -euo pipefail
+      - . "$HOME/release.env"
+      - test "$PUBLISH" = 1
+      - export PATH="$HOME/bun/bin:$PATH"
+      - bun scripts/spare/publish-tap.ts "$TAG"
