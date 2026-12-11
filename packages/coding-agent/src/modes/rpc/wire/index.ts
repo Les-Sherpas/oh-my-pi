@@ -19,6 +19,7 @@ import { messageDefs, modelDefs } from "./content";
 import { doc, type WireDefs } from "./dsl";
 import { eventDefs } from "./events";
 import { frameDefs } from "./frames";
+import { mcpDefs } from "./mcp";
 import { stateDefs } from "./state";
 
 export type { RpcCommandSpec } from "./commands";
@@ -82,6 +83,7 @@ const notificationDefs = {
 			"BtwDeltaEvent",
 			"BtwRecordEvent",
 			"ComposerPredictionEvent",
+			"McpReauthResultEvent",
 			"CommandOutputEvent",
 			"SessionInfoUpdateEvent",
 			"ConfigUpdateEvent",
@@ -170,6 +172,7 @@ export function buildRpcWireBundle(): RpcWireBundle {
 		...stateDefs,
 		...eventDefs,
 		...frameDefs,
+		...mcpDefs,
 		...notificationDefs,
 	};
 	const open = new Set([...Object.keys(messageDefs), "SelectOptionDetail"]);
