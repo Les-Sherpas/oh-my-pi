@@ -1,0 +1,28 @@
+# nfpm config of the omp deb: linux-deb.sh runs `nfpm package` once per architecture, in a directory holding that
+# architecture's release binary as `omp` and the repository's LICENSE, with the environment naming the version (VERSION,
+# the fork version as is: 19.4.9-spare.2) and the Debian architecture (DEB_ARCH).
+# version_schema none keeps the version verbatim: the default (semver) would rewrite the prerelease to 19.4.9~spare.2.
+# dpkg reads 19.4.9-spare.2 as upstream 19.4.9, revision spare.2, which sorts after 19.4.9-spare.1 and before
+# 19.4.10-spare.1.
+name: omp
+arch: ${DEB_ARCH}
+version: ${VERSION}
+version_schema: none
+section: devel
+priority: optional
+maintainer: Les Sherpas <noreply@spare-cycles.invalid>
+homepage: https://github.com/Les-Sherpas/oh-my-pi
+license: MIT
+description: |
+  omp, the Les Sherpas fork of oh-my-pi
+  Coding agent with the IDE wired in (https://github.com/Les-Sherpas/oh-my-pi), built from the fork's release tag; the
+  binary is the one the Homebrew formula of the Les-Sherpas tap ships.
+contents:
+  - src: omp
+    dst: /usr/bin/omp
+    file_info:
+      mode: 0755
+  - src: LICENSE
+    dst: /usr/share/doc/omp/copyright
+    file_info:
+      mode: 0644

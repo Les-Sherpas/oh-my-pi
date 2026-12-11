@@ -66,6 +66,25 @@ Natives: the stack changes no Rust, so a release embeds upstream's published add
 `build-release.ts` refuses a stack that changes `crates/`, `Cargo.toml` or `Cargo.lock`; such a patch must first
 teach it to build the natives from source.
 
+## apt (Linux servers)
+
+Servers install the fork from the private apt repository `https://apt.sherpas.com`, suite `omp`, component `main`,
+architectures `amd64` and `arm64`, package `omp` (`/usr/bin/omp`), never from upstream. The Debian version is the fork
+version as is (`19.4.9-spare.2`): `dpkg` orders it after `19.4.9-spare.1` and before `19.4.10-spare.1`.
+
+On a release tag, two Linux workflows follow `release.yaml` (both `debian:bookworm-slim`): `.woodpecker/linux-deb.yaml`
+(`scripts/spare/linux-deb.sh`) takes `omp-linux-x64` and `omp-linux-arm64` from the tap release `omp-v<version>`, checks
+each against the sha256 in the tap's `Formula/omp.rb` of that version, builds `omp_<version>_{amd64,arm64}.deb` with
+pinned nfpm (`scripts/spare/nfpm.yaml`) and attaches them to the same tap release; `.woodpecker/linux-apt.yaml`
+(`scripts/spare/linux-apt.sh`, twin of Mimic's and Overlord's) adds them to the bucket's `pool/omp/`, rebuilds and signs the
+indexes and invalidates CloudFront. Debs are immutable: a re-run skips an identical deb and fails on different content. Both
+use the GitHub App secrets `gh_app_id` and `gh_app_pem` (organisation level); the second also `apt_signing_key`,
+`apt_aws_access_key_id`, `apt_aws_secret_access_key` and `apt_cloudfront_distribution_id`.
+
+Backfill of a tag released before this existed (or a failed publish): Run pipeline (manual) with `TAG=v19.4.9-spare.2`.
+It starts `release` as a dry run (builds, publishes nothing), then `linux-deb`, then `linux-apt`. `DRY_RUN=1` beside `TAG`
+builds the debs and the indexes and uploads nothing. A manual run without `TAG` does nothing and succeeds.
+
 ## Signing and credentials
 
 omp seals stored logins (provider OAuth, MCP OAuth, named secrets) under a master key in the login Keychain item

@@ -1,0 +1,40 @@
+# Packages the Linux omp binaries of a fork release as omp_<version>_{amd64,arm64}.deb and attaches the debs to that
+# release's page in the tap (Les-Sherpas/homebrew-tap, release omp-<tag>), after release.yaml published the binaries
+# there. See scripts/spare/linux-deb.sh for what it checks and builds, and scripts/spare/nfpm.yaml for the package. The
+# debs feed linux-apt.yaml, which publishes them to the apt repository (FORK.md, "apt").
+#
+# Triggers:
+#   tag     v<upstream>-spare.<n>, the release tag.
+#   manual  Run pipeline with TAG=v<upstream>-spare.<n> to package a release that missed it (the tag has to be released
+#           already): TAG only selects the release, the packaging is this run's checkout. DRY_RUN=1 beside it builds the
+#           debs and attaches nothing. Without TAG the run does nothing and succeeds.
+# Two secrets, events tag and manual: `gh_app_id` and `gh_app_pem` (organisation level), the GitHub App
+# les-sherpas-woodpecker-ci, whose 1 h installation token, limited to Les-Sherpas/homebrew-tap, reads the release and
+# uploads the debs. The script mints it right before its gh calls and hands it to gh alone; the key is dropped from the
+# environment before nfpm runs, and the package installs below run without it.
+when:
+  - event: tag
+    ref: refs/tags/v*-spare.*
+  - event: manual
+
+depends_on:
+  - release
+
+variables:
+  - &secrets
+    GH_APP_ID:
+      from_secret: gh_app_id
+    GH_APP_PEM:
+      from_secret: gh_app_pem
+
+steps:
+  - name: package the debs
+    image: debian:bookworm-slim
+    environment: *secrets
+    commands:
+      - |
+        set -eu
+        # The GitHub App key stays out of the environment of the package scripts.
+        env -u GH_APP_ID -u GH_APP_PEM apt-get update -qq
+        env -u GH_APP_ID -u GH_APP_PEM apt-get install -y -qq --no-install-recommends ca-certificates curl openssl >/dev/null
+      - bash scripts/spare/linux-deb.sh

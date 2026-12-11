@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Packages the Linux omp binaries of one fork release as omp_<version>_{amd64,arm64}.deb (.woodpecker/linux-deb.yaml,
+# after release.yaml published the binaries) and attaches the debs to the release `omp-<tag>` of Les-Sherpas/homebrew-tap,
+# the release that holds omp-linux-x64 and omp-linux-arm64. The binaries are read and checked, never rebuilt: the sha256
+# of each is the one Formula/omp.rb carries in the tap commit `omp <version>` that publish-tap.ts wrote right after it
+# uploaded the binaries (the release holds no checksum file). The package is scripts/spare/nfpm.yaml, taken from this
+# pipeline's own checkout (never the tag's tree); nfpm pinned below. linux-apt.yaml publishes the debs to the apt
+# repository. The Debian version is the fork version as is (19.4.9-spare.2), see nfpm.yaml.
+#   tag event  the pushed v<upstream>-spare.<n> tag: the checkout is that tag.
+#   manual     the TAG variable selects the release whose binaries are packaged and whose debs are attached; the checkout is
+#              the branch the run started on. Without TAG there is nothing to do and the run succeeds. DRY_RUN=1 builds
+#              and checks the debs and attaches nothing.
+# Debs are immutable per version: a re-run attaches only what is missing, and a deb of the same name with other content
+# fails the run.
+# GH_APP_ID and GH_APP_PEM (gh_app_id, gh_app_pem) mint a 1 h installation token of the GitHub App
+# les-sherpas-woodpecker-ci right before the first gh call; the token reaches gh alone (never the environment nfpm runs
+# in), and the key is unset once it is minted. It reads the release and the formula, and uploads the missing debs.
+set -euo pipefail
+
+publish=1
+case ${CI_PIPELINE_EVENT:?} in
+  tag) tag=${CI_COMMIT_TAG:?} ;;
+  manual)
+    tag=${TAG:-}
+    case ${DRY_RUN:-} in '' | 0 | false) ;; *) publish=0 ;; esac
+    [ -n "$tag" ] || { echo "no TAG: nothing to do (a manual run packages the release named by TAG=v<upstream>-spare.<n>)"; exit 0; }
+    ;;
+  *) echo "FATAL: $CI_PIPELINE_EVENT is no event this ships on" >&2; exit 1 ;;
+esac
+[[ $tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+-spare\.[0-9]+)$ ]] || { echo "FATAL: $tag is not a v<upstream>-spare.<n> tag" >&2; exit 1; }
+version=${BASH_REMATCH[1]}
+repo=Les-Sherpas/homebrew-tap
+release="omp-$tag"
+
+top=$PWD
+
+. scripts/spare/linux-gh.sh
+# Minted right before the gh calls; gh gets it per call, nothing else sees it.
+app_token=$(bash scripts/spare/gh-app-token.sh "$repo")
+unset GH_APP_ID GH_APP_PEM
+gh() { GH_TOKEN=$app_token command gh "$@"; }
+
+# `gh release download --pattern` fails when nothing matches, so the assets are listed first and downloaded by name.
+assets="$(gh release view "$release" --repo "$repo" --json assets --jq '.assets[].name')"
+has_asset() { printf '%s\n' "$assets" | grep -qxF -- "$1"; }
+
+# The binaries and their integrity source: Formula/omp.rb as publish-tap.ts committed it for this version.
+rm -rf bin dist stage-* attached && mkdir bin dist attached
+for asset in omp-linux-x64 omp-linux-arm64; do
+  has_asset "$asset" || { echo "FATAL: release $release of $repo lacks $asset: release.yaml did not publish it; re-run it (TAG=$tag)" >&2; exit 1; }
+  gh release download "$release" --repo "$repo" --dir bin --pattern "$asset"
+  [ -s "bin/$asset" ] || { echo "FATAL: $asset of $release is empty" >&2; exit 1; }
+done
+commit="$(gh api "repos/$repo/commits?path=Formula/omp.rb&per_page=100" \
+  --jq "[.[] | select(.commit.message == \"omp $version\")][0].sha // empty")"
+[ -n "$commit" ] || { echo "FATAL: $repo has no commit 'omp $version' on Formula/omp.rb: release.yaml did not write the formula of $tag" >&2; exit 1; }
+gh api -H 'Accept: application/vnd.github.raw+json' "repos/$repo/contents/Formula/omp.rb?ref=$commit" > formula.rb
+for asset in omp-linux-x64 omp-linux-arm64; do
+  want="$(awk -v u="\"https://github.com/$repo/releases/download/$release/$asset\"," \
+    '$1 == "url" && $2 == u { f = 1; next } f && $1 == "sha256" { gsub(/"/, "", $2); print $2; exit }' formula.rb)"
+  [[ $want =~ ^[0-9a-f]{64}$ ]] || { echo "FATAL: Formula/omp.rb at $commit of $repo has no sha256 for $asset" >&2; exit 1; }
+  echo "$want  bin/$asset" | sha256sum --check --strict
+done
+rm -f formula.rb
+
+# nfpm, pinned and checksummed (goreleaser/nfpm v2.49.1). No root: it packs files, it installs nothing.
+nfpm_version=2.49.1
+case "$(uname -m)" in
+  aarch64 | arm64) nfpm_arch=arm64; nfpm_sum=c28f963b7fca909f4cd26d2b3b0103bd091dcf528850e82bda9beb6ffd610a6d ;;
+  x86_64) nfpm_arch=x86_64; nfpm_sum=381db5efc5b65219f14b91aae0493577191ac399d1108abd5d1387a6ff900dd6 ;;
+  *) echo "FATAL: no pinned nfpm for $(uname -m)" >&2; exit 1 ;;
+esac
+nfpm_tools="$(mktemp -d)"
+trap 'rm -rf "$nfpm_tools"' EXIT
+curl -fsSLo "$nfpm_tools/nfpm.tar.gz" \
+  "https://github.com/goreleaser/nfpm/releases/download/v${nfpm_version}/nfpm_${nfpm_version}_Linux_${nfpm_arch}.tar.gz"
+echo "$nfpm_sum  $nfpm_tools/nfpm.tar.gz" | sha256sum --check --strict
+tar -xzf "$nfpm_tools/nfpm.tar.gz" -C "$nfpm_tools" nfpm
+export PATH="$nfpm_tools:$PATH"
+
+# Reproducible debs: nfpm stamps every file and archive entry with SOURCE_DATE_EPOCH, so a rebuild of the same packaging
+# is byte-identical. That is what lets a re-run recognise a deb already attached (see the immutability check below).
+export SOURCE_DATE_EPOCH=1767225600
+
+# Debian architecture -> the asset's name for it.
+declare -A asset_of=([amd64]=omp-linux-x64 [arm64]=omp-linux-arm64)
+arches="amd64 arm64"
+for arch in $arches; do
+  deb="omp_${version}_${arch}.deb"
+  # nfpm reads `omp` and LICENSE from its working directory.
+  stage="$top/stage-$arch"
+  mkdir "$stage"
+  cp "bin/${asset_of[$arch]}" "$stage/omp"
+  cp LICENSE "$stage/LICENSE"
+  (cd "$stage" && VERSION="$version" DEB_ARCH="$arch" \
+    nfpm package --config "$top/scripts/spare/nfpm.yaml" --packager deb --target "$top/dist/$deb")
+  [ "$(dpkg-deb -f "dist/$deb" Package)" = omp ] || { echo "FATAL: $deb is not omp" >&2; exit 1; }
+  [ "$(dpkg-deb -f "dist/$deb" Version)" = "$version" ] || { echo "FATAL: $deb has the wrong version" >&2; exit 1; }
+  [ "$(dpkg-deb -f "dist/$deb" Architecture)" = "$arch" ] || { echo "FATAL: $deb has the wrong architecture" >&2; exit 1; }
+  echo "== $deb"
+  dpkg-deb -c "dist/$deb"
+done
+
+# Debs are immutable per version. A deb of that name already attached is the one built here (a re-run, nothing to do) or
+# a different one, which fails: a packaging change needs a new version.
+sha() { sha256sum "$1" | awk '{ print $1 }'; }
+to_upload=()
+for arch in $arches; do
+  deb="omp_${version}_${arch}.deb"
+  if ! has_asset "$deb"; then
+    to_upload+=("dist/$deb")
+    continue
+  fi
+  gh release download "$release" --repo "$repo" --dir attached --pattern "$deb"
+  if [ "$(sha "attached/$deb")" = "$(sha "dist/$deb")" ]; then
+    echo "$deb is attached already, identical: nothing to upload for it"
+  else
+    echo "FATAL: $deb is attached to $release with other content: debs are immutable, a packaging change needs a new version" >&2
+    exit 1
+  fi
+done
+
+if [ "$publish" = 0 ]; then
+  echo "dry run: the debs of $tag are built and compared, nothing attached"
+  exit 0
+fi
+if [ "${#to_upload[@]}" -gt 0 ]; then
+  gh release upload "$release" "${to_upload[@]}" --repo "$repo"
+fi
