@@ -103,6 +103,7 @@ import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from 
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { RpcBtwController } from "./rpc-btw";
+import { startMcpReauth, testMcpServers } from "./rpc-mcp";
 import { RpcComposerPredictions } from "./rpc-composer-prediction";
 import { RpcGoalController } from "./rpc-goal";
 import { RpcPlanController } from "./rpc-plan";
@@ -471,6 +472,8 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"live_connect",
 	"btw_cancel",
 	"abort_branch_summary",
+	"mcp_test",
+	"mcp_reauth",
 ]);
 
 /**
@@ -3367,6 +3370,46 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "get_btw_history":
 				return success(id, "get_btw_history", { records: await btw.history() });
+
+			// =================================================================
+			// Typed MCP probe and login
+			// =================================================================
+
+			case "mcp_test": {
+				if (!Array.isArray(command.names) || command.names.some(name => typeof name !== "string")) {
+					return error(id, "mcp_test", "`names` must be an array of server names.");
+				}
+				const abort = new AbortController();
+				builtinCommandAborts.add(abort);
+				try {
+					const servers = await testMcpServers(
+						command.names,
+						{ session, mcpManager: options.mcpManager },
+						abort.signal,
+					);
+					return success(id, "mcp_test", { servers });
+				} finally {
+					builtinCommandAborts.delete(abort);
+				}
+			}
+
+			case "mcp_reauth": {
+				if (typeof command.name !== "string" || !command.name) {
+					return error(id, "mcp_reauth", "`name` must be a non-empty server name.");
+				}
+				const abort = new AbortController();
+				builtinCommandAborts.add(abort);
+				const start = await startMcpReauth({
+					host: { session, mcpManager: options.mcpManager },
+					name: command.name,
+					openBrowser: command.openBrowser !== false,
+					signal: abort.signal,
+					output,
+					track: flow => shutdownCoordinator.track(flow.finally(() => builtinCommandAborts.delete(abort))),
+				});
+				if (start.state === "failed") builtinCommandAborts.delete(abort);
+				return success(id, "mcp_reauth", start);
+			}
 
 			// =================================================================
 			// Composer predictions (next-prompt offers)

@@ -7369,6 +7369,231 @@ func (v *HostUriSchemeDefinition) decodeFrom(raw map[string]json.RawMessage) err
 	return nil
 }
 
+// `open`: the server connected and listed its tools. `needs_login`: it refused with an auth challenge. `failed`: anything else.
+type McpTestState string
+
+const (
+	McpTestStateOpen       McpTestState = "open"
+	McpTestStateNeedsLogin McpTestState = "needs_login"
+	McpTestStateFailed     McpTestState = "failed"
+)
+
+func (v *McpTestState) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "McpTestState")
+	if err != nil {
+		return err
+	}
+	switch value := McpTestState(s); value {
+	case McpTestStateOpen, McpTestStateNeedsLogin, McpTestStateFailed:
+		*v = value
+		return nil
+	}
+	return unknownValue("McpTestState", s)
+}
+
+type McpTestFailureCode string
+
+const (
+	McpTestFailureCodeNotFound          McpTestFailureCode = "not_found"
+	McpTestFailureCodeDisabled          McpTestFailureCode = "disabled"
+	McpTestFailureCodeCredentialSealed  McpTestFailureCode = "credential_sealed"
+	McpTestFailureCodeAuthRequired      McpTestFailureCode = "auth_required"
+	McpTestFailureCodeTimeout           McpTestFailureCode = "timeout"
+	McpTestFailureCodeConnectFailed     McpTestFailureCode = "connect_failed"
+	McpTestFailureCodeConnectionClosed  McpTestFailureCode = "connection_closed"
+	McpTestFailureCodeMalformedResponse McpTestFailureCode = "malformed_response"
+	McpTestFailureCodeServerError       McpTestFailureCode = "server_error"
+	McpTestFailureCodeHTTPError         McpTestFailureCode = "http_error"
+	McpTestFailureCodeCancelled         McpTestFailureCode = "cancelled"
+	McpTestFailureCodeUnknown           McpTestFailureCode = "unknown"
+)
+
+func (v *McpTestFailureCode) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "McpTestFailureCode")
+	if err != nil {
+		return err
+	}
+	switch value := McpTestFailureCode(s); value {
+	case McpTestFailureCodeNotFound, McpTestFailureCodeDisabled, McpTestFailureCodeCredentialSealed, McpTestFailureCodeAuthRequired, McpTestFailureCodeTimeout, McpTestFailureCodeConnectFailed, McpTestFailureCodeConnectionClosed, McpTestFailureCodeMalformedResponse, McpTestFailureCodeServerError, McpTestFailureCodeHTTPError, McpTestFailureCodeCancelled, McpTestFailureCodeUnknown:
+		*v = value
+		return nil
+	}
+	return unknownValue("McpTestFailureCode", s)
+}
+
+// Why a test did not end `open`; `message` is display text, branch on `code`.
+type McpTestFailure struct {
+	Code    McpTestFailureCode `json:"code"`
+	Message string             `json:"message"`
+}
+
+func (v *McpTestFailure) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "McpTestFailure", v.decodeFrom)
+}
+
+func (v *McpTestFailure) decodeFrom(raw map[string]json.RawMessage) error {
+	var out McpTestFailure
+	d := fieldDecoder{raw: raw, owner: "McpTestFailure"}
+	d.required("code", &out.Code)
+	d.required("message", &out.Message)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Outcome of testing one MCP server.
+type McpServerTest struct {
+	Name  string       `json:"name"`
+	State McpTestState `json:"state"`
+	// Tools the server lists; present when `state` is `open`.
+	Tools *int64 `json:"tools,omitempty"`
+	// Present when `state` is not `open`.
+	Reason *McpTestFailure `json:"reason,omitempty"`
+}
+
+func (v *McpServerTest) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "McpServerTest", v.decodeFrom)
+}
+
+func (v *McpServerTest) decodeFrom(raw map[string]json.RawMessage) error {
+	var out McpServerTest
+	d := fieldDecoder{raw: raw, owner: "McpServerTest"}
+	d.required("name", &out.Name)
+	d.required("state", &out.State)
+	d.optional("tools", &out.Tools)
+	d.optional("reason", &out.Reason)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type McpReauthFailureCode string
+
+const (
+	McpReauthFailureCodeNotFound             McpReauthFailureCode = "not_found"
+	McpReauthFailureCodeDisabled             McpReauthFailureCode = "disabled"
+	McpReauthFailureCodeStdioUnsupported     McpReauthFailureCode = "stdio_unsupported"
+	McpReauthFailureCodeMcpRemoteUnsupported McpReauthFailureCode = "mcp_remote_unsupported"
+	McpReauthFailureCodeOauthNotRequired     McpReauthFailureCode = "oauth_not_required"
+	McpReauthFailureCodeClientIDRequired     McpReauthFailureCode = "client_id_required"
+	McpReauthFailureCodeCancelled            McpReauthFailureCode = "cancelled"
+	McpReauthFailureCodeUnknown              McpReauthFailureCode = "unknown"
+)
+
+func (v *McpReauthFailureCode) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "McpReauthFailureCode")
+	if err != nil {
+		return err
+	}
+	switch value := McpReauthFailureCode(s); value {
+	case McpReauthFailureCodeNotFound, McpReauthFailureCodeDisabled, McpReauthFailureCodeStdioUnsupported, McpReauthFailureCodeMcpRemoteUnsupported, McpReauthFailureCodeOauthNotRequired, McpReauthFailureCodeClientIDRequired, McpReauthFailureCodeCancelled, McpReauthFailureCodeUnknown:
+		*v = value
+		return nil
+	}
+	return unknownValue("McpReauthFailureCode", s)
+}
+
+// Why a reauthorization did not complete; `message` is display text, branch on `code`.
+type McpReauthFailure struct {
+	Code    McpReauthFailureCode `json:"code"`
+	Message string               `json:"message"`
+}
+
+func (v *McpReauthFailure) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "McpReauthFailure", v.decodeFrom)
+}
+
+func (v *McpReauthFailure) decodeFrom(raw map[string]json.RawMessage) error {
+	var out McpReauthFailure
+	d := fieldDecoder{raw: raw, owner: "McpReauthFailure"}
+	d.required("code", &out.Code)
+	d.required("message", &out.Message)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type McpConnectionState string
+
+const (
+	McpConnectionStateConnected    McpConnectionState = "connected"
+	McpConnectionStateConnecting   McpConnectionState = "connecting"
+	McpConnectionStateDisconnected McpConnectionState = "disconnected"
+)
+
+func (v *McpConnectionState) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "McpConnectionState")
+	if err != nil {
+		return err
+	}
+	switch value := McpConnectionState(s); value {
+	case McpConnectionStateConnected, McpConnectionStateConnecting, McpConnectionStateDisconnected:
+		*v = value
+		return nil
+	}
+	return unknownValue("McpConnectionState", s)
+}
+
+// Terminal frame of an `mcp_reauth` that answered `started`: exactly one per started reauthorization.
+type McpReauthResultEvent struct {
+	Name  string                    `json:"name"`
+	State McpReauthResultEventState `json:"state"`
+	// Present when `state` is `failed`.
+	Reason *McpReauthFailure `json:"reason,omitempty"`
+	// State of the live server after its credential was applied; absent when this session holds no live connection for it.
+	Connection *McpConnectionState `json:"connection,omitempty"`
+}
+
+func (v *McpReauthResultEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "McpReauthResultEvent", v.decodeFrom)
+}
+
+func (v *McpReauthResultEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out McpReauthResultEvent
+	d := fieldDecoder{raw: raw, owner: "McpReauthResultEvent"}
+	d.constant("type", "mcp_reauth_result")
+	d.required("name", &out.Name)
+	d.required("state", &out.State)
+	d.optional("reason", &out.Reason)
+	d.optional("connection", &out.Connection)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v McpReauthResultEvent) MarshalJSON() ([]byte, error) {
+	type plain McpReauthResultEvent
+	return encodeObject(plain(v), `"type":"mcp_reauth_result"`, nil)
+}
+
+type McpReauthResultEventState string
+
+const (
+	McpReauthResultEventStateCompleted McpReauthResultEventState = "completed"
+	McpReauthResultEventStateFailed    McpReauthResultEventState = "failed"
+)
+
+func (v *McpReauthResultEventState) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "McpReauthResultEventState")
+	if err != nil {
+		return err
+	}
+	switch value := McpReauthResultEventState(s); value {
+	case McpReauthResultEventStateCompleted, McpReauthResultEventStateFailed:
+		*v = value
+		return nil
+	}
+	return unknownValue("McpReauthResultEventState", s)
+}
+
 // Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`.
 type RpcNotification struct {
 	// Value holds one variant, chosen by "type" on decode.
@@ -7399,6 +7624,7 @@ func (DictationEndEvent) isRpcNotification()            {}
 func (BtwDeltaEvent) isRpcNotification()                {}
 func (BtwRecordEvent) isRpcNotification()               {}
 func (ComposerPredictionEvent) isRpcNotification()      {}
+func (McpReauthResultEvent) isRpcNotification()         {}
 func (CommandOutputEvent) isRpcNotification()           {}
 func (SessionInfoUpdateEvent) isRpcNotification()       {}
 func (ConfigUpdateEvent) isRpcNotification()            {}
@@ -7490,6 +7716,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[BtwRecordEvent](raw)
 	case "composer_prediction":
 		value, err = decodeVariant[ComposerPredictionEvent](raw)
+	case "mcp_reauth_result":
+		value, err = decodeVariant[McpReauthResultEvent](raw)
 	case "command_output":
 		value, err = decodeVariant[CommandOutputEvent](raw)
 	case "session_info_update":
@@ -7613,6 +7841,7 @@ func (DictationEndEvent) isRpcServerFrame()            {}
 func (BtwDeltaEvent) isRpcServerFrame()                {}
 func (BtwRecordEvent) isRpcServerFrame()               {}
 func (ComposerPredictionEvent) isRpcServerFrame()      {}
+func (McpReauthResultEvent) isRpcServerFrame()         {}
 func (CommandOutputEvent) isRpcServerFrame()           {}
 func (SessionInfoUpdateEvent) isRpcServerFrame()       {}
 func (ConfigUpdateEvent) isRpcServerFrame()            {}
@@ -7714,6 +7943,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[BtwRecordEvent](raw)
 	case "composer_prediction":
 		value, err = decodeVariant[ComposerPredictionEvent](raw)
+	case "mcp_reauth_result":
+		value, err = decodeVariant[McpReauthResultEvent](raw)
 	case "command_output":
 		value, err = decodeVariant[CommandOutputEvent](raw)
 	case "session_info_update":
@@ -8454,6 +8685,75 @@ func (v *GetBtwHistoryResult) decodeFrom(raw map[string]json.RawMessage) error {
 	}
 	*v = out
 	return nil
+}
+
+type McpTestResult struct {
+	Servers []McpServerTest `json:"servers"`
+}
+
+func (v *McpTestResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "McpTestResult", v.decodeFrom)
+}
+
+func (v *McpTestResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out McpTestResult
+	d := fieldDecoder{raw: raw, owner: "McpTestResult"}
+	d.required("servers", &out.Servers)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type McpReauthResult struct {
+	Name  string               `json:"name"`
+	State McpReauthResultState `json:"state"`
+	// Present when `state` is `started`.
+	AuthorizationURL *string `json:"authorizationUrl,omitempty"`
+	// Provider guidance shown with the URL, when it sends any.
+	Instructions *string `json:"instructions,omitempty"`
+	// Present when `state` is `failed`.
+	Reason *McpReauthFailure `json:"reason,omitempty"`
+}
+
+func (v *McpReauthResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "McpReauthResult", v.decodeFrom)
+}
+
+func (v *McpReauthResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out McpReauthResult
+	d := fieldDecoder{raw: raw, owner: "McpReauthResult"}
+	d.required("name", &out.Name)
+	d.required("state", &out.State)
+	d.optional("authorizationUrl", &out.AuthorizationURL)
+	d.optional("instructions", &out.Instructions)
+	d.optional("reason", &out.Reason)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type McpReauthResultState string
+
+const (
+	McpReauthResultStateStarted McpReauthResultState = "started"
+	McpReauthResultStateFailed  McpReauthResultState = "failed"
+)
+
+func (v *McpReauthResultState) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "McpReauthResultState")
+	if err != nil {
+		return err
+	}
+	switch value := McpReauthResultState(s); value {
+	case McpReauthResultStateStarted, McpReauthResultStateFailed:
+		*v = value
+		return nil
+	}
+	return unknownValue("McpReauthResultState", s)
 }
 
 // NegotiateProtocolCommand holds the parameters of "negotiate_protocol".
@@ -9304,4 +9604,29 @@ func (c Commands) GetBtwHistory(ctx context.Context) ([]BtwHistoryRecord, error)
 	var out GetBtwHistoryResult
 	err := c.call(ctx, "get_btw_history", nil, 0, &out)
 	return out.Records, err
+}
+
+// McpTestCommand holds the parameters of "mcp_test".
+type McpTestCommand struct {
+	Names []string `json:"names"`
+}
+
+// McpTest sends "mcp_test": Connect to each named MCP server live and report whether it is `open` (with its tool count), `needs_login`, or `failed`, each with a closed reason code; one result per name, in order.
+func (c Commands) McpTest(ctx context.Context, p McpTestCommand) ([]McpServerTest, error) {
+	var out McpTestResult
+	err := c.call(ctx, "mcp_test", p, 120*time.Second, &out)
+	return out.Servers, err
+}
+
+// McpReauthCommand holds the parameters of "mcp_reauth".
+type McpReauthCommand struct {
+	Name        string `json:"name"`
+	OpenBrowser *bool  `json:"openBrowser,omitempty"`
+}
+
+// McpReauth sends "mcp_reauth": Start an OAuth login for one MCP server: answers `started` with the authorization URL once the browser flow is waiting, or `failed` with a reason when it cannot start. A `started` answer is followed by exactly one `mcp_reauth_result` frame. `openBrowser` (default true) lets omp open the URL on its own machine.
+func (c Commands) McpReauth(ctx context.Context, p McpReauthCommand) (McpReauthResult, error) {
+	var out McpReauthResult
+	err := c.call(ctx, "mcp_reauth", p, 120*time.Second, &out)
+	return out, err
 }

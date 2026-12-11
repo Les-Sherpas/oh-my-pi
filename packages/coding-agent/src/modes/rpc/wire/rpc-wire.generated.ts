@@ -1744,8 +1744,50 @@ export interface HostUriSchemeDefinition {
 	immutable?: boolean;
 }
 
+/** `open`: the server connected and listed its tools. `needs_login`: it refused with an auth challenge. `failed`: anything else. */
+export type McpTestState = "open" | "needs_login" | "failed";
+
+export type McpTestFailureCode = "not_found" | "disabled" | "credential_sealed" | "auth_required" | "timeout" | "connect_failed" | "connection_closed" | "malformed_response" | "server_error" | "http_error" | "cancelled" | "unknown";
+
+/** Why a test did not end `open`; `message` is display text, branch on `code`. */
+export interface McpTestFailure {
+	code: McpTestFailureCode;
+	message: string;
+}
+
+/** Outcome of testing one MCP server. */
+export interface McpServerTest {
+	name: string;
+	state: McpTestState;
+	/** Tools the server lists; present when `state` is `open`. */
+	tools?: number;
+	/** Present when `state` is not `open`. */
+	reason?: McpTestFailure;
+}
+
+export type McpReauthFailureCode = "not_found" | "disabled" | "stdio_unsupported" | "mcp_remote_unsupported" | "oauth_not_required" | "client_id_required" | "cancelled" | "unknown";
+
+/** Why a reauthorization did not complete; `message` is display text, branch on `code`. */
+export interface McpReauthFailure {
+	code: McpReauthFailureCode;
+	message: string;
+}
+
+export type McpConnectionState = "connected" | "connecting" | "disconnected";
+
+/** Terminal frame of an `mcp_reauth` that answered `started`: exactly one per started reauthorization. */
+export interface McpReauthResultEvent {
+	type: "mcp_reauth_result";
+	name: string;
+	state: "completed" | "failed";
+	/** Present when `state` is `failed`. */
+	reason?: McpReauthFailure;
+	/** State of the live server after its credential was applied; absent when this session holds no live connection for it. */
+	connection?: McpConnectionState;
+}
+
 /** Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`. */
-export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent;
+export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | McpReauthResultEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent;
 
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;
@@ -2161,6 +2203,30 @@ export interface GetBtwHistoryResult {
 	records: BtwHistoryRecord[];
 }
 
+export interface McpTestParams {
+	names: string[];
+}
+
+export interface McpTestResult {
+	servers: McpServerTest[];
+}
+
+export interface McpReauthParams {
+	name: string;
+	openBrowser?: boolean;
+}
+
+export interface McpReauthResult {
+	name: string;
+	state: "started" | "failed";
+	/** Present when `state` is `started`. */
+	authorizationUrl?: string;
+	/** Provider guidance shown with the URL, when it sends any. */
+	instructions?: string;
+	/** Present when `state` is `failed`. */
+	reason?: McpReauthFailure;
+}
+
 /** Every RPC command's parameters and successful response `data`. */
 export interface RpcWireCommands {
 	negotiate_protocol: { params: NegotiateProtocolParams; result: NegotiateProtocolResult };
@@ -2244,4 +2310,6 @@ export interface RpcWireCommands {
 	btw: { params: BtwParams; result: BtwResult };
 	btw_cancel: { params: BtwCancelParams; result: BtwCancelResult };
 	get_btw_history: { params: undefined; result: GetBtwHistoryResult };
+	mcp_test: { params: McpTestParams; result: McpTestResult };
+	mcp_reauth: { params: McpReauthParams; result: McpReauthResult };
 }

@@ -478,4 +478,25 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		result: { records: "BtwHistoryRecord[]" },
 		unwrap: "records",
 	},
+	{
+		name: "mcp_test",
+		doc: "Connect to each named MCP server live and report whether it is `open` (with its tool count), `needs_login`, or `failed`, each with a closed reason code; one result per name, in order.",
+		params: { names: "string[]" },
+		result: { servers: "McpServerTest[]" },
+		unwrap: "servers",
+		timeoutMs: 120_000,
+	},
+	{
+		name: "mcp_reauth",
+		doc: "Start an OAuth login for one MCP server: answers `started` with the authorization URL once the browser flow is waiting, or `failed` with a reason when it cannot start. A `started` answer is followed by exactly one `mcp_reauth_result` frame. `openBrowser` (default true) lets omp open the URL on its own machine.",
+		params: { name: "string", "openBrowser?": "boolean" },
+		result: {
+			name: "string",
+			state: "'started' | 'failed'",
+			"authorizationUrl?": doc("string", "Present when `state` is `started`."),
+			"instructions?": doc("string", "Provider guidance shown with the URL, when it sends any."),
+			"reason?": doc("McpReauthFailure", "Present when `state` is `failed`."),
+		},
+		timeoutMs: 120_000,
+	},
 ];

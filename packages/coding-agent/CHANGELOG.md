@@ -720,6 +720,10 @@
 - `omp size-bench` gives models that reason despite disabled reasoning enough room to answer and marks truncated non-answers as unscored.
 - Anthropic remote compaction preserves retained tool results in summaries when an extension adds messages through a `context` hook ([#22308](https://github.com/can1357/oh-my-pi/issues/22308)).
 - `edit.autoRepair` no longer overwrites concurrent saves. Auto-repair and magic edits also omit prompt and reply contents from `model_usage.completion` entries ([#22270](https://github.com/can1357/oh-my-pi/pull/22270) by [@asuffield](https://github.com/asuffield)).
+### Added
+
+- RPC hosts can test MCP servers with `mcp_test` (each server `open` with its tool count, `needs_login`, or `failed`, with a reason code) and start an MCP login with `mcp_reauth` (the authorization URL, then one `mcp_reauth_result` frame), instead of reading `/mcp test` and `/mcp reauth` text.
+
 ### Fixed
 
 - A login sealed for another omp build (stored by an omp signed by a different team) now reports "credential present but sealed for another omp build: log in again or use the signed build" on MCP connects, `/mcp test` and at startup, instead of a bare 401 or a missing login.

@@ -39,6 +39,7 @@ import {
 	mcpOAuthCredentialId,
 } from "./oauth-flow";
 import type { AuthStorage } from "../session/auth-storage";
+import type { McpReauthRefusalCode } from "./reauth-outcome";
 import type { MCPAuthChallenge, MCPAuthConfig, MCPServerConfig } from "./types";
 
 export function withTimeout<T>(
@@ -165,7 +166,15 @@ export class MCPOAuthCancelledError extends Error {
  * server, …): the message is the guidance itself, so non-interactive callers
  * surface it verbatim instead of wrapping it in a failure prefix.
  */
-export class McpReauthRefusalError extends Error {}
+export class McpReauthRefusalError extends Error {
+	constructor(
+		message: string,
+		readonly code: McpReauthRefusalCode,
+	) {
+		super(message);
+		this.name = "McpReauthRefusalError";
+	}
+}
 
 export interface FoundMcpServer {
 	filePath: string;
@@ -414,6 +423,7 @@ export async function resolveMcpOAuthEndpointsFromServer(
 			usesMcpRemote
 				? `this server proxies OAuth through mcp-remote, which caches tokens machine-wide in ~/.mcp-auth (shared across every OMP profile). Clear ~/.mcp-auth to force a fresh login, or replace the proxy with ${httpHint} so OMP manages OAuth per profile.`
 				: `stdio servers manage their own credentials, so OMP has no OAuth to reauthorize. If the service supports OAuth over HTTP, configure it as ${httpHint} instead.`,
+			usesMcpRemote ? "mcp_remote_unsupported" : "stdio_unsupported",
 		);
 	}
 	let connectionSucceeded = false;
@@ -436,7 +446,10 @@ export async function resolveMcpOAuthEndpointsFromServer(
 				? await discoverOAuthEndpoints(config.url, undefined, undefined, { signal: opts.signal })
 				: null;
 		if (!discovered) {
-			throw new McpReauthRefusalError("Server connection succeeded without OAuth; reauthorization is not required.");
+			throw new McpReauthRefusalError(
+				"Server connection succeeded without OAuth; reauthorization is not required.",
+				"oauth_not_required",
+			);
 		}
 		return discovered;
 	}
@@ -772,7 +785,7 @@ export async function reauthorizeMcpServer(
 ): Promise<McpReauthOutcome> {
 	const { authStorage } = opts;
 	if (found.config.enabled === false) {
-		throw new McpReauthRefusalError(`Server "${name}" is disabled. Run /mcp enable ${name} first.`);
+		throw new McpReauthRefusalError(`Server "${name}" is disabled. Run /mcp enable ${name} first.`, "disabled");
 	}
 
 	const currentAuth = found.config.auth;
