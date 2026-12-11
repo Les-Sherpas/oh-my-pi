@@ -13,7 +13,7 @@ import {
 	listTools,
 	MCPConnectionTimeoutError,
 } from "./client";
-import { MCPSealedCredentialError, MCPTransportError } from "./errors";
+import { MCPTransportError } from "./errors";
 import { MCPManager } from "./manager";
 import { analyzeAuthError } from "./oauth-discovery";
 import type { MCPServerConfig } from "./types";
@@ -22,13 +22,12 @@ export type McpTestState = "open" | "needs_login" | "failed";
 
 /**
  * Why a test did not end `open`.
- * - `needs_login` state: `auth_required` (the server answered 401/403 or an auth challenge), `credential_sealed`.
+ * - `needs_login` state: `auth_required` (the server answered 401/403 or an auth challenge).
  * - `failed` state: everything else.
  */
 export type McpTestFailureCode =
 	| "not_found"
 	| "disabled"
-	| "credential_sealed"
 	| "auth_required"
 	| "timeout"
 	| "connect_failed"
@@ -107,9 +106,6 @@ export function classifyMcpTestFailure(
 	const message = errorMessage(error);
 	if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
 		return { name, state: "failed", reason: { code: "cancelled", message } };
-	}
-	if (error instanceof MCPSealedCredentialError) {
-		return { name, state: "needs_login", reason: { code: "credential_sealed", message } };
 	}
 	if (error instanceof MCPConnectionTimeoutError) {
 		return { name, state: "failed", reason: { code: "timeout", message } };

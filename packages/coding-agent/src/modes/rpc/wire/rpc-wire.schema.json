@@ -6893,7 +6893,6 @@
 			"enum": [
 				"not_found",
 				"disabled",
-				"credential_sealed",
 				"auth_required",
 				"timeout",
 				"connect_failed",
