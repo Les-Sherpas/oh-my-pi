@@ -51,7 +51,7 @@ try {
 	}
 	await $`bun scripts/ci-release-build-binaries.ts --targets ${targets.join(",")}`
 		.cwd(REPO_ROOT)
-		.env({ ...process.env, PI_FORK: "spare-cycles" });
+		.env({ ...process.env, PI_FORK: "les-sherpas" });
 } finally {
 	await restoreVersions();
 	for (const addon of fetchedAddons) await fs.rm(addon, { force: true });

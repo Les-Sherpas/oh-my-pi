@@ -9,13 +9,17 @@ and every fork build names the fork (`homepage`, `desc`) in its formula.
 | Thing | Value |
 | --- | --- |
 | `upstream` | Mirror of can1357 `main`, pushed by `scripts/spare/rebase-onto.sh`. Never commit to it. |
-| `spare-cycles` | Default branch: the upstream release tag the installed omp runs (`v19.4.9`) plus the patch stack, one commit per merged pull request. Pull requests target it. |
+| `les-sherpas` | Default branch: the upstream release tag the installed omp runs (`v19.4.9`) plus the patch stack, one commit per merged pull request. Pull requests target it. |
 | Version | `<upstream>-spare.<n>`, e.g. `19.4.9-spare.1`; `<n>` restarts at 1 on each upstream release. The branch keeps upstream's `version` fields: a release stamps the fork version at build time (`scripts/spare/version.ts`). |
-| Release tag | `v<upstream>-spare.<n>` on a `spare-cycles` commit. Pushing it builds and publishes the release. |
-| Patches | `git log v19.4.9..origin/spare-cycles` (the upstream tag the stack sits on). |
+| Release tag | `v<upstream>-spare.<n>` on a `les-sherpas` commit. Pushing it builds and publishes the release. |
+| Patches | `git log v19.4.9..origin/les-sherpas` (the upstream tag the stack sits on). |
 
-A fork build (`PI_FORK=spare-cycles`, defined at compile time) never updates itself to a stock release: `omp update`
+A fork build (`PI_FORK=les-sherpas`, defined at compile time) never updates itself to a stock release: `omp update`
 refuses and names the tap, and the startup check and auto-updater stand down (`packages/coding-agent/src/fork.ts`).
+
+The branch was renamed from `spare-cycles` to `les-sherpas`. The released `19.4.9-spare.2` binary was compiled with
+`PI_FORK=spare-cycles` and keeps that value; the next release is the first to carry `PI_FORK=les-sherpas`. Any non-empty
+value gives the same behaviour.
 
 ## Install
 
@@ -39,12 +43,12 @@ the tree for clean rebases but Actions is disabled on the fork.
 ## Release
 
 ```sh
-git switch spare-cycles && git pull
+git switch les-sherpas && git pull
 git tag v19.4.9-spare.2 && git push origin v19.4.9-spare.2
 ```
 
 `.woodpecker/release.yaml` runs in a fresh macOS VM of the Mac VM pool (labels `pool: vm`, `size: large`; as the
-unprivileged user `ci`, no host state): fetches the tags and refuses a tag off `spare-cycles` (`check-tag.sh`), installs
+unprivileged user `ci`, no host state): fetches the tags and refuses a tag off `les-sherpas` (`check-tag.sh`), installs
 checksum-pinned bun, gate, `scripts/spare/build-release.ts` (darwin-arm64, darwin-x64, linux-x64, linux-arm64 into
 `dist/spare/<version>/` with `SHA256SUMS`), then `scripts/spare/publish-tap.ts` (binaries to the tap's `omp-v<version>`
 release, then `Formula/omp.rb` from `scripts/spare/omp.rb.template`). It needs two Woodpecker repository secrets:
@@ -103,6 +107,6 @@ bash scripts/spare/rebase-onto.sh v19.4.10
 
 It mirrors upstream `main` to `upstream`, pushes the new tag, and rebases the stack onto it on a
 `spare-rebase/<tag>` branch. Resolve conflicts (`git rebase --continue`), then run the steps it prints: gate, archive the
-old stack as `spare-archive/<old tag>`, force-push the new stack to `spare-cycles` (the one force push of the routine,
+old stack as `spare-archive/<old tag>`, force-push the new stack to `les-sherpas` (the one force push of the routine,
 lease-pinned), tag `v19.4.10-spare.1`. Rebase onto the release the stock tap ships (`brew info can1357/tap/omp`), not
 upstream `main`.
