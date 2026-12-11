@@ -81,6 +81,14 @@ TUI `/plugins enable` and `/plugins disable` refresh the active session's skills
 
 CLI `--dry-run` install validates the cached catalog, scope, existing install, and locally checkable source constraints without fetching plugin repositories or writing plugin state. Uninstall previews retain installed-scope ambiguity checks without removing anything. `upgrade --dry-run` with no id lists each outdated plugin and scope as `from -> to` against the cached catalogs, the pairs a real `upgrade` reinstalls; `omp update --plugins --check` prints the same list. `upgrade name@marketplace --dry-run` lists every scope the real command reinstalls, as an upgrade, reinstall (same version) or downgrade, because naming a plugin always forces a reinstall of the catalog's current version. Neither installs anything. `upgrade` of an npm/git plugin, `marketplace add`, `remove` and `update`, `enable` and `disable` reject `--dry-run` with an error and change nothing. TUI/ACP/RPC slash commands do not accept `--dry-run`.
 
+### `omp plugin list --json` schema
+
+`omp plugin list --json` prints `{ schemaVersion, npm, marketplace }`. `schemaVersion` is an integer, currently `1`. The contract is [`packages/coding-agent/src/cli/plugin-list.schema.json`](../packages/coding-agent/src/cli/plugin-list.schema.json) (JSON Schema 2020-12); its test fails when the output and the schema disagree.
+
+Stability: adding, removing or retyping any field, or changing what a value means, is a breaking change and ships with a new `schemaVersion`. Readers MUST check `schemaVersion` and reject values they do not know.
+
+`npm` holds the user-scope npm, git and linked plugins; `marketplace` holds marketplace installs, project scope first. `manifest` is the plugin's own `omp` field and is not validated by omp, so its keys beyond `version` are outside this contract.
+
 ## Marketplace sources
 
 When you run `/marketplace add <source>`, the system classifies the source:
