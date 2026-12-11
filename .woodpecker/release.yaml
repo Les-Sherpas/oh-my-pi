@@ -13,7 +13,7 @@
 #            it would write; publishes nothing. A failed release is re-run by restarting its tag pipeline.
 #
 # Secrets (repository, never printed):
-#   source_token        events tag, manual. A fine-grained PAT with Contents read on spare-cycles/oh-my-pi. The repository
+#   source_token        events tag, manual. A fine-grained PAT with Contents read on Les-Sherpas/oh-my-pi. The repository
 #                       is private and the clone step's credentials do not outlive it on this backend: check-tag.sh and
 #                       build-release.ts fetch spare-cycles, the release tag and the upstream tag, which only the
 #                       `fetch` step does, with the token in a header that lives in that step's environment alone.
@@ -66,7 +66,7 @@ steps:
       - |
         set -euo pipefail
         . "$HOME/release.env"
-        : "$${SOURCE_TOKEN:?the source_token secret is empty: a PAT with Contents read on spare-cycles/oh-my-pi}"
+        : "$${SOURCE_TOKEN:?the source_token secret is empty: a PAT with Contents read on Les-Sherpas/oh-my-pi}"
         auth="$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 | tr -d '\n')"
         # git reads the header from its environment: an argument would show the token to every process list on the host.
         export GIT_CONFIG_COUNT=1
