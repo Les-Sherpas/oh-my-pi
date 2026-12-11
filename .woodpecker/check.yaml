@@ -1,8 +1,8 @@
-# The fork's merge gate (scripts/spare/gate.sh) on every pull request and on spare-cycles. See FORK.md.
+# The fork's merge gate (scripts/spare/gate.sh) on every pull request and on les-sherpas. See FORK.md.
 when:
   - event: pull_request
   - event: push
-    branch: spare-cycles
+    branch: les-sherpas
   - event: manual
 
 steps:

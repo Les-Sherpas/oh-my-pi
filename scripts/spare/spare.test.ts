@@ -39,7 +39,7 @@ describe("check-tag.sh", () => {
 	async function repoWithBranch(): Promise<{ onBranch: string; offBranch: string }> {
 		dir = await fs.mkdtemp(path.join(os.tmpdir(), "check-tag-"));
 		const git = (...args: string[]) => $`git -c user.name=t -c user.email=t@t ${args}`.cwd(dir!).quiet();
-		await git("init", "-q", "-b", "spare-cycles");
+		await git("init", "-q", "-b", "les-sherpas");
 		await git("commit", "-q", "--allow-empty", "-m", "on branch");
 		const onBranch = (await git("rev-parse", "HEAD").text()).trim();
 		await git("switch", "-q", "-c", "stray");
@@ -49,16 +49,16 @@ describe("check-tag.sh", () => {
 		return { onBranch, offBranch };
 	}
 
-	test("accepts a commit on spare-cycles", async () => {
+	test("accepts a commit on les-sherpas", async () => {
 		const { onBranch } = await repoWithBranch();
 		expect((await $`bash ${checkTag} ${onBranch}`.cwd(dir!).quiet().nothrow()).exitCode).toBe(0);
 	});
 
-	test("refuses a tagged commit that is not on spare-cycles", async () => {
+	test("refuses a tagged commit that is not on les-sherpas", async () => {
 		const { offBranch } = await repoWithBranch();
 		const result = await $`bash ${checkTag} ${offBranch}`.cwd(dir!).quiet().nothrow();
 		expect(result.exitCode).toBe(1);
-		expect(result.stderr.toString()).toContain("not on origin/spare-cycles");
+		expect(result.stderr.toString()).toContain("not on origin/les-sherpas");
 	});
 });
 

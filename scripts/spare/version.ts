@@ -1,6 +1,6 @@
 /**
- * The spare-cycles fork's version scheme: `<upstream>-spare.<n>` (e.g. `19.4.9-spare.1`), tagged `v<upstream>-spare.<n>`
- * on the `spare-cycles` branch. The branch keeps upstream's `version` fields; a release stamps the fork version into
+ * The les-sherpas fork's version scheme: `<upstream>-spare.<n>` (e.g. `19.4.9-spare.1`), tagged `v<upstream>-spare.<n>`
+ * on the `les-sherpas` branch. The branch keeps upstream's `version` fields; a release stamps the fork version into
  * every workspace package.json at build time only, so the patch stack never conflicts on a version bump.
  */
 import * as fs from "node:fs/promises";
