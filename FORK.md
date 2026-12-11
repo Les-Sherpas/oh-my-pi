@@ -93,8 +93,7 @@ brew uninstall can1357/tap/omp && brew install les-sherpas/tap/omp
 bash scripts/spare/migrate-credential-key.sh import     # checks the fork is signed by G8B3Z5UKYV, swaps the Keychain item
 ```
 
-Nothing may run the stock omp between the two steps. Rows that already became unreadable (see the startup warning
-"Stored logins are present but sealed for another omp build") need a re-login: `/mcp reauth <name>`, `/login`.
+Nothing may run the stock omp between the two steps. Rows that already became unreadable need a re-login: `/mcp reauth <name>`, `/login`.
 
 ## Moving to a new upstream release
 

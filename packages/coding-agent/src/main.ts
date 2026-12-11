@@ -96,7 +96,6 @@ import {
 	scheduleMarketplaceAutoUpdate,
 	type MarketplaceAutoUpdateOptions,
 } from "./extensibility/plugins/marketplace-auto-update";
-import { isManagedMCPOAuthCredentialId } from "./mcp/oauth-flow";
 import type { MCPManager } from "./mcp";
 import { cfgMcpAllowedServers } from "./mcp/settings";
 import type { InteractiveMode } from "./modes/interactive-mode";
@@ -2633,9 +2632,6 @@ export async function runRootCommand(
 		const modelPresetWarning = unsavedModelPresetWarning(session.settings);
 		if (modelPresetWarning) notifs.push({ kind: "warn", message: modelPresetWarning });
 
-		const sealedProviders = modelRegistry.authStorage.credentials.sealedProviders();
-		if (sealedProviders.length > 0) startupWarning(describeSealedCredentials(sealedProviders));
-
 		if (modelFallbackMessage) {
 			notifs.push({ kind: "warn", message: modelFallbackMessage });
 			// Non-interactive runs report a substitute model on stderr; a run with no model reports below.
@@ -2787,15 +2783,4 @@ export async function main(args: string[]): Promise<void> {
 	registerLocalInferenceApi();
 	const { runCli } = await import("./cli");
 	await runCli(args.length === 0 ? ["launch"] : args);
-}
-
-/** The startup warning for logins sealed for another omp build; MCP login ids carry server URLs, so only their count shows. */
-function describeSealedCredentials(sealedProviders: readonly string[]): string {
-	const mcpLogins = sealedProviders.filter(provider => isManagedMCPOAuthCredentialId(provider)).length;
-	const providers = sealedProviders.filter(provider => !isManagedMCPOAuthCredentialId(provider));
-	const parts = [
-		...(providers.length > 0 ? [`providers ${providers.join(", ")}`] : []),
-		...(mcpLogins > 0 ? [`${mcpLogins} MCP server login(s)`] : []),
-	];
-	return `Stored logins are present but sealed for another omp build (${parts.join("; ")}): this build cannot read the credential vault key that sealed them. Log in again (/login, /mcp reauth <name>) or use the signed build that stored them.`;
 }

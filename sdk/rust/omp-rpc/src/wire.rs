@@ -5502,8 +5502,6 @@ pub enum McpTestFailureCode {
 	NotFound,
 	#[serde(rename = "disabled")]
 	Disabled,
-	#[serde(rename = "credential_sealed")]
-	CredentialSealed,
 	#[serde(rename = "auth_required")]
 	AuthRequired,
 	#[serde(rename = "timeout")]
@@ -5530,7 +5528,6 @@ impl McpTestFailureCode {
 		match self {
 			Self::NotFound => "not_found",
 			Self::Disabled => "disabled",
-			Self::CredentialSealed => "credential_sealed",
 			Self::AuthRequired => "auth_required",
 			Self::Timeout => "timeout",
 			Self::ConnectFailed => "connect_failed",

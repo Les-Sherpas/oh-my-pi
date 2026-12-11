@@ -235,25 +235,4 @@ describe("sealed credential rows", () => {
 		expect(vaultless.listAuthCredentials(PROVIDER).map(row => row.credential)).toEqual([login]);
 		vaultless.close();
 	});
-
-	it("names the providers whose rows this store cannot open, so callers can say why a login vanished", async () => {
-		const sealing = open({ cipher, encrypt: true });
-		await sealing.upsertAuthCredential(PROVIDER, login);
-		sealing.close();
-		const plain = open();
-		await plain.upsertAuthCredential("perplexity", { type: "api_key", key: "pplx-plaintext" });
-		plain.close();
-
-		const keyHolder = open({ cipher });
-		expect(keyHolder.listSealedProviders()).toEqual([]);
-		keyHolder.close();
-
-		// An omp that may not read the vault (signed by another team) has no cipher; another vault key opens nothing.
-		for (const options of [{}, { cipher: new CredentialCipher(new Uint8Array(32).fill(9)) }]) {
-			const stranger = open(options);
-			expect(stranger.listSealedProviders()).toEqual([PROVIDER]);
-			expect(stranger.listAuthCredentials().map(row => row.provider)).toEqual(["perplexity"]);
-			stranger.close();
-		}
-	});
 });
