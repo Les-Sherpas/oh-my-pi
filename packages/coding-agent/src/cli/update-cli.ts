@@ -2453,7 +2453,7 @@ async function runManagedUpdate(
  */
 export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutcome> {
 	if (IS_FORK) {
-		const reason = `omp ${VERSION} is the spare-cycles fork; update it with \`brew upgrade ${FORK_TAP_FORMULA}\`.`;
+		const reason = `omp ${VERSION} is the les-sherpas fork; update it with \`brew upgrade ${FORK_TAP_FORMULA}\`.`;
 		console.log(chalk.yellow(reason));
 		return { kind: "unsupported", reason };
 	}

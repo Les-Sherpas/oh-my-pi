@@ -15,7 +15,7 @@
 # Secrets (repository, never printed):
 #   source_token        events tag, manual. A fine-grained PAT with Contents read on Les-Sherpas/oh-my-pi. The repository
 #                       is private and the clone step's credentials do not outlive it on this backend: check-tag.sh and
-#                       build-release.ts fetch spare-cycles, the release tag and the upstream tag, which only the
+#                       build-release.ts fetch les-sherpas, the release tag and the upstream tag, which only the
 #                       `fetch` step does, with the token in a header that lives in that step's environment alone.
 #   homebrew_tap_token  event tag. A fine-grained PAT scoped to Les-Sherpas/homebrew-tap only (Contents read-write),
 #                       exposed to the publish step alone; the build steps never see either token.
@@ -54,8 +54,8 @@ steps:
         { printf 'TAG=%q\n' "$tag"; printf 'UPSTREAM_TAG=%q\n' "v$${BASH_REMATCH[1]}"; printf 'PUBLISH=%q\n' "$publish"; } >"$HOME/release.env"
         cat "$HOME/release.env"
 
-  # Fetches spare-cycles, the release tag and the upstream tag the stack sits on, checks the tag out (a manual run starts
-  # on a branch), refuses a tag off spare-cycles, and lets the partial clone fetch the trees build-release.ts diffs, so
+  # Fetches les-sherpas, the release tag and the upstream tag the stack sits on, checks the tag out (a manual run starts
+  # on a branch), refuses a tag off les-sherpas, and lets the partial clone fetch the trees build-release.ts diffs, so
   # no later step needs the network for git.
   - name: fetch
     image: bash
