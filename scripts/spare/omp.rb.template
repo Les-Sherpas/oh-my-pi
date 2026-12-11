@@ -1,10 +1,10 @@
 require_relative "../lib/github_release_asset"
 
-# omp built from the spare-cycles fork (https://github.com/spare-cycles/oh-my-pi) of can1357/oh-my-pi, MIT licensed.
+# omp built from the Les-Sherpas fork (https://github.com/Les-Sherpas/oh-my-pi) of can1357/oh-my-pi, MIT licensed.
 # Written by scripts/spare/publish-tap.ts in the fork from scripts/spare/omp.rb.template: edit the template, not this.
 class Omp < Formula
-  desc "Coding agent with the IDE wired in (spare-cycles fork of oh-my-pi)"
-  homepage "https://github.com/spare-cycles/oh-my-pi"
+  desc "Coding agent with the IDE wired in (Les-Sherpas fork of oh-my-pi)"
+  homepage "https://github.com/Les-Sherpas/oh-my-pi"
   version "{{VERSION}}"
   license "MIT"
 

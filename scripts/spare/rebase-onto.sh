@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Moves the fork's patch stack onto a new upstream release: bash scripts/spare/rebase-onto.sh v19.4.10
-# Remotes: origin = spare-cycles/oh-my-pi, upstream = can1357/oh-my-pi. Stops on a conflict like any rebase: resolve,
+# Remotes: origin = Les-Sherpas/oh-my-pi, upstream = can1357/oh-my-pi. Stops on a conflict like any rebase: resolve,
 # `git rebase --continue`, then follow the printed steps. FORK.md has the whole routine.
 set -euo pipefail
 new="${1:?usage: rebase-onto.sh <upstream release tag, e.g. v19.4.10>}"

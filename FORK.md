@@ -1,4 +1,4 @@
-# spare-cycles/oh-my-pi
+# Les-Sherpas/oh-my-pi
 
 A fork of [can1357/oh-my-pi](https://github.com/can1357/oh-my-pi) carrying the patches Overlord needs from omp before
 (or instead of) upstreaming them. omp is MIT licensed; `LICENSE` and its copyright lines stay as upstream wrote them,
@@ -48,7 +48,7 @@ unprivileged user `ci`, no host state): fetches the tags and refuses a tag off `
 checksum-pinned bun, gate, `scripts/spare/build-release.ts` (darwin-arm64, darwin-x64, linux-x64, linux-arm64 into
 `dist/spare/<version>/` with `SHA256SUMS`), then `scripts/spare/publish-tap.ts` (binaries to the tap's `omp-v<version>`
 release, then `Formula/omp.rb` from `scripts/spare/omp.rb.template`). It needs two Woodpecker repository secrets:
-`source_token` (events tag and manual; a fine-grained PAT with Contents read on `spare-cycles/oh-my-pi`, which the VM
+`source_token` (events tag and manual; a fine-grained PAT with Contents read on `Les-Sherpas/oh-my-pi`, which the VM
 needs to fetch from the private repository) and `homebrew_tap_token` (event tag; scoped to `Les-Sherpas/homebrew-tap`
 only, contents read-write, exposed to the publish step alone). A dry run: Run pipeline with the variable
 `TAG=v19.4.9-spare.1` builds that tag and prints the formula without publishing.
