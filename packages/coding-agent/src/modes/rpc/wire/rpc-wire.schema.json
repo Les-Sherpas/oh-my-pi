@@ -901,6 +901,28 @@
 				"timeoutMs": null,
 				"completion": null,
 				"clientOmit": []
+			},
+			{
+				"name": "mcp_test",
+				"doc": "Connect to each named MCP server live and report whether it is `open` (with its tool count), `needs_login`, or `failed`, each with a closed reason code; one result per name, in order.",
+				"params": "McpTestParams",
+				"result": "McpTestResult",
+				"nullable": false,
+				"unwrap": "servers",
+				"timeoutMs": 120000,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "mcp_reauth",
+				"doc": "Start an OAuth login for one MCP server: answers `started` with the authorization URL once the browser flow is waiting, or `failed` with a reason when it cannot start. A `started` answer is followed by exactly one `mcp_reauth_result` frame. `openBrowser` (default true) lets omp open the URL on its own machine.",
+				"params": "McpReauthParams",
+				"result": "McpReauthResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": 120000,
+				"completion": null,
+				"clientOmit": []
 			}
 		]
 	},
@@ -6595,6 +6617,141 @@
 				"scheme"
 			]
 		},
+		"McpTestState": {
+			"enum": [
+				"open",
+				"needs_login",
+				"failed"
+			],
+			"type": "string",
+			"description": "`open`: the server connected and listed its tools. `needs_login`: it refused with an auth challenge. `failed`: anything else."
+		},
+		"McpTestFailureCode": {
+			"enum": [
+				"not_found",
+				"disabled",
+				"credential_sealed",
+				"auth_required",
+				"timeout",
+				"connect_failed",
+				"connection_closed",
+				"malformed_response",
+				"server_error",
+				"http_error",
+				"cancelled",
+				"unknown"
+			],
+			"type": "string"
+		},
+		"McpTestFailure": {
+			"type": "object",
+			"properties": {
+				"code": {
+					"$ref": "#/$defs/McpTestFailureCode"
+				},
+				"message": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"code",
+				"message"
+			],
+			"description": "Why a test did not end `open`; `message` is display text, branch on `code`."
+		},
+		"McpServerTest": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"state": {
+					"$ref": "#/$defs/McpTestState"
+				},
+				"tools": {
+					"type": "integer",
+					"description": "Tools the server lists; present when `state` is `open`."
+				},
+				"reason": {
+					"$ref": "#/$defs/McpTestFailure",
+					"description": "Present when `state` is not `open`."
+				}
+			},
+			"required": [
+				"name",
+				"state"
+			],
+			"description": "Outcome of testing one MCP server."
+		},
+		"McpReauthFailureCode": {
+			"enum": [
+				"not_found",
+				"disabled",
+				"stdio_unsupported",
+				"mcp_remote_unsupported",
+				"oauth_not_required",
+				"client_id_required",
+				"cancelled",
+				"unknown"
+			],
+			"type": "string"
+		},
+		"McpReauthFailure": {
+			"type": "object",
+			"properties": {
+				"code": {
+					"$ref": "#/$defs/McpReauthFailureCode"
+				},
+				"message": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"code",
+				"message"
+			],
+			"description": "Why a reauthorization did not complete; `message` is display text, branch on `code`."
+		},
+		"McpConnectionState": {
+			"enum": [
+				"connected",
+				"connecting",
+				"disconnected"
+			],
+			"type": "string"
+		},
+		"McpReauthResultEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "mcp_reauth_result"
+				},
+				"name": {
+					"type": "string"
+				},
+				"state": {
+					"enum": [
+						"completed",
+						"failed"
+					],
+					"type": "string"
+				},
+				"reason": {
+					"$ref": "#/$defs/McpReauthFailure",
+					"description": "Present when `state` is `failed`."
+				},
+				"connection": {
+					"$ref": "#/$defs/McpConnectionState",
+					"description": "State of the live server after its credential was applied; absent when this session holds no live connection for it."
+				}
+			},
+			"required": [
+				"type",
+				"name",
+				"state"
+			],
+			"description": "Terminal frame of an `mcp_reauth` that answered `started`: exactly one per started reauthorization."
+		},
 		"RpcNotification": {
 			"anyOf": [
 				{
@@ -6653,6 +6810,9 @@
 				},
 				{
 					"$ref": "#/$defs/ComposerPredictionEvent"
+				},
+				{
+					"$ref": "#/$defs/McpReauthResultEvent"
 				},
 				{
 					"$ref": "#/$defs/CommandOutputEvent"
@@ -7876,6 +8036,79 @@
 			},
 			"required": [
 				"records"
+			]
+		},
+		"McpTestParams": {
+			"type": "object",
+			"properties": {
+				"names": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				}
+			},
+			"required": [
+				"names"
+			]
+		},
+		"McpTestResult": {
+			"type": "object",
+			"properties": {
+				"servers": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/McpServerTest"
+					}
+				}
+			},
+			"required": [
+				"servers"
+			]
+		},
+		"McpReauthParams": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"openBrowser": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"name"
+			]
+		},
+		"McpReauthResult": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"state": {
+					"enum": [
+						"started",
+						"failed"
+					],
+					"type": "string"
+				},
+				"authorizationUrl": {
+					"type": "string",
+					"description": "Present when `state` is `started`."
+				},
+				"instructions": {
+					"type": "string",
+					"description": "Provider guidance shown with the URL, when it sends any."
+				},
+				"reason": {
+					"$ref": "#/$defs/McpReauthFailure",
+					"description": "Present when `state` is `failed`."
+				}
+			},
+			"required": [
+				"name",
+				"state"
 			]
 		}
 	}

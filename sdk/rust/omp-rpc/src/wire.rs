@@ -5399,6 +5399,173 @@ pub struct HostUriSchemeDefinition {
 	pub immutable: Option<bool>,
 }
 
+/// `open`: the server connected and listed its tools. `needs_login`: it refused with an auth challenge. `failed`: anything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum McpTestState {
+	#[serde(rename = "open")]
+	Open,
+	#[serde(rename = "needs_login")]
+	NeedsLogin,
+	#[serde(rename = "failed")]
+	Failed,
+}
+
+impl McpTestState {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Open => "open",
+			Self::NeedsLogin => "needs_login",
+			Self::Failed => "failed",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum McpTestFailureCode {
+	#[serde(rename = "not_found")]
+	NotFound,
+	#[serde(rename = "disabled")]
+	Disabled,
+	#[serde(rename = "credential_sealed")]
+	CredentialSealed,
+	#[serde(rename = "auth_required")]
+	AuthRequired,
+	#[serde(rename = "timeout")]
+	Timeout,
+	#[serde(rename = "connect_failed")]
+	ConnectFailed,
+	#[serde(rename = "connection_closed")]
+	ConnectionClosed,
+	#[serde(rename = "malformed_response")]
+	MalformedResponse,
+	#[serde(rename = "server_error")]
+	ServerError,
+	#[serde(rename = "http_error")]
+	HttpError,
+	#[serde(rename = "cancelled")]
+	Cancelled,
+	#[serde(rename = "unknown")]
+	Unknown,
+}
+
+impl McpTestFailureCode {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::NotFound => "not_found",
+			Self::Disabled => "disabled",
+			Self::CredentialSealed => "credential_sealed",
+			Self::AuthRequired => "auth_required",
+			Self::Timeout => "timeout",
+			Self::ConnectFailed => "connect_failed",
+			Self::ConnectionClosed => "connection_closed",
+			Self::MalformedResponse => "malformed_response",
+			Self::ServerError => "server_error",
+			Self::HttpError => "http_error",
+			Self::Cancelled => "cancelled",
+			Self::Unknown => "unknown",
+		}
+	}
+}
+
+/// Why a test did not end `open`; `message` is display text, branch on `code`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpTestFailure {
+	pub code: McpTestFailureCode,
+	pub message: String,
+}
+
+/// Outcome of testing one MCP server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpServerTest {
+	pub name: String,
+	pub state: McpTestState,
+	/// Tools the server lists; present when `state` is `open`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tools: Option<i64>,
+	/// Present when `state` is not `open`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<McpTestFailure>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum McpReauthFailureCode {
+	#[serde(rename = "not_found")]
+	NotFound,
+	#[serde(rename = "disabled")]
+	Disabled,
+	#[serde(rename = "stdio_unsupported")]
+	StdioUnsupported,
+	#[serde(rename = "mcp_remote_unsupported")]
+	McpRemoteUnsupported,
+	#[serde(rename = "oauth_not_required")]
+	OauthNotRequired,
+	#[serde(rename = "client_id_required")]
+	ClientIdRequired,
+	#[serde(rename = "cancelled")]
+	Cancelled,
+	#[serde(rename = "unknown")]
+	Unknown,
+}
+
+impl McpReauthFailureCode {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::NotFound => "not_found",
+			Self::Disabled => "disabled",
+			Self::StdioUnsupported => "stdio_unsupported",
+			Self::McpRemoteUnsupported => "mcp_remote_unsupported",
+			Self::OauthNotRequired => "oauth_not_required",
+			Self::ClientIdRequired => "client_id_required",
+			Self::Cancelled => "cancelled",
+			Self::Unknown => "unknown",
+		}
+	}
+}
+
+/// Why a reauthorization did not complete; `message` is display text, branch on `code`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpReauthFailure {
+	pub code: McpReauthFailureCode,
+	pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum McpConnectionState {
+	#[serde(rename = "connected")]
+	Connected,
+	#[serde(rename = "connecting")]
+	Connecting,
+	#[serde(rename = "disconnected")]
+	Disconnected,
+}
+
+impl McpConnectionState {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Connected => "connected",
+			Self::Connecting => "connecting",
+			Self::Disconnected => "disconnected",
+		}
+	}
+}
+
+/// Terminal frame of an `mcp_reauth` that answered `started`: exactly one per started reauthorization.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpReauthResultEvent {
+	pub name: String,
+	pub state: McpReauthResultEventState,
+	/// Present when `state` is `failed`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<McpReauthFailure>,
+	/// State of the live server after its credential was applied; absent when this session holds no live connection for it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub connection: Option<McpConnectionState>,
+}
+
 /// Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RpcNotification {
@@ -5438,6 +5605,8 @@ pub enum RpcNotification {
 	BtwRecord(BtwRecordEvent),
 	/// The composer's next-prompt offer changed: alternatives (most likely first, one unless `composer.predictionAlternatives`) after a completed turn, or null when retired (typing past it, a new turn, a session change, predictions turned off). Show it over an empty draft or a prefix of the offered text; Tab or Right inserts it without sending.
 	ComposerPrediction(ComposerPredictionEvent),
+	/// Terminal frame of an `mcp_reauth` that answered `started`: exactly one per started reauthorization.
+	McpReauthResult(McpReauthResultEvent),
 	/// Output of a builtin slash command.
 	CommandOutput(CommandOutputEvent),
 	/// A builtin slash command changed the session title.
@@ -5475,6 +5644,7 @@ impl RpcNotification {
 			Some("btw_delta") => |value| serde_json::from_value(value).map(Self::BtwDelta),
 			Some("btw_record") => |value| serde_json::from_value(value).map(Self::BtwRecord),
 			Some("composer_prediction") => |value| serde_json::from_value(value).map(Self::ComposerPrediction),
+			Some("mcp_reauth_result") => |value| serde_json::from_value(value).map(Self::McpReauthResult),
 			Some("command_output") => |value| serde_json::from_value(value).map(Self::CommandOutput),
 			Some("session_info_update") => |value| serde_json::from_value(value).map(Self::SessionInfoUpdate),
 			Some("config_update") => |value| serde_json::from_value(value).map(Self::ConfigUpdate),
@@ -5508,6 +5678,7 @@ impl Serialize for RpcNotification {
 			Self::BtwDelta(member) => serialize_tagged(member, &[("type", "btw_delta")], serializer),
 			Self::BtwRecord(member) => serialize_tagged(member, &[("type", "btw_record")], serializer),
 			Self::ComposerPrediction(member) => serialize_tagged(member, &[("type", "composer_prediction")], serializer),
+			Self::McpReauthResult(member) => serialize_tagged(member, &[("type", "mcp_reauth_result")], serializer),
 			Self::CommandOutput(member) => serialize_tagged(member, &[("type", "command_output")], serializer),
 			Self::SessionInfoUpdate(member) => serialize_tagged(member, &[("type", "session_info_update")], serializer),
 			Self::ConfigUpdate(member) => serialize_tagged(member, &[("type", "config_update")], serializer),
@@ -5543,7 +5714,7 @@ impl RpcServerFrame {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
 			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
-			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "composer_prediction" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
+			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "composer_prediction" | "mcp_reauth_result" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -6138,6 +6309,38 @@ pub struct GetBtwHistoryResult {
 	pub records: Vec<BtwHistoryRecord>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpTestParams {
+	pub names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpTestResult {
+	pub servers: Vec<McpServerTest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpReauthParams {
+	pub name: String,
+	#[serde(rename = "openBrowser", default, skip_serializing_if = "Option::is_none")]
+	pub open_browser: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpReauthResult {
+	pub name: String,
+	pub state: McpReauthResultState,
+	/// Present when `state` is `started`.
+	#[serde(rename = "authorizationUrl", default, skip_serializing_if = "Option::is_none")]
+	pub authorization_url: Option<String>,
+	/// Provider guidance shown with the URL, when it sends any.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub instructions: Option<String>,
+	/// Present when `state` is `failed`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<McpReauthFailure>,
+}
+
 /// The constant `"image"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct LitImage;
@@ -6500,6 +6703,42 @@ impl HostUriResultContentType {
 			Self::TextMarkdown => "text/markdown",
 			Self::ApplicationJson => "application/json",
 			Self::TextPlain => "text/plain",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum McpReauthResultEventState {
+	#[serde(rename = "completed")]
+	Completed,
+	#[serde(rename = "failed")]
+	Failed,
+}
+
+impl McpReauthResultEventState {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Completed => "completed",
+			Self::Failed => "failed",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum McpReauthResultState {
+	#[serde(rename = "started")]
+	Started,
+	#[serde(rename = "failed")]
+	Failed,
+}
+
+impl McpReauthResultState {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Started => "started",
+			Self::Failed => "failed",
 		}
 	}
 }
@@ -7989,5 +8228,39 @@ impl Command for GetBtwHistoryCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<GetBtwHistoryResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.records)
+	}
+}
+
+/// Connect to each named MCP server live and report whether it is `open` (with its tool count), `needs_login`, or `failed`, each with a closed reason code; one result per name, in order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpTestCommand {
+	pub names: Vec<String>,
+}
+
+impl Command for McpTestCommand {
+	const NAME: &'static str = "mcp_test";
+	const TIMEOUT_MS: Option<u64> = Some(120000);
+	type Output = Vec<McpServerTest>;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<McpTestResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.servers)
+	}
+}
+
+/// Start an OAuth login for one MCP server: answers `started` with the authorization URL once the browser flow is waiting, or `failed` with a reason when it cannot start. A `started` answer is followed by exactly one `mcp_reauth_result` frame. `openBrowser` (default true) lets omp open the URL on its own machine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpReauthCommand {
+	pub name: String,
+	#[serde(rename = "openBrowser", default, skip_serializing_if = "Option::is_none")]
+	pub open_browser: Option<bool>,
+}
+
+impl Command for McpReauthCommand {
+	const NAME: &'static str = "mcp_reauth";
+	const TIMEOUT_MS: Option<u64> = Some(120000);
+	type Output = McpReauthResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<McpReauthResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }

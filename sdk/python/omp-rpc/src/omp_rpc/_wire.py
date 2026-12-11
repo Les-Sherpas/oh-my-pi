@@ -206,6 +206,27 @@ _TOOL_LOAD_MODE_VALUES: Final[frozenset[str]] = frozenset({"essential", "discove
 _decode_tool_load_mode = cast("Decoder[ToolLoadMode]", literal(_TOOL_LOAD_MODE_VALUES))
 
 
+McpTestState: TypeAlias = Literal["open", "needs_login", "failed"]
+"""`open`: the server connected and listed its tools. `needs_login`: it refused with an auth challenge. `failed`: anything else."""
+_MCP_TEST_STATE_VALUES: Final[frozenset[str]] = frozenset({"open", "needs_login", "failed"})
+_decode_mcp_test_state = cast("Decoder[McpTestState]", literal(_MCP_TEST_STATE_VALUES))
+
+
+McpTestFailureCode: TypeAlias = Literal["not_found", "disabled", "credential_sealed", "auth_required", "timeout", "connect_failed", "connection_closed", "malformed_response", "server_error", "http_error", "cancelled", "unknown"]
+_MCP_TEST_FAILURE_CODE_VALUES: Final[frozenset[str]] = frozenset({"not_found", "disabled", "credential_sealed", "auth_required", "timeout", "connect_failed", "connection_closed", "malformed_response", "server_error", "http_error", "cancelled", "unknown"})
+_decode_mcp_test_failure_code = cast("Decoder[McpTestFailureCode]", literal(_MCP_TEST_FAILURE_CODE_VALUES))
+
+
+McpReauthFailureCode: TypeAlias = Literal["not_found", "disabled", "stdio_unsupported", "mcp_remote_unsupported", "oauth_not_required", "client_id_required", "cancelled", "unknown"]
+_MCP_REAUTH_FAILURE_CODE_VALUES: Final[frozenset[str]] = frozenset({"not_found", "disabled", "stdio_unsupported", "mcp_remote_unsupported", "oauth_not_required", "client_id_required", "cancelled", "unknown"})
+_decode_mcp_reauth_failure_code = cast("Decoder[McpReauthFailureCode]", literal(_MCP_REAUTH_FAILURE_CODE_VALUES))
+
+
+McpConnectionState: TypeAlias = Literal["connected", "connecting", "disconnected"]
+_MCP_CONNECTION_STATE_VALUES: Final[frozenset[str]] = frozenset({"connected", "connecting", "disconnected"})
+_decode_mcp_connection_state = cast("Decoder[McpConnectionState]", literal(_MCP_CONNECTION_STATE_VALUES))
+
+
 class TextContent(TypedDict):
     type: Literal["text"]
     text: str
@@ -1858,6 +1879,43 @@ class HostUriSchemeDefinition:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class McpTestFailure:
+    """Why a test did not end `open`; `message` is display text, branch on `code`."""
+    code: McpTestFailureCode
+    message: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class McpServerTest:
+    """Outcome of testing one MCP server."""
+    name: str
+    state: McpTestState
+    tools: int | None = None
+    """Tools the server lists; present when `state` is `open`."""
+    reason: McpTestFailure | None = None
+    """Present when `state` is not `open`."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class McpReauthFailure:
+    """Why a reauthorization did not complete; `message` is display text, branch on `code`."""
+    code: McpReauthFailureCode
+    message: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class McpReauthResultEvent:
+    """Terminal frame of an `mcp_reauth` that answered `started`: exactly one per started reauthorization."""
+    type: Literal["mcp_reauth_result"] = "mcp_reauth_result"
+    name: str
+    state: Literal["completed", "failed"]
+    reason: McpReauthFailure | None = None
+    """Present when `state` is `failed`."""
+    connection: McpConnectionState | None = None
+    """State of the live server after its credential was applied; absent when this session holds no live connection for it."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class NegotiateProtocolResult:
     protocol_version: int
 
@@ -1890,6 +1948,18 @@ class LogoutResult:
     sign_out_error: str | None = None
 
 
+@dataclass(slots=True, frozen=True, kw_only=True)
+class McpReauthResult:
+    name: str
+    state: Literal["started", "failed"]
+    authorization_url: str | None = None
+    """Present when `state` is `started`."""
+    instructions: str | None = None
+    """Provider guidance shown with the URL, when it sends any."""
+    reason: McpReauthFailure | None = None
+    """Present when `state` is `failed`."""
+
+
 UserContent: TypeAlias = TextContent | ImageContent | AudioContent
 
 
@@ -1912,7 +1982,7 @@ RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | Tu
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
-RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
+RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | McpReauthResultEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
 """Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`."""
 
 
@@ -3517,6 +3587,43 @@ def parse_host_uri_scheme_definition(value: object, path: str = "HostUriSchemeDe
     )
 
 
+def parse_mcp_test_failure(value: object, path: str = "McpTestFailure") -> McpTestFailure:
+    payload = expect_object(value, path)
+    return McpTestFailure(
+        code=required(payload, "code", _decode_mcp_test_failure_code, path),
+        message=required(payload, "message", decode_str, path),
+    )
+
+
+def parse_mcp_server_test(value: object, path: str = "McpServerTest") -> McpServerTest:
+    payload = expect_object(value, path)
+    return McpServerTest(
+        name=required(payload, "name", decode_str, path),
+        state=required(payload, "state", _decode_mcp_test_state, path),
+        tools=optional(payload, "tools", decode_int, path),
+        reason=optional(payload, "reason", parse_mcp_test_failure, path),
+    )
+
+
+def parse_mcp_reauth_failure(value: object, path: str = "McpReauthFailure") -> McpReauthFailure:
+    payload = expect_object(value, path)
+    return McpReauthFailure(
+        code=required(payload, "code", _decode_mcp_reauth_failure_code, path),
+        message=required(payload, "message", decode_str, path),
+    )
+
+
+def parse_mcp_reauth_result_event(value: object, path: str = "McpReauthResultEvent") -> McpReauthResultEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["mcp_reauth_result"]]', literal(frozenset({"mcp_reauth_result"}))), path)
+    return McpReauthResultEvent(
+        name=required(payload, "name", decode_str, path),
+        state=required(payload, "state", cast('Decoder[Literal["completed", "failed"]]', literal(frozenset({"completed", "failed"}))), path),
+        reason=optional(payload, "reason", parse_mcp_reauth_failure, path),
+        connection=optional(payload, "connection", _decode_mcp_connection_state, path),
+    )
+
+
 def parse_negotiate_protocol_result(value: object, path: str = "NegotiateProtocolResult") -> NegotiateProtocolResult:
     payload = expect_object(value, path)
     return NegotiateProtocolResult(
@@ -3559,6 +3666,17 @@ def parse_logout_result(value: object, path: str = "LogoutResult") -> LogoutResu
     return LogoutResult(
         remaining_source=optional(payload, "remainingSource", decode_str, path),
         sign_out_error=optional(payload, "signOutError", decode_str, path),
+    )
+
+
+def parse_mcp_reauth_result(value: object, path: str = "McpReauthResult") -> McpReauthResult:
+    payload = expect_object(value, path)
+    return McpReauthResult(
+        name=required(payload, "name", decode_str, path),
+        state=required(payload, "state", cast('Decoder[Literal["started", "failed"]]', literal(frozenset({"started", "failed"}))), path),
+        authorization_url=optional(payload, "authorizationUrl", decode_str, path),
+        instructions=optional(payload, "instructions", decode_str, path),
+        reason=optional(payload, "reason", parse_mcp_reauth_failure, path),
     )
 
 
@@ -3644,6 +3762,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "btw_delta": parse_btw_delta_event,
         "btw_record": parse_btw_record_event,
         "composer_prediction": parse_composer_prediction_event,
+        "mcp_reauth_result": parse_mcp_reauth_result_event,
         "command_output": parse_command_output_event,
         "session_info_update": parse_session_info_update_event,
         "config_update": parse_config_update_event,
@@ -4193,6 +4312,20 @@ class WireClient:
         params: dict[str, object] = {}
         return required(expect_object(self._command("get_btw_history", params), "get_btw_history"), "records", array(parse_btw_history_record), "get_btw_history")
 
+    def mcp_test(self, names: Sequence[str]) -> tuple[McpServerTest, ...]:
+        """Connect to each named MCP server live and report whether it is `open` (with its tool count), `needs_login`, or `failed`, each with a closed reason code; one result per name, in order."""
+        params: dict[str, object] = {}
+        params["names"] = list(names)
+        return required(expect_object(self._command("mcp_test", params, timeout=120), "mcp_test"), "servers", array(parse_mcp_server_test), "mcp_test")
+
+    def mcp_reauth(self, name: str, *, open_browser: bool | None = None) -> McpReauthResult:
+        """Start an OAuth login for one MCP server: answers `started` with the authorization URL once the browser flow is waiting, or `failed` with a reason when it cannot start. A `started` answer is followed by exactly one `mcp_reauth_result` frame. `openBrowser` (default true) lets omp open the URL on its own machine."""
+        params: dict[str, object] = {}
+        params["name"] = name
+        if open_browser is not None:
+            params["openBrowser"] = open_browser
+        return parse_mcp_reauth_result(self._command("mcp_reauth", params, timeout=120), "mcp_reauth")
+
     def on_ready(self, listener: Callable[[ReadyEvent], None]) -> Callable[[], None]:
         """Subscribe to `ready`: First frame after startup; transport fields are absent on servers without protocol v2."""
         return self._listen("ready", listener)
@@ -4268,6 +4401,10 @@ class WireClient:
     def on_composer_prediction(self, listener: Callable[[ComposerPredictionEvent], None]) -> Callable[[], None]:
         """Subscribe to `composer_prediction`: The composer's next-prompt offer changed: alternatives (most likely first, one unless `composer.predictionAlternatives`) after a completed turn, or null when retired (typing past it, a new turn, a session change, predictions turned off). Show it over an empty draft or a prefix of the offered text; Tab or Right inserts it without sending."""
         return self._listen("composer_prediction", listener)
+
+    def on_mcp_reauth_result(self, listener: Callable[[McpReauthResultEvent], None]) -> Callable[[], None]:
+        """Subscribe to `mcp_reauth_result`: Terminal frame of an `mcp_reauth` that answered `started`: exactly one per started reauthorization."""
+        return self._listen("mcp_reauth_result", listener)
 
     def on_command_output(self, listener: Callable[[CommandOutputEvent], None]) -> Callable[[], None]:
         """Subscribe to `command_output`: Output of a builtin slash command."""
@@ -4541,6 +4678,15 @@ __all__ = [
     "LogoutResult",
     "ManualCompactionEndEvent",
     "ManualCompactionStartEvent",
+    "McpConnectionState",
+    "McpReauthFailure",
+    "McpReauthFailureCode",
+    "McpReauthResult",
+    "McpReauthResultEvent",
+    "McpServerTest",
+    "McpTestFailure",
+    "McpTestFailureCode",
+    "McpTestState",
     "MessageContent",
     "MessageEndEvent",
     "MessageStartEvent",
@@ -4742,6 +4888,11 @@ __all__ = [
     "parse_logout_result",
     "parse_manual_compaction_end_event",
     "parse_manual_compaction_start_event",
+    "parse_mcp_reauth_failure",
+    "parse_mcp_reauth_result",
+    "parse_mcp_reauth_result_event",
+    "parse_mcp_server_test",
+    "parse_mcp_test_failure",
     "parse_message_end_event",
     "parse_message_start_event",
     "parse_message_update_event",

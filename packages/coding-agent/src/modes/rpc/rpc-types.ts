@@ -37,6 +37,8 @@ import type { RpcMessagesPage } from "./rpc-messages";
 import type { GoalModeState } from "../../goals/state";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
 import type { BtwHistoryRecord } from "../../session/btw-history";
+import type { McpServerTest } from "../../mcp/connection-test";
+import type { McpReauthFailure } from "../../mcp/reauth-outcome";
 
 // ============================================================================
 // RPC Commands (stdin)
@@ -197,7 +199,11 @@ export type RpcCommand =
 	// Composer predictions (next-prompt offers); pushed as `composer_prediction` frames
 	| { id?: string; type: "get_composer_prediction" }
 	| { id?: string; type: "composer_prediction_shown" }
-	| { id?: string; type: "composer_prediction_accepted"; rank: number };
+	| { id?: string; type: "composer_prediction_accepted"; rank: number }
+
+	// Typed MCP probe and login; a started login ends with an `mcp_reauth_result` frame
+	| { id?: string; type: "mcp_test"; names: string[] }
+	| { id?: string; type: "mcp_reauth"; name: string; openBrowser?: boolean };
 
 // ============================================================================
 // RPC State
@@ -742,6 +748,10 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "composer_prediction_shown"; success: true }
 	| { id?: string; type: "response"; command: "composer_prediction_accepted"; success: true }
 
+	// Typed MCP probe and login
+	| { id?: string; type: "response"; command: "mcp_test"; success: true; data: { servers: McpServerTest[] } }
+	| { id?: string; type: "response"; command: "mcp_reauth"; success: true; data: RpcMcpReauthStart }
+
 	// Error response (any command can fail); `code` is an optional machine-readable reason.
 	| { id?: string; type: "response"; command: string; success: false; error: string; code?: string };
 
@@ -768,6 +778,31 @@ export interface RpcBtwRecordFrame {
 	record: RpcBtwHistoryRecord;
 	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`. */
 	inject?: string;
+}
+
+// ============================================================================
+// MCP login (`mcp_reauth`)
+// ============================================================================
+
+/** `mcp_reauth` answer: `started` (browser flow waiting at `authorizationUrl`) or `failed` (it cannot start). */
+export interface RpcMcpReauthStart {
+	name: string;
+	state: "started" | "failed";
+	authorizationUrl?: string;
+	instructions?: string;
+	reason?: McpReauthFailure;
+}
+
+/** State of a live MCP server after its credential was applied. */
+export type RpcMcpConnectionState = "connected" | "connecting" | "disconnected";
+
+/** Terminal frame of a started `mcp_reauth`: exactly one per `started` answer. */
+export interface RpcMcpReauthResultFrame {
+	type: "mcp_reauth_result";
+	name: string;
+	state: "completed" | "failed";
+	reason?: McpReauthFailure;
+	connection?: RpcMcpConnectionState;
 }
 
 // ============================================================================

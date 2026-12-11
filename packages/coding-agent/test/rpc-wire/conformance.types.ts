@@ -15,6 +15,8 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessageEvent, ImageContent, Model, Usage } from "@oh-my-pi/pi-ai";
 import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import type { McpServerTest, McpTestFailure } from "@oh-my-pi/pi-coding-agent/mcp/connection-test";
+import type { McpReauthFailure } from "@oh-my-pi/pi-coding-agent/mcp/reauth-outcome";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import type { RpcGoalResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
 import type { RpcMessagesPage } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-messages";
@@ -48,6 +50,8 @@ import type {
 	RpcLiveLevelsFrame,
 	RpcLivePhaseFrame,
 	RpcLiveTranscriptFrame,
+	RpcMcpReauthResultFrame,
+	RpcMcpReauthStart,
 	RpcOpenSessionResult,
 	RpcPromptError,
 	RpcPromptResultFrame,
@@ -222,6 +226,7 @@ export type Frames = Assert<
 		btwDelta: Outbound<RpcBtwDeltaFrame, Wire.BtwDeltaEvent>;
 		btwRecord: Outbound<RpcBtwRecordFrame, Wire.BtwRecordEvent>;
 		composerPrediction: Outbound<RpcComposerPredictionFrame, Wire.ComposerPredictionEvent>;
+		mcpReauthResult: Outbound<RpcMcpReauthResultFrame, Wire.McpReauthResultEvent>;
 		hostToolCall: Outbound<RpcHostToolCallRequest, Wire.HostToolCallRequest>;
 		hostToolCancel: Outbound<RpcHostToolCancelRequest, Wire.HostToolCancelRequest>;
 		hostUriRequest: Outbound<RpcHostUriRequest, Wire.HostUriRequest>;
@@ -285,6 +290,10 @@ export type State = Assert<
 		subagentSnapshot: Outbound<RpcSubagentSnapshot, Wire.SubagentSnapshot>;
 		subagentMessages: Outbound<RpcSubagentMessagesResult, Wire.SubagentMessages>;
 		btwHistoryRecord: Outbound<RpcBtwHistoryRecord, Wire.BtwHistoryRecord>;
+		mcpServerTest: Outbound<McpServerTest, Wire.McpServerTest>;
+		mcpTestFailure: Outbound<McpTestFailure, Wire.McpTestFailure>;
+		mcpReauthStart: Outbound<RpcMcpReauthStart, Wire.McpReauthResult>;
+		mcpReauthFailure: Outbound<McpReauthFailure, Wire.McpReauthFailure>;
 		btwHistoryTurn: Outbound<BtwHistoryTurn, Wire.BtwHistoryTurn>;
 		logoutAccount: Outbound<LogoutAccount, Wire.LogoutAccount>;
 		btwStatuses: Same<BtwHistoryTurn["status"], Wire.BtwStatus>;
