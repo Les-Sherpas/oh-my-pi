@@ -63,7 +63,7 @@ if (found.status === 404) {
 		body: JSON.stringify({
 			tag_name: releaseTag,
 			name: `omp ${fork.version}`,
-			body: `omp ${fork.version}, built from https://github.com/spare-cycles/oh-my-pi/releases/tag/v${fork.version}`,
+			body: `omp ${fork.version}, built from https://github.com/Les-Sherpas/oh-my-pi/releases/tag/v${fork.version}`,
 		}),
 	});
 }
