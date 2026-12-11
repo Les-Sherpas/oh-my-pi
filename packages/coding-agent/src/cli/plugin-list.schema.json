@@ -1,0 +1,89 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"$id": "https://github.com/can1357/oh-my-pi/schemas/plugin-list.schema.json",
+	"title": "omp plugin list --json",
+	"description": "Output of `omp plugin list --json`. A change that adds, removes or retypes a field ships with a new schemaVersion.",
+	"type": "object",
+	"required": ["schemaVersion", "npm", "marketplace"],
+	"additionalProperties": false,
+	"properties": {
+		"schemaVersion": {
+			"description": "Version of this output contract; incremented on every change to its shape.",
+			"const": 1
+		},
+		"npm": {
+			"description": "npm, git and linked plugins installed under the user plugins directory, in lockfile order.",
+			"type": "array",
+			"items": { "$ref": "#/$defs/NpmPlugin" }
+		},
+		"marketplace": {
+			"description": "Marketplace plugins: project-scope installs first, then user-scope installs.",
+			"type": "array",
+			"items": { "$ref": "#/$defs/MarketplacePlugin" }
+		}
+	},
+	"$defs": {
+		"NpmPlugin": {
+			"type": "object",
+			"required": ["name", "version", "path", "manifest", "enabledFeatures", "enabled"],
+			"additionalProperties": false,
+			"properties": {
+				"name": { "description": "npm package name.", "type": "string" },
+				"version": { "description": "Installed version, from the package's package.json.", "type": "string" },
+				"path": { "description": "Absolute path of the package directory.", "type": "string" },
+				"manifest": { "$ref": "#/$defs/PluginManifest" },
+				"enabledFeatures": {
+					"description": "Enabled features; null means the manifest's defaults (features with `default: true`).",
+					"type": ["array", "null"],
+					"items": { "type": "string" }
+				},
+				"enabled": {
+					"description": "False when disabled globally or by the current project's overrides.",
+					"type": "boolean"
+				}
+			}
+		},
+		"PluginManifest": {
+			"description": "The package's own `omp` (or `pi`) field from its package.json, verbatim except `version`. Plugin-authored and not validated by omp: keys other than `version` (description, extensions, features, settings, ...) are documented in the plugin manifest format, not guaranteed by this schema.",
+			"type": "object",
+			"required": ["version"],
+			"additionalProperties": true,
+			"properties": {
+				"version": { "description": "Copied from the package's package.json version.", "type": "string" }
+			}
+		},
+		"MarketplacePlugin": {
+			"type": "object",
+			"required": ["id", "scope", "entries"],
+			"additionalProperties": false,
+			"properties": {
+				"id": { "description": "Plugin id, `name@marketplace`.", "type": "string" },
+				"scope": { "$ref": "#/$defs/Scope" },
+				"entries": {
+					"description": "Install records for this id in this scope's installed_plugins.json; the first is the active one.",
+					"type": "array",
+					"items": { "$ref": "#/$defs/MarketplaceInstall" }
+				},
+				"shadowedBy": {
+					"description": "Present on a user-scope plugin when an enabled project-scope install of the same id takes precedence.",
+					"const": "project"
+				}
+			}
+		},
+		"MarketplaceInstall": {
+			"type": "object",
+			"required": ["scope", "installPath", "version", "installedAt", "lastUpdated"],
+			"additionalProperties": false,
+			"properties": {
+				"scope": { "$ref": "#/$defs/Scope" },
+				"installPath": { "description": "Absolute path of the cached plugin directory.", "type": "string" },
+				"version": { "description": "Installed version.", "type": "string" },
+				"installedAt": { "description": "ISO 8601 timestamp of the first install.", "type": "string" },
+				"lastUpdated": { "description": "ISO 8601 timestamp of the last install or upgrade.", "type": "string" },
+				"gitCommitSha": { "description": "Commit installed, for git-sourced plugins.", "type": "string" },
+				"enabled": { "description": "False when disabled; absent means enabled.", "type": "boolean" }
+			}
+		},
+		"Scope": { "enum": ["user", "project"] }
+	}
+}

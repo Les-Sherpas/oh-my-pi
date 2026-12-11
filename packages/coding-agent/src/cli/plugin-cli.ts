@@ -19,6 +19,7 @@ import {
 	parsePluginId,
 } from "../extensibility/plugins/marketplace/index.js";
 import type { InstalledPlugin } from "../extensibility/plugins/types";
+import pluginListSchema from "./plugin-list.schema.json" with { type: "json" };
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 // =============================================================================
@@ -673,7 +674,17 @@ async function handleList(manager: PluginManager, flags: { json?: boolean }): Pr
 	const mktPlugins = await mktMgr.listInstalledPlugins();
 
 	if (flags.json) {
-		console.log(JSON.stringify({ npm: npmPlugins, marketplace: mktPlugins }, null, 2));
+		console.log(
+			JSON.stringify(
+				{
+					schemaVersion: pluginListSchema.properties.schemaVersion.const,
+					npm: npmPlugins,
+					marketplace: mktPlugins,
+				},
+				null,
+				2,
+			),
+		);
 		return;
 	}
 
