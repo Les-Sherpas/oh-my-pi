@@ -108,7 +108,7 @@ steps:
       - . "$HOME/release.env"
       - export PATH="$HOME/bun/bin:$PATH"
       - bun install --frozen-lockfile
-      - bash scripts/spare/gate.sh
+      - bash scripts/spare/gate.sh ts # the SDK sections ran per pull request in check.yaml; this VM has no cargo or go
       - bun scripts/spare/build-release.ts "$TAG"
       - (cd "dist/spare/$${TAG#v}" && shasum -a 256 -c SHA256SUMS && file omp-*)
 
