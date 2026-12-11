@@ -319,7 +319,7 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 			const ephemeral = (ctx.session.obfuscator?.getNamedSecrets() ?? [])
 				.filter(entry => entry.ephemeral && entry.n !== undefined)
 				.map(({ n }) => `  ${numberedChipLabel(lock, n)}`);
-			const source = store.encrypted ? "OS keychain" : "agent.db (OS keychain unavailable)";
+			const source = store.encrypted ? "agent.db (encrypted)" : "agent.db (OS keychain unavailable)";
 			const text = [
 				`Storage: ${source}`,
 				"Saved secrets:",

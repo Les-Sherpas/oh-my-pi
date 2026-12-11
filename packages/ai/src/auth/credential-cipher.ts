@@ -9,6 +9,12 @@
  * from the login keychain) and macOS builds without a Team ID signature get no
  * cipher, and their credentials stay plaintext in the owner-only `agent.db`.
  *
+ * `OMP_CREDENTIAL_KEY_FILE` names a file that holds the master key instead of the
+ * vault: base64, owner-only, created on first need. Every omp that sees the same
+ * file reads and seals with the same key whatever its signature or session
+ * (an ad-hoc build, a launchd job, an SSH login), which the vault cannot promise:
+ * its entry opens without a prompt only to the signer that stored it.
+ *
  * Uses `node:crypto`: the SQLite store is synchronous and WebCrypto is not.
  *
  * @example
@@ -23,7 +29,15 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:cr
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { acquireFileLock, type FileLockHandle, getBaseConfigRoot, isBunTestRuntime, logger } from "@oh-my-pi/pi-utils";
+import {
+	acquireFileLock,
+	type FileLockHandle,
+	getBaseConfigRoot,
+	isBunTestRuntime,
+	isEexist,
+	isEnoent,
+	logger,
+} from "@oh-my-pi/pi-utils";
 
 /** The master key's vault entry, shared by every agent dir and profile on this machine. */
 const VAULT_ENTRY = { service: "sh.omp.agent", name: "credential-key" } as const;
@@ -129,14 +143,94 @@ async function vaultWritable(): Promise<boolean> {
 }
 
 /**
- * The cipher for the master key in the OS credential vault; with `create`, a
- * missing key is generated and stored first. Memoized once found. `undefined`
- * when the vault is unavailable or, without `create`, holds no key, or when
- * another process is still creating it. Test processes and
+ * `OMP_CREDENTIAL_KEY_FILE`, resolved; `undefined` when unset or empty, and in
+ * test processes, which never use a key file they inherited from the host.
+ */
+function credentialKeyFile(): string | undefined {
+	if (TEST_PROCESS) return undefined;
+	const value = Bun.env.OMP_CREDENTIAL_KEY_FILE?.trim();
+	return value ? path.resolve(value) : undefined;
+}
+
+/** The master key `file` holds, base64; `null` when the file does not exist. */
+async function readKeyFile(file: string): Promise<string | null> {
+	try {
+		return (await fs.readFile(file, "utf8")).trim();
+	} catch (error) {
+		if (isEnoent(error)) return null;
+		throw error;
+	}
+}
+
+/**
+ * Write `value` to `file`, owner-only, never leaving a partial key readable: a
+ * temporary file is linked into place (`exclusive`: fails with `EEXIST` when
+ * `file` exists) or renamed over it.
+ */
+async function writeKeyFile(file: string, value: string, exclusive: boolean): Promise<void> {
+	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+	const temporary = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+	await fs.writeFile(temporary, `${value}\n`, { mode: 0o600, flag: "wx" });
+	try {
+		if (exclusive) await fs.link(temporary, file);
+		else await fs.rename(temporary, file);
+	} finally {
+		await fs.rm(temporary, { force: true });
+	}
+}
+
+/**
+ * The cipher for the master key in `file` ({@link credentialKeyFile}); with
+ * `create`, a missing file first gets a fresh key. Of two processes creating it
+ * at once, the first link wins and both seal under its key. `undefined` when the
+ * file is missing and `create` is not set.
+ * @throws {Error} when the file cannot be read or does not hold a 32-byte base64 key.
+ */
+export async function loadCredentialKeyFile(
+	file: string,
+	options: { create?: boolean } = {},
+): Promise<CredentialCipher | undefined> {
+	let stored = await readKeyFile(file);
+	if (stored === null && options.create) {
+		try {
+			await writeKeyFile(file, randomBytes(KEY_BYTES).toString("base64"), true);
+		} catch (error) {
+			if (!isEexist(error)) throw error;
+		}
+		stored = await readKeyFile(file);
+	}
+	if (stored === null) return undefined;
+	const key = Buffer.from(stored, "base64");
+	if (key.length !== KEY_BYTES || key.toString("base64") !== stored) {
+		throw new Error(
+			`The credential master key file ${file} (OMP_CREDENTIAL_KEY_FILE) does not hold a ${KEY_BYTES}-byte base64 key: restore it, or delete it to start a new key (credentials sealed under the old one then need a new login)`,
+		);
+	}
+	const { mode } = await fs.stat(file);
+	if (mode & 0o077) {
+		logger.warn(
+			`The credential master key file ${file} (OMP_CREDENTIAL_KEY_FILE) is readable by other users (mode ${(mode & 0o777).toString(8)}): run chmod 600 on it`,
+		);
+	}
+	return new CredentialCipher(key);
+}
+
+/**
+ * The cipher for the master key in {@link credentialKeyFile the key file} when
+ * one is set, else in the OS credential vault; with `create`, a missing key is
+ * generated and stored first. Memoized once found. `undefined` when the vault is
+ * unavailable or, without `create`, holds no key, or when another process is
+ * still creating it. Without a key file, test processes and
  * {@link vaultTrusted untrusted} builds get no cipher.
+ * @throws {Error} when the key file is unreadable or malformed.
  */
 export async function loadCredentialCipher(options: { create?: boolean } = {}): Promise<CredentialCipher | undefined> {
 	if (unlocked) return unlocked;
+	const keyFile = credentialKeyFile();
+	if (keyFile) {
+		unlocked = await loadCredentialKeyFile(keyFile, options);
+		return unlocked;
+	}
 	if (TEST_PROCESS || !vaultTrusted()) return undefined;
 	try {
 		let stored = await Bun.secrets.get(VAULT_ENTRY);
@@ -192,12 +286,14 @@ async function createVaultKey(): Promise<string | null> {
 }
 
 /**
- * Whether this host's OS vault can hold the master key without asking anyone:
- * a read of the (possibly missing) entry, which never prompts, must succeed.
- * Headless hosts (SSH sessions, CI, Linux without a display), tests and
- * {@link vaultTrusted untrusted} builds answer `false` without touching the vault.
+ * Whether this host can hold the master key without asking anyone: always with
+ * a {@link credentialKeyFile key file}; else a read of the (possibly missing)
+ * vault entry, which never prompts, must succeed. Headless hosts (SSH sessions,
+ * CI, Linux without a display), tests and {@link vaultTrusted untrusted} builds
+ * answer `false` without touching the vault.
  */
 export async function credentialVaultAvailable(): Promise<boolean> {
+	if (credentialKeyFile()) return true;
 	const env = Bun.env;
 	const headless =
 		Boolean(env.SSH_CONNECTION || env.SSH_TTY || env.SSH_CLIENT || env.CI) ||
@@ -213,24 +309,31 @@ export async function credentialVaultAvailable(): Promise<boolean> {
 }
 
 /**
- * The master key in the OS vault, base64, for moving it to another machine
- * (`omp auth key`); `null` when the vault holds none.
+ * The master key in the {@link credentialKeyFile key file} or the OS vault,
+ * base64, for moving it to another machine (`omp auth key`); `null` when there
+ * is none yet.
  * @throws {Error} when the vault is unavailable, or in a test process.
  */
 export async function readCredentialMasterKey(): Promise<string | null> {
 	if (TEST_PROCESS) throw new Error("The OS credential vault is off limits to tests");
+	const keyFile = credentialKeyFile();
+	if (keyFile) return readKeyFile(keyFile);
 	return Bun.secrets.get(VAULT_ENTRY);
 }
 
 /**
- * Replace the master key in the OS vault and use it for the rest of this process.
+ * Replace the master key in the {@link credentialKeyFile key file} or the OS
+ * vault and use it for the rest of this process.
  * `SqliteAuthCredentialStore.rekey` calls it before writing the re-sealed rows.
- * @throws {Error} when the vault is unavailable, or in a test process.
+ * @throws {Error} when the key cannot be stored, or in a test process.
  */
 export async function storeCredentialMasterKey(masterKey: Uint8Array): Promise<CredentialCipher> {
 	if (TEST_PROCESS) throw new Error("The OS credential vault is off limits to tests");
 	const cipher = new CredentialCipher(masterKey);
-	await Bun.secrets.set({ ...VAULT_ENTRY, value: Buffer.from(masterKey).toString("base64") });
+	const value = Buffer.from(masterKey).toString("base64");
+	const keyFile = credentialKeyFile();
+	if (keyFile) await writeKeyFile(keyFile, value, false);
+	else await Bun.secrets.set({ ...VAULT_ENTRY, value });
 	unlocked = cipher;
 	return cipher;
 }
