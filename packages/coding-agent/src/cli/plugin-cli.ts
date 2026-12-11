@@ -20,6 +20,14 @@ import {
 } from "../extensibility/plugins/marketplace/index.js";
 import type { InstalledPlugin } from "../extensibility/plugins/types";
 import pluginListSchema from "./plugin-list.schema.json" with { type: "json" };
+import {
+	emitMarketplaceJsonFailure,
+	runDiscoverJson,
+	runMarketplaceInstallJson,
+	runMarketplaceJson,
+	runMarketplaceUninstallJson,
+	runMarketplaceUpgradeJson,
+} from "./plugin-marketplace-json";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 // =============================================================================
@@ -136,6 +144,10 @@ async function makeMarketplaceManager(): Promise<MarketplaceManager> {
 async function handleMarketplace(args: string[], flags: PluginCommandArgs["flags"]): Promise<void> {
 	const subcommand = args[0] ?? "list";
 	const manager = await makeMarketplaceManager();
+	if (flags.json) {
+		if (!(await runMarketplaceJson(subcommand, args, flags, manager))) process.exit(1);
+		return;
+	}
 
 	switch (subcommand) {
 		case "add": {
@@ -228,9 +240,13 @@ async function handleMarketplace(args: string[], flags: PluginCommandArgs["flags
 	}
 }
 
-async function handleDiscover(args: string[], _flags: PluginCommandArgs["flags"]): Promise<void> {
+async function handleDiscover(args: string[], flags: PluginCommandArgs["flags"]): Promise<void> {
 	const marketplace = args[0];
 	const manager = await makeMarketplaceManager();
+	if (flags.json) {
+		if (!(await runDiscoverJson(marketplace, manager))) process.exit(1);
+		return;
+	}
 	try {
 		const plugins = await manager.listAvailablePlugins(marketplace);
 
@@ -267,6 +283,10 @@ async function handleUpgrade(
 					),
 				);
 			}
+			if (flags.json) {
+				if (!(await runMarketplaceUpgradeJson(manager, undefined, flags))) process.exit(1);
+				return;
+			}
 			if (flags.dryRun) {
 				await previewMarketplaceUpgradeAll(manager);
 				return;
@@ -293,6 +313,13 @@ async function handleUpgrade(
 					.filter(id => id.slice(0, id.lastIndexOf("@")) === bareName);
 				const uniqueCandidates = [...new Set(candidates)];
 				if (uniqueCandidates.length > 1) {
+					if (flags.json) {
+						emitMarketplaceJsonFailure("upgrade", {
+							code: "PLUGIN_AMBIGUOUS",
+							message: `${bareName} is installed from ${uniqueCandidates.length} marketplaces. Qualify it: ${uniqueCandidates.join(", ")}`,
+						});
+						process.exit(1);
+					}
 					console.error(
 						chalk.red(
 							`${bareName} is installed from ${uniqueCandidates.length} marketplaces. Qualify it: ${uniqueCandidates.join(", ")}`,
@@ -306,6 +333,10 @@ async function handleUpgrade(
 					await upgradePackagePlugin(pluginManager, bareName, flags);
 					continue;
 				}
+			}
+			if (flags.json) {
+				if (!(await runMarketplaceUpgradeJson(manager, pluginId, flags))) process.exit(1);
+				continue;
 			}
 			if (flags.dryRun) {
 				await previewMarketplaceReinstall(manager, pluginId, flags.scope);
@@ -456,6 +487,10 @@ async function handleInstall(
 		const target = classifyInstallTarget(spec, knownMarketplaces);
 
 		if (target.type === "marketplace") {
+			if (flags.json) {
+				if (!(await runMarketplaceInstallJson(mktMgr, target, flags))) process.exit(1);
+				continue;
+			}
 			try {
 				const handled = await handleMarketplaceInstall(
 					mktMgr,
@@ -585,6 +620,11 @@ async function handleUninstall(
 		installedIds.filter(id => id.slice(0, id.lastIndexOf("@")) === name);
 
 	for (const rawName of packages) {
+		if (flags.json) {
+			const outcome = await runMarketplaceUninstallJson(mktMgr, rawName, flags);
+			if (outcome === "failed") process.exit(1);
+			if (outcome === "done") continue;
+		}
 		let name = rawName;
 		if (!installedPlugins.has(name)) {
 			const candidates = marketplaceIdsFor(name);

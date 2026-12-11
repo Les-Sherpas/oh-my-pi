@@ -89,6 +89,14 @@ Stability: adding, removing or retyping any field, or changing what a value mean
 
 `npm` holds the user-scope npm, git and linked plugins; `marketplace` holds marketplace installs, project scope first. `manifest` is the plugin's own `omp` field and is not validated by omp, so its keys beyond `version` are outside this contract.
 
+### Marketplace commands `--json` schema
+
+`omp plugin marketplace list|add|remove|update`, `omp plugin discover` and the marketplace-path `install`, `uninstall` and `upgrade name@marketplace` (dry-run included; `upgrade` with no id too) print one JSON document with `--json`, one per plugin when several are named. The contract is [`packages/coding-agent/src/cli/plugin-marketplace.schema.json`](../packages/coding-agent/src/cli/plugin-marketplace.schema.json) (JSON Schema 2020-12). Every document has `schemaVersion` (integer, currently `1`), `command` (which variant it is) and `ok`.
+
+A failure prints `{ schemaVersion, command, ok: false, error: { code, message } }` on stdout and exits 1. `code` is a closed enum (`MARKETPLACE_NOT_FOUND`, `PLUGIN_NOT_INSTALLED`, `SCOPE_AMBIGUOUS`, ...); `message` is for people and is not stable. `marketplace update` reports each marketplace as `updated` (with the plugins its catalog added, removed or re-versioned) or `failed` (with an error), and exits 1 if any failed. `install`, `upgrade` and `discover` carry `from`/`to` versions; `upgrade --dry-run` and `install --dry-run` print the plan without changing anything.
+
+Stability and tests are as for `plugin list --json`: any shape change ships with a new `schemaVersion`, and readers MUST reject versions they do not know. Without `--json` the text output is unchanged. npm, git and linked plugins keep their existing `--json` output.
+
 ## Marketplace sources
 
 When you run `/marketplace add <source>`, the system classifies the source:

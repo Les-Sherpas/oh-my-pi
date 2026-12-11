@@ -1,0 +1,600 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"$id": "https://github.com/can1357/oh-my-pi/schemas/plugin-marketplace.schema.json",
+	"title": "omp plugin marketplace commands --json",
+	"description": "Output of `omp plugin marketplace list|add|remove|update --json`, `omp plugin discover --json` and the marketplace-path `omp plugin install|uninstall|upgrade --json`. Each invocation prints one document (one per plugin when several are named); `command` tells them apart. A change that adds, removes or retypes a field ships with a new schemaVersion.",
+	"oneOf": [
+		{
+			"$ref": "#/$defs/Failure"
+		},
+		{
+			"$ref": "#/$defs/MarketplaceList"
+		},
+		{
+			"$ref": "#/$defs/MarketplaceAdd"
+		},
+		{
+			"$ref": "#/$defs/MarketplaceRemove"
+		},
+		{
+			"$ref": "#/$defs/MarketplaceUpdate"
+		},
+		{
+			"$ref": "#/$defs/Discover"
+		},
+		{
+			"$ref": "#/$defs/Install"
+		},
+		{
+			"$ref": "#/$defs/Uninstall"
+		},
+		{
+			"$ref": "#/$defs/Upgrade"
+		}
+	],
+	"properties": {
+		"schemaVersion": {
+			"$ref": "#/$defs/SchemaVersion"
+		}
+	},
+	"$defs": {
+		"SchemaVersion": {
+			"description": "Version of this output contract; incremented on every change to its shape.",
+			"const": 1
+		},
+		"Scope": {
+			"enum": [
+				"user",
+				"project"
+			]
+		},
+		"Error": {
+			"type": "object",
+			"required": [
+				"code",
+				"message"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"code": {
+					"description": "Closed set; a new code is a breaking change.",
+					"enum": [
+						"INVALID_ARGUMENT",
+						"MARKETPLACE_NOT_FOUND",
+						"MARKETPLACE_ALREADY_EXISTS",
+						"MARKETPLACE_RENAMED",
+						"MARKETPLACE_SOURCE_UNAVAILABLE",
+						"PLUGIN_NOT_FOUND",
+						"PLUGIN_ALREADY_INSTALLED",
+						"PLUGIN_NOT_INSTALLED",
+						"PLUGIN_ID_INVALID",
+						"PLUGIN_AMBIGUOUS",
+						"SCOPE_AMBIGUOUS",
+						"OPERATION_FAILED"
+					]
+				},
+				"message": {
+					"description": "Human-readable detail; not for parsing.",
+					"type": "string"
+				}
+			}
+		},
+		"Failure": {
+			"type": "object",
+			"required": [
+				"schemaVersion",
+				"command",
+				"ok",
+				"error"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"schemaVersion": {
+					"$ref": "#/$defs/SchemaVersion"
+				},
+				"command": {
+					"enum": [
+						"marketplace",
+						"marketplace list",
+						"marketplace add",
+						"marketplace remove",
+						"marketplace update",
+						"discover",
+						"install",
+						"uninstall",
+						"upgrade"
+					]
+				},
+				"ok": {
+					"const": false
+				},
+				"error": {
+					"$ref": "#/$defs/Error"
+				}
+			},
+			"description": "Any command that failed. The process exits 1."
+		},
+		"Marketplace": {
+			"type": "object",
+			"required": [
+				"name",
+				"source",
+				"sourceType",
+				"pluginCount",
+				"addedAt",
+				"updatedAt"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"source": {
+					"description": "Source as registered: URL, owner/repo or absolute local path.",
+					"type": "string"
+				},
+				"sourceType": {
+					"type": "string"
+				},
+				"pluginCount": {
+					"description": "Plugins in the cached catalog; null when the catalog cannot be read.",
+					"type": [
+						"integer",
+						"null"
+					],
+					"minimum": 0
+				},
+				"addedAt": {
+					"description": "ISO 8601.",
+					"type": "string"
+				},
+				"updatedAt": {
+					"description": "ISO 8601 time of the last add or update.",
+					"type": "string"
+				}
+			}
+		},
+		"MarketplaceList": {
+			"type": "object",
+			"required": [
+				"schemaVersion",
+				"command",
+				"ok",
+				"marketplaces"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"schemaVersion": {
+					"$ref": "#/$defs/SchemaVersion"
+				},
+				"command": {
+					"const": "marketplace list"
+				},
+				"ok": {
+					"const": true
+				},
+				"marketplaces": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/Marketplace"
+					}
+				}
+			}
+		},
+		"MarketplaceAdd": {
+			"type": "object",
+			"required": [
+				"schemaVersion",
+				"command",
+				"ok",
+				"marketplace"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"schemaVersion": {
+					"$ref": "#/$defs/SchemaVersion"
+				},
+				"command": {
+					"const": "marketplace add"
+				},
+				"ok": {
+					"const": true
+				},
+				"marketplace": {
+					"$ref": "#/$defs/Marketplace"
+				}
+			}
+		},
+		"MarketplaceRemove": {
+			"type": "object",
+			"required": [
+				"schemaVersion",
+				"command",
+				"ok",
+				"removed"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"schemaVersion": {
+					"$ref": "#/$defs/SchemaVersion"
+				},
+				"command": {
+					"const": "marketplace remove"
+				},
+				"ok": {
+					"const": true
+				},
+				"removed": {
+					"description": "Name of the removed marketplace.",
+					"type": "string"
+				}
+			}
+		},
+		"CatalogChanges": {
+			"type": "object",
+			"required": [
+				"added",
+				"removed",
+				"updated"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"added": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"removed": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"updated": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"name",
+							"from",
+							"to"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"name": {
+								"type": "string"
+							},
+							"from": {
+								"type": [
+									"string",
+									"null"
+								]
+							},
+							"to": {
+								"type": [
+									"string",
+									"null"
+								]
+							}
+						}
+					}
+				}
+			},
+			"description": "Plugin names added or removed by the refreshed catalog, and plugins whose catalog version changed."
+		},
+		"MarketplaceUpdate": {
+			"type": "object",
+			"required": [
+				"schemaVersion",
+				"command",
+				"ok",
+				"results"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"schemaVersion": {
+					"$ref": "#/$defs/SchemaVersion"
+				},
+				"command": {
+					"const": "marketplace update"
+				},
+				"ok": {
+					"type": "boolean"
+				},
+				"results": {
+					"description": "One per marketplace attempted; all of them when no name is given. ok is false when any failed.",
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"name",
+							"status",
+							"changes",
+							"error"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"name": {
+								"type": "string"
+							},
+							"status": {
+								"enum": [
+									"updated",
+									"failed"
+								]
+							},
+							"changes": {
+								"oneOf": [
+									{
+										"type": "null"
+									},
+									{
+										"$ref": "#/$defs/CatalogChanges"
+									}
+								]
+							},
+							"error": {
+								"oneOf": [
+									{
+										"type": "null"
+									},
+									{
+										"$ref": "#/$defs/Error"
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		},
+		"Discover": {
+			"type": "object",
+			"required": [
+				"schemaVersion",
+				"command",
+				"ok",
+				"marketplace",
+				"plugins"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"schemaVersion": {
+					"$ref": "#/$defs/SchemaVersion"
+				},
+				"command": {
+					"const": "discover"
+				},
+				"ok": {
+					"const": true
+				},
+				"marketplace": {
+					"description": "The marketplace asked for; null when every marketplace was listed.",
+					"type": [
+						"string",
+						"null"
+					]
+				},
+				"plugins": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"name",
+							"marketplace",
+							"version",
+							"description"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"name": {
+								"type": "string"
+							},
+							"marketplace": {
+								"type": "string"
+							},
+							"version": {
+								"type": [
+									"string",
+									"null"
+								]
+							},
+							"description": {
+								"type": [
+									"string",
+									"null"
+								]
+							}
+						}
+					}
+				}
+			}
+		},
+		"Install": {
+			"type": "object",
+			"required": [
+				"schemaVersion",
+				"command",
+				"ok",
+				"dryRun",
+				"plugin",
+				"marketplace",
+				"scope",
+				"from",
+				"to",
+				"installPath"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"schemaVersion": {
+					"$ref": "#/$defs/SchemaVersion"
+				},
+				"command": {
+					"const": "install"
+				},
+				"ok": {
+					"const": true
+				},
+				"dryRun": {
+					"type": "boolean"
+				},
+				"plugin": {
+					"description": "`name@marketplace`.",
+					"type": "string"
+				},
+				"marketplace": {
+					"type": "string"
+				},
+				"scope": {
+					"$ref": "#/$defs/Scope"
+				},
+				"from": {
+					"description": "Version installed in this scope before the command; null when none.",
+					"type": [
+						"string",
+						"null"
+					]
+				},
+				"to": {
+					"description": "Version installed, or with dryRun the catalog's version (null when the catalog declares none).",
+					"type": [
+						"string",
+						"null"
+					]
+				},
+				"installPath": {
+					"description": "Absolute path of the installed plugin; null with dryRun.",
+					"type": [
+						"string",
+						"null"
+					]
+				}
+			},
+			"description": "One document per marketplace plugin named on the command line."
+		},
+		"Uninstall": {
+			"type": "object",
+			"required": [
+				"schemaVersion",
+				"command",
+				"ok",
+				"dryRun",
+				"plugin",
+				"removed"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"schemaVersion": {
+					"$ref": "#/$defs/SchemaVersion"
+				},
+				"command": {
+					"const": "uninstall"
+				},
+				"ok": {
+					"const": true
+				},
+				"dryRun": {
+					"type": "boolean"
+				},
+				"plugin": {
+					"type": "string"
+				},
+				"removed": {
+					"description": "Installs removed (with dryRun, that would be removed).",
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"scope",
+							"version"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"scope": {
+								"$ref": "#/$defs/Scope"
+							},
+							"version": {
+								"type": [
+									"string",
+									"null"
+								]
+							}
+						}
+					}
+				}
+			},
+			"description": "One document per marketplace plugin named on the command line."
+		},
+		"Upgrade": {
+			"type": "object",
+			"required": [
+				"schemaVersion",
+				"command",
+				"ok",
+				"dryRun",
+				"upgrades"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"schemaVersion": {
+					"$ref": "#/$defs/SchemaVersion"
+				},
+				"command": {
+					"const": "upgrade"
+				},
+				"ok": {
+					"const": true
+				},
+				"dryRun": {
+					"type": "boolean"
+				},
+				"upgrades": {
+					"description": "Per plugin and scope: what the command reinstalls (with dryRun, would reinstall).",
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"plugin",
+							"scope",
+							"from",
+							"to",
+							"change"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"plugin": {
+								"type": "string"
+							},
+							"scope": {
+								"$ref": "#/$defs/Scope"
+							},
+							"from": {
+								"type": [
+									"string",
+									"null"
+								]
+							},
+							"to": {
+								"description": "Null with dryRun when the source declares no version.",
+								"type": [
+									"string",
+									"null"
+								]
+							},
+							"change": {
+								"enum": [
+									"upgrade",
+									"reinstall",
+									"downgrade",
+									null
+								]
+							}
+						}
+					}
+				}
+			},
+			"description": "One document per marketplace plugin named on the command line, or one for an upgrade of every outdated plugin."
+		}
+	}
+}
