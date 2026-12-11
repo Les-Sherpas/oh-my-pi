@@ -96,7 +96,7 @@ export default class Secrets extends Command {
 		const store = await UserSecretStore.open();
 		try {
 			if (action === "list") {
-				process.stdout.write(`${store.encrypted ? "storage: OS keychain" : UNENCRYPTED_NOTICE}\n`);
+				process.stdout.write(`${store.encrypted ? "storage: agent.db (encrypted)" : UNENCRYPTED_NOTICE}\n`);
 				for (const row of store.listMeta())
 					process.stdout.write(`${row.id}\t${new Date(row.updatedAt).toISOString()}\n`);
 			} else if (adding) {

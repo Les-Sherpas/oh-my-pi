@@ -337,6 +337,10 @@
 - `edit.autoRepair` no longer overwrites concurrent saves. Auto-repair and magic edits also omit prompt and reply contents from `model_usage.completion` entries ([#22270](https://github.com/can1357/oh-my-pi/pull/22270) by [@asuffield](https://github.com/asuffield)).
 ### Added
 
+- `OMP_CREDENTIAL_KEY_FILE=<path>` keeps the credential master key in that file (created owner-only on first use) instead of the OS vault, so every omp that sees the file reads and encrypts credentials with the same key whatever its signature or session. `omp secrets list` and `/secrets` now say `agent.db (encrypted)` instead of `OS keychain`.
+
+### Fixed
+
 - RPC hosts can test MCP servers with `mcp_test` (each server `open` with its tool count, `needs_login`, or `failed`, with a reason code) and start an MCP login with `mcp_reauth` (the authorization URL, then one `mcp_reauth_result` frame), instead of reading `/mcp test` and `/mcp reauth` text.
 
 ## [19.4.9] - 2026-12-08
