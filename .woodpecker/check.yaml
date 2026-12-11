@@ -11,4 +11,21 @@ steps:
     commands:
       - apt-get update -qq && apt-get install -y -qq git ca-certificates >/dev/null
       - bun install --frozen-lockfile
-      - bash scripts/spare/gate.sh
+      - bash scripts/spare/gate.sh ts
+  # The RPC SDKs, each in an image carrying its toolchain. The Rust SDK is a standalone crate but cargo still reads the
+  # repo's .cargo/config.toml (trim-paths, [unstable]), which needs the nightly rust-toolchain.toml pins: install just
+  # that channel (minimal profile: no Windows targets, no clippy) instead of the image's stable.
+  - name: sdk-rust
+    image: rust:1
+    commands:
+      - export RUSTUP_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+      - rustup toolchain install "$$RUSTUP_TOOLCHAIN" --profile minimal
+      - bash scripts/spare/gate.sh rust
+  - name: sdk-go
+    image: golang:1.23
+    commands:
+      - bash scripts/spare/gate.sh go
+  - name: sdk-python
+    image: python:3.12-slim
+    commands:
+      - bash scripts/spare/gate.sh python

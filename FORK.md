@@ -32,7 +32,7 @@ Back to stock: `brew uninstall les-sherpas/tap/omp && brew install can1357/tap/o
 
 ## Gate
 
-`bash scripts/spare/gate.sh`: `bun run check:ts` plus the tests of what the stack changes. Woodpecker
+`bash scripts/spare/gate.sh`: `bun run check:ts` plus the tests of what the stack changes, then `cargo check`, `go build`/`go vet` and an import of the Rust, Go and Python RPC SDKs (`gate.sh ts|rust|go|python` runs one section). Woodpecker
 (`.woodpecker/check.yaml`, ci.sherpas.com) runs it on every pull request; upstream's GitHub Actions workflows stay in
 the tree for clean rebases but Actions is disabled on the fork.
 
