@@ -27,12 +27,14 @@ function harness(settings: Record<string, unknown> = {}, sessionManager = Sessio
 	const turns: PendingTurn[] = [];
 	if (sessionManager.getEntries().length === 0) sessionManager.appendMessage(userMessage("fix the bug"));
 	const messages: AgentMessage[] = [userMessage("fix the bug")];
-	const state = { isRetrying: false };
+	const state = { isRetrying: false, isStreaming: false };
 	const session = {
 		model: MODEL,
 		thinkingLevel: undefined,
 		sessionId: "provider-session",
-		isStreaming: false,
+		get isStreaming() {
+			return state.isStreaming;
+		},
 		isCompacting: false,
 		get isRetrying() {
 			return state.isRetrying;
@@ -64,7 +66,14 @@ function harness(settings: Record<string, unknown> = {}, sessionManager = Sessio
 		assistant.stopReason = stopReason;
 		return { type: "agent_end", messages: [assistant] } as unknown as AgentSessionEvent;
 	};
-	return { predictions, frames, turns, settle, turnEnd, state, session, sessionManager };
+	/** The session as a host finds it on opening a chat: its last turn ended earlier with `stopReason`. */
+	const finishedTurn = (stopReason: "stop" | "error" | "aborted" = "stop") => {
+		const assistant = createAssistantMessage("done");
+		assistant.stopReason = stopReason;
+		messages.push(assistant);
+		sessionManager.appendMessage(assistant);
+	};
+	return { predictions, frames, turns, settle, turnEnd, finishedTurn, state, session, sessionManager, messages };
 }
 
 describe("RpcComposerPredictions", () => {
@@ -161,5 +170,71 @@ describe("RpcComposerPredictions", () => {
 
 		expect(offered).toEqual([["run the tests", "ship it"]]);
 		expect(accepted).toEqual([101]);
+	});
+
+	it("asks once for an offer when the host first reads an idle session whose turn completed earlier", async () => {
+		const { predictions, frames, turns, settle, finishedTurn } = harness();
+		finishedTurn();
+
+		expect(predictions.get()).toBeNull();
+		expect(turns).toHaveLength(1);
+		await settle(0, "ship it");
+
+		expect(frames).toEqual([{ type: "composer_prediction", choices: ["ship it"] }]);
+		expect(predictions.get()).toEqual(["ship it"]);
+		expect(turns).toHaveLength(1);
+	});
+
+	it("does not ask again for the same conversation point once a request was made, offered or not", async () => {
+		const { predictions, turns, settle, finishedTurn, sessionManager } = harness();
+		finishedTurn();
+		predictions.get();
+		await settle(0, "");
+
+		expect(predictions.get()).toBeNull();
+		expect(turns).toHaveLength(1);
+
+		// A fresh process on the same session file finds the declined attempt journaled and bills nothing.
+		const resumed = harness({}, sessionManager);
+		resumed.messages.push(createAssistantMessage("done"));
+		expect(resumed.predictions.get()).toBeNull();
+		expect(resumed.turns).toHaveLength(0);
+	});
+
+	it("does not ask again on a read after the turn-end request", async () => {
+		const { predictions, turns, settle, turnEnd, finishedTurn } = harness();
+		predictions.get();
+		finishedTurn();
+		predictions.observe(turnEnd());
+		predictions.get();
+		expect(turns).toHaveLength(1);
+
+		await settle(0, "");
+		predictions.get();
+		expect(turns).toHaveLength(1);
+	});
+
+	it.each([
+		["a failed last turn", "error", "idle"],
+		["an aborted last turn", "aborted", "idle"],
+		["a running turn", "stop", "streaming"],
+		["a pending auto-retry", "stop", "retrying"],
+	] as const)("asks for nothing on a read during %s", (_label, stopReason, activity) => {
+		const { predictions, turns, finishedTurn, state } = harness();
+		finishedTurn(stopReason);
+		state.isStreaming = activity === "streaming";
+		state.isRetrying = activity === "retrying";
+
+		expect(predictions.get()).toBeNull();
+		expect(turns).toHaveLength(0);
+	});
+
+	it("asks for nothing on a read while composer.predictions is off", () => {
+		const { predictions, turns, finishedTurn } = harness({ "composer.predictions": false });
+		finishedTurn();
+
+		predictions.get();
+
+		expect(turns).toHaveLength(0);
 	});
 });

@@ -338,6 +338,9 @@
 ### Added
 
 - `OMP_CREDENTIAL_KEY_FILE=<path>` keeps the credential master key in that file (created owner-only on first use) instead of the OS vault, so every omp that sees the file reads and encrypts credentials with the same key whatever its signature or session. `omp secrets list` and `/secrets` now say `agent.db (encrypted)` instead of `OS keychain`.
+### Changed
+
+- An RPC host's first `get_composer_prediction` on an idle session whose last turn completed, with no prediction journaled for it, now requests one, so opening a chat that finished earlier shows a next-message offer. This costs one extra model request per such conversation point, and again after a restart when the earlier request timed out or was cancelled before any reply (those leave no journal row).
 
 ### Fixed
 
