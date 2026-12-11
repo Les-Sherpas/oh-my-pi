@@ -9,11 +9,15 @@
  * (over an empty draft or a prefix of the offered text; Tab/Right inserts; typing past the prefix hides).
  *
  * Each offer is one more billed request per completed turn, so a host is asked for none until its first
- * `get_composer_prediction`: hosts that never show offers (SDK scripts, other front ends) pay nothing.
+ * `get_composer_prediction`: hosts that never show offers (SDK scripts, other front ends) pay nothing. A read on an
+ * idle session whose last turn completed, with no prediction journaled after it, bills one request for that
+ * conversation point, so opening a chat that finished earlier still gets an offer.
  */
 import { createRoot, effect, untrack } from "@oh-my-pi/pi-tui";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import type { AgentViewSession } from "../../session/agent-session-handle";
+import { COMPOSER_PREDICTION_USAGE_PURPOSE } from "../../session/composer-prediction";
 import { ComposerPredictionController, type PredictionContext } from "../controllers/composer-prediction-controller";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictions } from "../settings";
 import type { RpcComposerPredictionFrame } from "./rpc-types";
@@ -27,6 +31,8 @@ export class RpcComposerPredictions {
 	#reported: readonly string[] | undefined;
 	/** The host called `get_composer_prediction`: it renders offers. */
 	#hostRenders = false;
+	/** The conversation point a request was last started for, so re-reading it never bills twice. */
+	#requestedAnchor: string | null | undefined;
 
 	constructor(
 		session: AgentViewSession,
@@ -64,14 +70,25 @@ export class RpcComposerPredictions {
 
 	/**
 	 * The offer for the conversation as it stands, most likely first; `null` when none is ready. The first call
-	 * opts the host in and revives the offer journaled for the conversation already open.
+	 * opts the host in and revives the offer journaled for the conversation already open; with none journaled, an
+	 * idle session whose last turn completed is asked for one, once per leaf.
 	 */
 	get(): readonly string[] | null {
 		if (!this.#hostRenders) {
 			this.#hostRenders = true;
 			this.#controller.restore();
 		}
-		return this.#controller.choices ?? null;
+		const choices = this.#controller.choices;
+		if (choices) return choices;
+		const session = this.#session;
+		if (!cfgComposerPredictions.get(session.settings)) return null;
+		if (session.isStreaming || session.isCompacting || session.isRetrying) return null;
+		if (!lastTurnCompleted(session.messages)) return null;
+		const point = predictionPoint(session);
+		if (point.attempted || point.anchor === this.#requestedAnchor) return null;
+		this.#requestedAnchor = point.anchor;
+		this.#controller.request();
+		return null;
 	}
 
 	/** Feed every session event: a new turn or compaction retires the offer, a turn that completed asks for the next. */
@@ -81,8 +98,8 @@ export class RpcComposerPredictions {
 		} else if (event.type === "agent_end") {
 			// An aborted or failed turn leaves nothing to reply to, and a pending auto-retry starts the turn over.
 			if (!this.#hostRenders || this.#session.isRetrying) return;
-			const last = event.messages.findLast(message => message.role === "assistant");
-			if (!last || last.stopReason === "error" || last.stopReason === "aborted") return;
+			if (!lastTurnCompleted(event.messages)) return;
+			this.#requestedAnchor = predictionPoint(this.#session).anchor;
 			this.#controller.request();
 		}
 	}
@@ -118,4 +135,25 @@ export class RpcComposerPredictions {
 		this.#reported = choices;
 		this.#output({ type: "composer_prediction", choices: choices ? [...choices] : null });
 	}
+}
+
+/** The last assistant reply ended normally: an aborted or failed turn leaves nothing to reply to. */
+function lastTurnCompleted(messages: readonly AgentMessage[]): boolean {
+	const last = messages.findLast(message => message.role === "assistant");
+	return last !== undefined && last.stopReason !== "error" && last.stopReason !== "aborted";
+}
+
+/**
+ * The branch entry a prediction answers (the leaf, past the usage records predictions append, which advance the leaf)
+ * and whether a prediction was already journaled for it: one that was not revived was declined or failed.
+ */
+function predictionPoint(session: AgentViewSession): { anchor: string | null; attempted: boolean } {
+	const branch = session.sessionManager.getBranch();
+	let attempted = false;
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index]!;
+		if (entry.type !== "model_usage") return { anchor: entry.id, attempted };
+		if (entry.purpose === COMPOSER_PREDICTION_USAGE_PURPOSE) attempted = true;
+	}
+	return { anchor: null, attempted };
 }
