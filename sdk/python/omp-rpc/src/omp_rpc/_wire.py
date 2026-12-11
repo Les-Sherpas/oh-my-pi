@@ -212,8 +212,8 @@ _MCP_TEST_STATE_VALUES: Final[frozenset[str]] = frozenset({"open", "needs_login"
 _decode_mcp_test_state = cast("Decoder[McpTestState]", literal(_MCP_TEST_STATE_VALUES))
 
 
-McpTestFailureCode: TypeAlias = Literal["not_found", "disabled", "credential_sealed", "auth_required", "timeout", "connect_failed", "connection_closed", "malformed_response", "server_error", "http_error", "cancelled", "unknown"]
-_MCP_TEST_FAILURE_CODE_VALUES: Final[frozenset[str]] = frozenset({"not_found", "disabled", "credential_sealed", "auth_required", "timeout", "connect_failed", "connection_closed", "malformed_response", "server_error", "http_error", "cancelled", "unknown"})
+McpTestFailureCode: TypeAlias = Literal["not_found", "disabled", "auth_required", "timeout", "connect_failed", "connection_closed", "malformed_response", "server_error", "http_error", "cancelled", "unknown"]
+_MCP_TEST_FAILURE_CODE_VALUES: Final[frozenset[str]] = frozenset({"not_found", "disabled", "auth_required", "timeout", "connect_failed", "connection_closed", "malformed_response", "server_error", "http_error", "cancelled", "unknown"})
 _decode_mcp_test_failure_code = cast("Decoder[McpTestFailureCode]", literal(_MCP_TEST_FAILURE_CODE_VALUES))
 
 

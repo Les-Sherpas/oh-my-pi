@@ -20,7 +20,5 @@ bun test \
   packages/coding-agent/test/stt-cli.test.ts \
   packages/coding-agent/test/stt-hub-download.test.ts \
   packages/coding-agent/test/stt-wav.test.ts \
-  packages/ai/test/auth-storage-sealed-credentials.test.ts \
-  packages/coding-agent/test/mcp-sealed-credential.test.ts \
   packages/coding-agent/test/mcp-manager-oauth-refresh.test.ts \
   scripts/spare/spare.test.ts

@@ -7295,7 +7295,6 @@ type McpTestFailureCode string
 const (
 	McpTestFailureCodeNotFound          McpTestFailureCode = "not_found"
 	McpTestFailureCodeDisabled          McpTestFailureCode = "disabled"
-	McpTestFailureCodeCredentialSealed  McpTestFailureCode = "credential_sealed"
 	McpTestFailureCodeAuthRequired      McpTestFailureCode = "auth_required"
 	McpTestFailureCodeTimeout           McpTestFailureCode = "timeout"
 	McpTestFailureCodeConnectFailed     McpTestFailureCode = "connect_failed"
@@ -7313,7 +7312,7 @@ func (v *McpTestFailureCode) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := McpTestFailureCode(s); value {
-	case McpTestFailureCodeNotFound, McpTestFailureCodeDisabled, McpTestFailureCodeCredentialSealed, McpTestFailureCodeAuthRequired, McpTestFailureCodeTimeout, McpTestFailureCodeConnectFailed, McpTestFailureCodeConnectionClosed, McpTestFailureCodeMalformedResponse, McpTestFailureCodeServerError, McpTestFailureCodeHTTPError, McpTestFailureCodeCancelled, McpTestFailureCodeUnknown:
+	case McpTestFailureCodeNotFound, McpTestFailureCodeDisabled, McpTestFailureCodeAuthRequired, McpTestFailureCodeTimeout, McpTestFailureCodeConnectFailed, McpTestFailureCodeConnectionClosed, McpTestFailureCodeMalformedResponse, McpTestFailureCodeServerError, McpTestFailureCodeHTTPError, McpTestFailureCodeCancelled, McpTestFailureCodeUnknown:
 		*v = value
 		return nil
 	}

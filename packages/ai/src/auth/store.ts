@@ -36,11 +36,6 @@ export interface CredentialRowStore {
 	acknowledgeLocalChanges?(): void;
 	listAuthCredentials(provider?: string): StoredAuthCredential[];
 	/**
-	 * Providers whose stored rows are sealed under a credential master key this
-	 * store cannot open; those rows read as absent. Stores that never seal omit it.
-	 */
-	listSealedProviders?(): string[];
-	/**
 	 * Optional store hook to re-hydrate the credential snapshot from its
 	 * backing source. Remote broker stores re-fetch `GET /v1/snapshot` so a
 	 * disk-cached snapshot (up to an hour stale) cannot be paired with live

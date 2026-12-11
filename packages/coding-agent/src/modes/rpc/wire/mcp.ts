@@ -10,7 +10,7 @@ export const mcpDefs = {
 		"`open`: the server connected and listed its tools. `needs_login`: it refused with an auth challenge. `failed`: anything else.",
 	),
 	McpTestFailureCode:
-		"'not_found' | 'disabled' | 'credential_sealed' | 'auth_required' | 'timeout' | 'connect_failed' | 'connection_closed' | 'malformed_response' | 'server_error' | 'http_error' | 'cancelled' | 'unknown'",
+		"'not_found' | 'disabled' | 'auth_required' | 'timeout' | 'connect_failed' | 'connection_closed' | 'malformed_response' | 'server_error' | 'http_error' | 'cancelled' | 'unknown'",
 	McpTestFailure: doc(
 		{ code: "McpTestFailureCode", message: "string" },
 		"Why a test did not end `open`; `message` is display text, branch on `code`.",

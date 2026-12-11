@@ -1710,7 +1710,7 @@ export interface HostUriSchemeDefinition {
 /** `open`: the server connected and listed its tools. `needs_login`: it refused with an auth challenge. `failed`: anything else. */
 export type McpTestState = "open" | "needs_login" | "failed";
 
-export type McpTestFailureCode = "not_found" | "disabled" | "credential_sealed" | "auth_required" | "timeout" | "connect_failed" | "connection_closed" | "malformed_response" | "server_error" | "http_error" | "cancelled" | "unknown";
+export type McpTestFailureCode = "not_found" | "disabled" | "auth_required" | "timeout" | "connect_failed" | "connection_closed" | "malformed_response" | "server_error" | "http_error" | "cancelled" | "unknown";
 
 /** Why a test did not end `open`; `message` is display text, branch on `code`. */
 export interface McpTestFailure {

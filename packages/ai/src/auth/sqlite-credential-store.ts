@@ -912,38 +912,16 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	/** `row` with sealed `data` opened; a row this machine cannot open reads as unparsable, like a corrupt one. */
 	#reveal<T extends { data: string; salt: string | null }>(row: T): T {
 		if (row.salt === null) return row;
-		const data = this.#openSealed(row.data, row.salt);
-		if (data !== undefined) return { ...row, data };
+		try {
+			if (this.#cipher) return { ...row, data: this.#cipher.open({ data: row.data, salt: row.salt }) };
+		} catch {}
 		if (!this.#warnedUnopenable) {
 			this.#warnedUnopenable = true;
 			logger.warn(
-				"Stored credentials are sealed for another omp build: this build cannot read the credential vault key that sealed them; log in again or use the signed build that stored them",
+				"Stored credentials are sealed under a master key this machine's credential vault does not hold; log in again to replace them",
 			);
 		}
 		return { ...row, data: "" };
-	}
-
-	#openSealed(data: string, salt: string): string | undefined {
-		if (!this.#cipher) return undefined;
-		try {
-			return this.#cipher.open({ data, salt });
-		} catch {
-			return undefined;
-		}
-	}
-
-	/**
-	 * Providers with an active row sealed under a master key this store cannot
-	 * open: the vault holds another key, or this build may not read the vault
-	 * (an omp signed by another team than the one that sealed them). Such rows
-	 * read as absent everywhere else.
-	 */
-	listSealedProviders(): string[] {
-		const providers = new Set<string>();
-		for (const row of this.#listActiveStmt.all() as AuthRow[]) {
-			if (row.salt !== null && this.#openSealed(row.data, row.salt) === undefined) providers.add(row.provider);
-		}
-		return [...providers];
 	}
 
 	#activeRows(provider?: string): AuthRow[] {
