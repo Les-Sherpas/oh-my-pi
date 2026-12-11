@@ -321,11 +321,6 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.usageHelp,
 	},
 	{
-		name: "stt",
-		load: () => import("./commands/stt").then(m => m.default),
-		help: commandHelp.sttHelp,
-	},
-	{
 		name: "tiny-models",
 		load: () => import("./commands/tiny-models").then(m => m.default),
 		help: commandHelp.tinyModelsHelp,
