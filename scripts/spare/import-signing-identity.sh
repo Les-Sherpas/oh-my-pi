@@ -139,9 +139,12 @@ key_access() {
 	exit 1
 }
 
-# Two probes on a fresh copy of /usr/bin/true: the first needs the chain and the private key, no network; the second adds
-# the hardened runtime and the secure timestamp sign-darwin.ts uses. An unsigned copy still carries /usr/bin/true's Apple
-# signature, so the probe is inspected only after codesign signed it.
+# Two probes on a fresh copy of /usr/bin/true. The first, pinned to this keychain, needs the chain and the private key, no
+# network. The second signs exactly as sign-darwin.ts signs the build (a later step of this workflow, same HOME): the
+# identity looked up through the user search list (no --keychain), an omp-* identifier, hardened runtime, secure timestamp
+# and omp's entitlements. An unsigned copy still carries /usr/bin/true's Apple signature, so the probe is inspected only
+# after codesign signed it.
+entitlements="$(cd "$(dirname "$0")/.." && pwd)/macos-entitlements.plist"
 probe="$work/probe"
 cp /usr/bin/true "$probe"
 echo "--- probe 1: chain + private key, --timestamp=none"
@@ -151,10 +154,10 @@ run_limited codesign --force --sign "$sha" --keychain "$keychain" --timestamp=no
 	echo "FATAL: codesign refused to sign with $sha without a timestamp. With the chain warning above, trustd still built no chain; without it, the key lookup or the key use failed (locked keychain, ACL or partition refusal); exit 143 means a dialog hung it" >&2
 	exit 1
 }
-echo "--- probe 2: + hardened runtime and secure timestamp (timestamp.apple.com)"
-run_limited codesign --force --sign "$sha" --keychain "$keychain" --options runtime --timestamp "$probe" || {
+echo "--- probe 2: as sign-darwin.ts signs: search list, hardened runtime, secure timestamp (timestamp.apple.com), entitlements"
+run_limited codesign --force --sign "$sha" --identifier omp-signing-probe --options runtime --timestamp --entitlements "$entitlements" "$probe" || {
 	echo "(exit $?)"
-	echo "FATAL: codesign signed without a timestamp but not with one: timestamp.apple.com is unreachable from the VM (exit 143: it hung)" >&2
+	echo "FATAL: codesign signed with the keychain named but not as the build signs. \"no identity found\" means the user search list does not reach $keychain (the build would not find it either); a timestamp error means timestamp.apple.com is unreachable from the VM; exit 143 means it hung" >&2
 	exit 1
 }
 codesign --verify --strict "$probe" || { echo "FATAL: the probe was signed but does not verify" >&2; exit 1; }
