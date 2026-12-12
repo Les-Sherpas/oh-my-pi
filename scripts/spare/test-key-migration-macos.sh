@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Proves on a macOS runner (fork-key-migration.yml) that a build of one signing team takes over the credential master key
+# a build of another team stored, with no Keychain dialog (FORK.md, "Switching signing team"). It needs no secret: the old
+# team's build is the stock v19.4.9 release (VTLHGQC72S), the new one this tree run by setup-bun's signed bun, and the
+# stock build stands where the formula puts the 19.4.9-spare.5 build, libexec/omp-previous-signing-team beside the
+# running binary. Any dialog blocks the omp that raised it, which is then killed and fails the test.
+#
+# Replaces ~/.omp, the user's default keychain and ~/.bun/libexec: run it on a throwaway CI runner only.
+set -euo pipefail
+
+[ "${GITHUB_ACTIONS:-}" = true ] || {
+	echo "FATAL: this test replaces ~/.omp and the default keychain: run it on a CI runner" >&2
+	exit 1
+}
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+work="$(mktemp -d)"
+keychain="$HOME/Library/Keychains/omp-key-migration.keychain-db"
+trap 'security delete-keychain "$keychain" 2>/dev/null || true; rm -rf "$work"' EXIT
+
+fail() {
+	echo "FATAL: $*" >&2
+	echo "--- the end of omp's log:" >&2
+	tail -n 40 "$HOME"/.omp/logs/omp.*.log >&2 2>/dev/null || true
+	exit 1
+}
+
+# macOS has no timeout(1): runs a command, killed after $1 s (status 143) so a Keychain dialog nobody answers fails the
+# test instead of hanging it. The watchdog's output goes to /dev/null so its orphaned sleep holds no pipe of the step.
+limited() {
+	local seconds=$1
+	shift
+	"$@" &
+	local pid=$!
+	(
+		sleep "$seconds"
+		kill "$pid" 2>/dev/null
+	) >/dev/null 2>&1 &
+	local watchdog=$!
+	local rc=0
+	wait "$pid" || rc=$?
+	kill "$watchdog" 2>/dev/null || true
+	return "$rc"
+}
+
+team_of() { codesign -dvv "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p'; }
+
+case "$(uname -m)" in
+arm64) asset=omp-darwin-arm64 sha=ed141c10212420d54b5648db8aa6464c6e45784be8e773cace2f6db6299a2682 ;;
+x86_64) asset=omp-darwin-x64 sha=52d2b2e6d6783ab2e68f829068b47ea60c428c17bd551c698ea3ae67924d5f82 ;;
+*) fail "unsupported architecture $(uname -m)" ;;
+esac
+stock="$work/omp-stock"
+curl -fsSL -o "$stock" "https://github.com/can1357/oh-my-pi/releases/download/v19.4.9/$asset"
+echo "$sha  $stock" | shasum -a 256 -c
+chmod 0755 "$stock"
+bun_path="$(realpath "$(command -v bun)")"
+old_team="$(team_of "$stock")"
+new_team="$(team_of "$bun_path")"
+echo "old build: stock omp $("$stock" --version), team $old_team"
+echo "new build: this tree run by $bun_path (bun $(bun --version)), team ${new_team:-none}"
+[ "$old_team" = VTLHGQC72S ] || fail "the stock build is signed by '$old_team', not VTLHGQC72S"
+[ -n "$new_team" ] && [ "$new_team" != "not set" ] && [ "$new_team" != "$old_team" ] ||
+	fail "bun is signed by team '$new_team': the test needs a team other than $old_team"
+
+# A throwaway keychain, unlocked and never locking, made the default (where omp's vault entry lands) and first in the
+# search list. vaultWritable() in credential-cipher.ts wants a login keychain file to exist before it creates a key.
+security create-keychain -p test "$keychain"
+security set-keychain-settings "$keychain"
+security unlock-keychain -p test "$keychain"
+mkdir -p "$HOME/Library/Preferences"
+existing=()
+while IFS= read -r line; do
+	line="${line#"${line%%[![:space:]]*}"}"
+	line="${line#\"}"
+	existing+=("${line%\"}")
+done < <(security list-keychains -d user)
+security list-keychains -d user -s "$keychain" ${existing[@]+"${existing[@]}"}
+security default-keychain -d user -s "$keychain"
+[ -e "$HOME/Library/Keychains/login.keychain-db" ] || security create-keychain -p test login.keychain
+rm -rf "$HOME/.omp"
+
+new=(bun "$root/packages/coding-agent/src/cli.ts")
+libexec="$(dirname "$bun_path")/../libexec"
+reader="$libexec/omp-previous-signing-team"
+rm -f "$reader"
+
+echo "--- the old build stores a login, sealed under a key it creates in the vault"
+secret="sk-key-migration-$(uuidgen)"
+printf '{"version":1,"credentials":[{"provider":"spare-key-migration","credential":{"type":"api_key","key":"%s"}}]}\n' \
+	"$secret" >"$work/login.json"
+OMP_AUTH_ENCRYPT=true limited 120 "$stock" auth import "$work/login.json"
+db="$HOME/.omp/agent/agent.db"
+[ "$(sqlite3 "$db" "SELECT count(*) FROM auth_credentials WHERE salt IS NOT NULL")" -ge 1 ] ||
+	fail "the stock build stored the login unsealed: the test would prove nothing"
+[ "$(sqlite3 "$db" "SELECT count(*) FROM auth_credentials WHERE data LIKE '%$secret%'")" = 0 ] ||
+	fail "the login is in agent.db in plaintext"
+old_key="$(limited 60 "$stock" auth key 2>/dev/null)" || fail "the stock build cannot read the key it stored"
+
+echo "--- control: without the previous team's omp, the new build cannot open the old team's entry"
+rc=0
+limited 45 "${new[@]}" auth export >"$work/control.json" 2>"$work/control.err" || rc=$?
+! grep -q "$secret" "$work/control.json" ||
+	fail "the new build read the old team's login with no takeover: this runner does not enforce the Keychain partition"
+echo "the new build did not read the login (exit $rc; 143 means it was killed waiting on a dialog)"
+[ ! -e "$HOME/.omp/credential-key.team" ] || fail "the control run wrote credential-key.team"
+
+echo "--- takeover: the old team's omp beside the new build"
+mkdir -p "$libexec"
+cp "$stock" "$reader"
+started=$SECONDS
+limited 120 "${new[@]}" auth export >"$work/after.json" || fail "the new build failed or hung (a dialog) during the takeover"
+grep -q "$secret" "$work/after.json" || fail "the new build does not read the old build's login after the takeover"
+echo "the new build read the login, $((SECONDS - started)) s, no dialog"
+[ ! -e "$HOME/.omp/credential-key.migration" ] || fail "credential-key.migration is left behind"
+[ "$(cat "$HOME/.omp/credential-key.team")" = "$new_team" ] || fail "credential-key.team does not record $new_team"
+new_key="$(limited 60 "${new[@]}" auth key 2>/dev/null)" || fail "the new build cannot read the key with omp auth key"
+[ "$new_key" = "$old_key" ] || fail "the vault holds another key than the one the old build stored"
+echo "the vault entry, now stored by the new build, holds the old build's key; its partition list:"
+security dump-keychain -a "$keychain" | grep -E 'teamid:|"svce"' || true
+
+echo "--- later processes stop at credential-key.team: a tripwire in the reader's place must not run"
+printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$work/reader-ran" >"$reader"
+chmod 0755 "$reader"
+limited 60 "${new[@]}" auth export >"$work/again.json" || fail "the new build failed on its second start"
+grep -q "$secret" "$work/again.json" || fail "the new build does not read the login on its second start"
+[ ! -e "$work/reader-ran" ] || fail "the second start ran the previous team's omp again"
+
+echo "--- the key migrate-credential-key.sh export saves is imported on the next start, reader or not"
+rm -f "$reader" "$HOME/.omp/credential-key.team"
+(umask 077 && printf '%s\n' "$old_key" >"$HOME/.omp/credential-key.migration")
+security delete-generic-password -s sh.omp.agent -a credential-key >/dev/null
+limited 60 "${new[@]}" auth export >"$work/pending.json" || fail "the new build failed importing credential-key.migration"
+grep -q "$secret" "$work/pending.json" || fail "the new build does not read the login after importing credential-key.migration"
+[ ! -e "$HOME/.omp/credential-key.migration" ] || fail "credential-key.migration is left behind"
+
+echo "PASS: a $new_team build took over the key a $old_team build stored, with no Keychain dialog"
