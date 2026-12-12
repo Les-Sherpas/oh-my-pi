@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { $ } from "bun";
 import { darwinSignatureProblem, parseCodesignDisplay, SIGNING_TEAM_ID, verifyDarwinBinary } from "./sign-darwin";
 import { tapGithub } from "./tap-github";
+import { linuxFormulaSha, type TapRelease } from "./tap-release";
 
 const checkTag = path.join(import.meta.dir, "check-tag.sh");
 const fetchAuth = path.join(import.meta.dir, "fetch-auth.sh");
@@ -39,6 +40,35 @@ describe("tapGithub", () => {
 		await expect(
 			tapGithub("t", answering(422)).request("https://x/contents", { method: "PUT" }, true),
 		).rejects.toThrow("HTTP 422");
+	});
+});
+
+describe("linuxFormulaSha", () => {
+	const sha = "ab".repeat(32);
+	const releaseWith = (digest: string | null): TapRelease => ({
+		id: 1,
+		assets: [
+			{ id: 2, name: "omp-linux-x64", digest },
+			{ id: 3, name: "omp-linux-arm64", digest: `sha256:${"cd".repeat(32)}` },
+		],
+	});
+	const resolve = (release: TapRelease | undefined, dryRun: boolean) =>
+		linuxFormulaSha(release, "omp-linux-x64", "omp-v19.4.9-spare.5", "Les-Sherpas/homebrew-tap", dryRun);
+
+	test("takes the publishing run's sha256 from the asset's digest on the tap release, not another asset's", () => {
+		expect(resolve(releaseWith(`sha256:${sha}`), false)).toBe(sha);
+	});
+
+	test("prints a placeholder in a dry run that cannot read the release, where the darwin dist holds no Linux sums", () => {
+		expect(resolve(undefined, true)).toBe(
+			"<sha256 of omp-linux-x64 on omp-v19.4.9-spare.5, not readable in this dry run>",
+		);
+	});
+
+	test("refuses to publish a formula whose Linux asset is missing or carries no sha256 digest", () => {
+		expect(() => resolve(undefined, false)).toThrow("has no omp-linux-x64 with a sha256 digest (got no asset)");
+		expect(() => resolve(releaseWith(null), false)).toThrow("(got no asset)");
+		expect(() => resolve(releaseWith("sha512:00"), false)).toThrow("(got sha512:00)");
 	});
 });
 

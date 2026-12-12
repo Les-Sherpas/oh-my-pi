@@ -17,15 +17,12 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { verifyDarwinBinary } from "./sign-darwin";
 import { tapGithub } from "./tap-github";
+import { linuxFormulaSha, TapRelease } from "./tap-release";
 import { FORMULA_TARGETS, parseForkVersion, REPO_ROOT } from "./version";
 
 const TAP_REPO = "Les-Sherpas/homebrew-tap";
 const API = `https://api.github.com/repos/${TAP_REPO}`;
 
-const Release = type({
-	id: "number",
-	assets: type({ id: "number", name: "string", "digest?": "string | null" }).array(),
-});
 const ContentsFile = type({ sha: "string" });
 
 const fork = parseForkVersion(process.argv[2]);
@@ -40,7 +37,7 @@ if (!token && !dryRun)
 const github = token ? tapGithub(token).request : undefined;
 
 const found = github ? await github(`${API}/releases/tags/${releaseTag}`, {}, true) : undefined;
-const release = found && found.status !== 404 ? Release.assert(await found.json()) : undefined;
+const release = found && found.status !== 404 ? TapRelease.assert(await found.json()) : undefined;
 
 const shaByAsset = new Map<string, string>();
 for (const line of (await Bun.file(path.join(distDir, "SHA256SUMS")).text()).split("\n")) {
@@ -62,15 +59,7 @@ for (const target of FORMULA_TARGETS) {
 		await verifyDarwinBinary(file, target);
 		sha = listed;
 	} else {
-		const digest = release?.assets.find(a => a.name === asset)?.digest;
-		const fromRelease = digest && /^sha256:([0-9a-f]{64})$/.exec(digest)?.[1];
-		if (fromRelease) sha = fromRelease;
-		else if (dryRun) sha = `<sha256 of ${asset} on ${releaseTag}, not readable in this dry run>`;
-		else {
-			throw new Error(
-				`${TAP_REPO}@${releaseTag} has no ${asset} with a sha256 digest (got ${digest ?? "no asset"}): linux-deb.yaml builds and attaches the Linux binaries, and release.yaml runs after it`,
-			);
-		}
+		sha = linuxFormulaSha(release, asset, releaseTag, TAP_REPO, dryRun);
 	}
 	formula = formula
 		.replaceAll(`{{URL:${target}}}`, `https://github.com/${TAP_REPO}/releases/download/${releaseTag}/${asset}`)

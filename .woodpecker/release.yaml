@@ -77,7 +77,8 @@ steps:
   # tag out (a manual run starts on a branch), and lets the partial clone fetch the trees build-release.ts diffs, so no
   # later step needs the network for git. check-tag.sh runs from the pipeline's own checkout, before the tag's tree
   # replaces it: a manual run on les-sherpas tests the branch's check, not the one frozen in an older tag (pipeline #70:
-  # spare.4's own check-tag.sh lacked the shallow-clone deepening and refused its own commit).
+  # spare.4's own check-tag.sh lacked the shallow-clone deepening and refused its own commit). The pipeline's
+  # scripts/spare is kept in $HOME for `formula`, for the same reason.
   - name: fetch
     image: bash
     environment:
@@ -91,6 +92,7 @@ steps:
         git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG" "+refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
         commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
         bash scripts/spare/check-tag.sh "$commit"
+        rm -rf "$HOME/pipeline-spare" && cp -R scripts/spare "$HOME/pipeline-spare"
         git checkout --quiet --detach "$commit"
         git log -1 --format='%H %s'
         git diff --name-only "$UPSTREAM_TAG" HEAD -- crates Cargo.toml Cargo.lock >/dev/null
@@ -119,6 +121,10 @@ steps:
       - bun scripts/spare/build-release.ts "$TAG" --targets darwin-arm64,darwin-x64
       - (cd "dist/spare/$${TAG#v}" && shasum -a 256 -c SHA256SUMS && file omp-*)
 
+  # Runs the pipeline's publish-tap.ts (the one the next tag ships; identical to the tag's own on a tag run) on the TAG's
+  # build: pipeline #90 dry-ran spare.4, whose own publish-tap.ts predates the Linux build moving to linux-deb.yaml and
+  # wanted Linux sums in a dist/ that holds only darwin. Copied into the workspace so its REPO_ROOT is the tag's tree and
+  # its imports resolve from the build's node_modules.
   - name: formula
     image: bash
     when:
@@ -127,8 +133,9 @@ steps:
       - set -euo pipefail
       - . "$HOME/release.env"
       - export PATH="$HOME/bun/bin:$PATH"
+      - rm -rf scripts/spare-pipeline && cp -R "$HOME/pipeline-spare" scripts/spare-pipeline
       - echo "dry run, nothing published; the formula a tag would write:"
-      - bun scripts/spare/publish-tap.ts "$TAG" --dry-run
+      - bun scripts/spare-pipeline/publish-tap.ts "$TAG" --dry-run
 
   - name: publish
     image: bash
