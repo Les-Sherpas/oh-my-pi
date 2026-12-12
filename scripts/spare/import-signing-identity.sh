@@ -43,6 +43,10 @@ show() {
 	echo "(exit $status)"
 }
 
+echo "--- user and home directories:"
+echo "user $(id -un), HOME=$HOME"
+show dscl . -read "/Users/$(id -un)" NFSHomeDirectory
+show ls -ld "$HOME/Library" "$HOME/Library/Preferences" "$HOME/Library/Keychains"
 echo "--- keychain lists before the edit:"
 show security list-keychains -d user
 show security default-keychain -d user
@@ -53,14 +57,32 @@ while IFS= read -r line; do
 	line="${line#"${line%%[![:space:]]*}"}"
 	existing+=("${line//\"/}")
 done < <(security list-keychains -d user)
+# user_search_list_shows LABEL: reports whether the user search list holds the keychain after the edit named LABEL.
+user_search_list_shows() {
+	local search_list
+	echo "--- after $1:"
+	show security list-keychains -d user
+	show security default-keychain -d user
+	search_list="$(security list-keychains -d user || true)"
+	case "$search_list" in
+	*"$keychain"*) echo "the user search list contains $keychain" ;;
+	*) echo "WARNING: the user search list does not contain $keychain" ;;
+	esac
+}
+# Control: the edit as pipeline #61 ran it, HOME without Library/Preferences.
 security list-keychains -d user -s "$keychain" ${existing[@]+"${existing[@]}"}
-echo "--- after list-keychains -d user -s:"
-show security list-keychains -d user
-search_list="$(security list-keychains -d user || true)"
-case "$search_list" in
-*"$keychain"*) echo "the user search list contains $keychain" ;;
-*) echo "WARNING: the user search list does not contain $keychain after list-keychains -s" ;;
-esac
+user_search_list_shows "list-keychains -d user -s, HOME as given"
+# H2: the user-domain keychain preferences are written under $HOME/Library/Preferences, which the local backend's fresh
+# HOME lacks, so the edit above is a no-op. The one change: create those directories, then the same edit.
+mkdir -p "$HOME/Library/Preferences" "$HOME/Library/Keychains"
+show security list-keychains -d user -s "$keychain" ${existing[@]+"${existing[@]}"}
+show security default-keychain -d user -s "$keychain"
+user_search_list_shows "mkdir \$HOME/Library/{Preferences,Keychains}, then the same edit and default-keychain -s"
+show ls -la "$HOME/Library/Preferences"
+real_home="$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{ print $2 }' || true)"
+if [ -n "$real_home" ] && [ "$real_home" != "$HOME" ]; then
+	show ls -la "$real_home/Library/Preferences/com.apple.security.plist"
+fi
 
 # Which lookup makes `find-identity -v` count the identity valid: the keychain argument, the search list, or the search
 # list once the keychain is also the default and freshly unlocked.
@@ -106,17 +128,32 @@ for certificate in "$work"/certificate-*.pem; do
 	echo
 done
 
-# Evidence only: signs a scratch binary with the identity listed without -v, the way sign-darwin.ts signs, and checks the
-# signature on its own. Its outcome is reported and decides nothing; the -v gate below still decides the step.
+# Evidence only: signs scratch binaries with the identity listed without -v, through the search list (how sign-darwin.ts
+# signs) and with --keychain (no search list), and checks each signature only when codesign made it: a copy codesign did
+# not sign still carries /usr/bin/true's Apple signature. Reported, deciding nothing; the -v gate below decides the step.
 probe_identity="$(security find-identity -p codesigning "$keychain" | sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) .*/\1/p' | head -n 1 || true)"
+# probe_sign NAME [CODESIGN_ARGS...]: signs a fresh copy of /usr/bin/true as NAME, then verifies it if that worked.
+probe_sign() {
+	local name="$1" status=0
+	shift
+	cp /usr/bin/true "$work/$name"
+	echo "\$ codesign --force --sign $probe_identity $* --identifier omp-signing-probe --options runtime --timestamp $work/$name"
+	codesign --force --sign "$probe_identity" "$@" --identifier omp-signing-probe --options runtime --timestamp "$work/$name" 2>&1 || status=$?
+	echo "(exit $status)"
+	if [ "$status" -eq 0 ]; then
+		show codesign --verify --strict --verbose=4 "$work/$name"
+		show codesign -dvvv "$work/$name"
+	else
+		echo "probe $name not signed: nothing to verify"
+	fi
+}
 if [ -n "$probe_identity" ]; then
-	echo "--- probe signature with $probe_identity (from find-identity without -v):"
-	cp /usr/bin/true "$work/probe"
-	show codesign --force --sign "$probe_identity" --identifier omp-signing-probe --options runtime --timestamp "$work/probe"
-	show codesign --verify --strict --verbose=4 "$work/probe"
-	show codesign -dvvv "$work/probe"
+	echo "--- probe signature through the search list:"
+	probe_sign probe-search-list
+	echo "--- probe signature with --keychain $keychain:"
+	probe_sign probe-keychain --keychain "$keychain"
 else
-	echo "--- probe signature skipped: find-identity without -v lists no identity"
+	echo "--- probe signatures skipped: find-identity without -v lists no identity"
 fi
 
 valid="$(security find-identity -v -p codesigning "$keychain")"

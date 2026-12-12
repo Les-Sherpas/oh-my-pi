@@ -60,6 +60,40 @@ describe("check-tag.sh", () => {
 		expect(result.exitCode).toBe(1);
 		expect(result.stderr.toString()).toContain("not on origin/les-sherpas");
 	});
+
+	// A depth-1 clone of les-sherpas, as Woodpecker clones on Linux agents, with a tag fetched into it.
+	async function shallowCloneWithTag(onBranch: boolean): Promise<{ clone: string; tagged: string }> {
+		dir = await fs.mkdtemp(path.join(os.tmpdir(), "check-tag-"));
+		const source = path.join(dir, "source");
+		const clone = path.join(dir, "clone");
+		const git = (cwd: string, ...args: string[]) => $`git -c user.name=t -c user.email=t@t ${args}`.cwd(cwd).quiet();
+		await fs.mkdir(source);
+		await git(source, "init", "-q", "-b", "les-sherpas");
+		await git(source, "commit", "-q", "--allow-empty", "-m", "base");
+		if (!onBranch) await git(source, "switch", "-q", "-c", "stray");
+		await git(source, "commit", "-q", "--allow-empty", "-m", "tagged");
+		const tagged = (await git(source, "rev-parse", "HEAD").text()).trim();
+		await git(source, "tag", "v1.0.0-spare.1");
+		if (!onBranch) await git(source, "switch", "-q", "les-sherpas");
+		for (const n of [1, 2, 3, 4]) await git(source, "commit", "-q", "--allow-empty", "-m", `later ${n}`);
+		await git(dir, "clone", "-q", "--depth", "1", "--no-tags", "--branch", "les-sherpas", `file://${source}`, clone);
+		await git(clone, "fetch", "-q", "--no-tags", "origin", "+refs/tags/v1.0.0-spare.1:refs/tags/v1.0.0-spare.1");
+		return { clone, tagged };
+	}
+
+	test("accepts a commit on les-sherpas older than a shallow clone's depth", async () => {
+		const { clone, tagged } = await shallowCloneWithTag(true);
+		const result = await $`bash ${checkTag} ${tagged}`.cwd(clone).quiet().nothrow();
+		expect(result.stderr.toString()).toBe("");
+		expect(result.exitCode).toBe(0);
+	});
+
+	test("refuses a commit off les-sherpas in a shallow clone once the branch's history is complete", async () => {
+		const { clone, tagged } = await shallowCloneWithTag(false);
+		const result = await $`bash ${checkTag} ${tagged}`.cwd(clone).quiet().nothrow();
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr.toString()).toContain("not on origin/les-sherpas");
+	});
 });
 
 describe("darwin release signatures", () => {
