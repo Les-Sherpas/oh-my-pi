@@ -15,6 +15,7 @@ import {
 	decodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_AUTH_REFUSED_METHOD,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
 	MCP_STATUS_METHOD,
@@ -160,9 +161,10 @@ export class HostLink implements MCPTransport {
 	onReattach?: (change: HostLinkReattach) => void | Promise<void>;
 	/**
 	 * Called on a 401/403 from a remote server, at the era probe of an attach
-	 * or on a request; headers back retarget the link and retry once.
+	 * or on a request, with the headers the server refused; headers back
+	 * retarget the link and retry once.
 	 */
-	onAuthError?: () => Promise<Record<string, string> | null>;
+	onAuthError?: (refusedHeaders: Readonly<Record<string, string>>) => Promise<Record<string, string> | null>;
 
 	constructor(options: HostLinkOptions) {
 		this.#name = options.name;
@@ -416,15 +418,18 @@ export class HostLink implements MCPTransport {
 
 	/**
 	 * `spec` with freshly resolved credentials, for the server that refused the
-	 * old ones. Undefined when there is nothing to refresh, or when the link
-	 * was pointed elsewhere while the owner resolved them: credentials obtained
-	 * for one server are never applied to another.
+	 * old ones. Undefined when there is nothing to refresh, when the owner
+	 * resolved the very headers that were refused (a refresh that failed keeps
+	 * the old token; retargeting to it would only fail the requests in flight),
+	 * or when the link was pointed elsewhere while the owner resolved them:
+	 * credentials obtained for one server are never applied to another.
 	 */
 	async #refreshedSpec(generation: number, spec: McpServerSpec): Promise<McpServerSpec | undefined> {
 		const refresh = this.onAuthError;
 		if (!refresh || spec.transport === "stdio") return undefined;
-		const headers = await refresh();
-		if (!headers || this.#generation !== generation || this.#spec !== spec) return undefined;
+		const headers = await refresh(spec.headers);
+		if (!headers || Bun.deepEquals(headers, spec.headers)) return undefined;
+		if (this.#generation !== generation || this.#spec !== spec) return undefined;
 		return { ...spec, headers };
 	}
 
@@ -587,6 +592,12 @@ export class HostLink implements MCPTransport {
 			if (status instanceof type.errors) return;
 			this.#status = status;
 			this.onStatus?.(status);
+			return;
+		}
+		if (method === MCP_AUTH_REFUSED_METHOD) {
+			this.#refreshAuth(this.#generation).catch(error => {
+				logger.debug("MCP credential refresh after a host refusal failed", { path: `mcp:${this.#name}`, error });
+			});
 			return;
 		}
 		if (method === MCPNotificationMethods.PROGRESS) {

@@ -2654,14 +2654,24 @@ export class MCPManager implements MCPManagerApi {
 	 * How a link of `config`'s server recovers from an HTTP/SSE 401/403: a
 	 * managed OAuth credential is force-refreshed and `!command` headers run
 	 * again, and the link retries on the server those headers name. Undefined
-	 * for servers with neither, which keep the plain auth error.
+	 * for servers with neither, which keep the plain auth error. The bearer the
+	 * server refused is passed on, so a token another process already rotated
+	 * is adopted instead of rotated again: on a provider that revokes the
+	 * previous access token at each rotation, every extra rotation would make
+	 * the other processes' tokens fail in turn.
 	 */
-	#authRefreshHook(config: MCPServerConfig): (() => Promise<Record<string, string> | null>) | undefined {
+	#authRefreshHook(
+		config: MCPServerConfig,
+	): ((refusedHeaders: Readonly<Record<string, string>>) => Promise<Record<string, string> | null>) | undefined {
 		if (config.type !== "http" && config.type !== "sse") return undefined;
 		if (commandValues(config).length === 0 && !lookupMcpOAuthCredential(this.#authStorage, config)) return undefined;
-		return async () => {
+		return async refusedHeaders => {
 			invalidateCommandValues(config);
-			const refreshed = await this.#resolveAuthConfig(config, { forceRefresh: true });
+			const authorization = Object.entries(refusedHeaders).find(
+				([name]) => name.toLowerCase() === "authorization",
+			)?.[1];
+			const rejectedAccess = /^Bearer\s+(.+)$/i.exec(authorization ?? "")?.[1];
+			const refreshed = await this.#resolveAuthConfig(config, { forceRefresh: true, rejectedAccess });
 			return refreshed.type === "http" || refreshed.type === "sse" ? (refreshed.headers ?? null) : null;
 		};
 	}
@@ -2669,12 +2679,13 @@ export class MCPManager implements MCPManagerApi {
 	/**
 	 * Resolve OAuth credentials and shell commands in config.
 	 * `oauth: false` skips credential injection (reauth's unauthenticated probe);
-	 * `forceRefresh` bypasses the expiry buffer (401/403 auth-error hook).
+	 * `forceRefresh` bypasses the expiry buffer (401/403 auth-error hook); `rejectedAccess` is the access token that
+	 * 401/403 refused, so a stored token that differs from it is used as it is.
 	 * @throws {MCPOAuthLoginRequiredError} when the server's stored login can no longer authorize a request.
 	 */
 	async #resolveAuthConfig(
 		config: MCPServerConfig,
-		opts?: { forceRefresh?: boolean; oauth?: boolean; signal?: AbortSignal },
+		opts?: { forceRefresh?: boolean; rejectedAccess?: string; oauth?: boolean; signal?: AbortSignal },
 	): Promise<MCPServerConfig> {
 		const signal = opts?.signal;
 		let resolved: MCPServerConfig = { ...config };
@@ -2698,6 +2709,7 @@ export class MCPManager implements MCPManagerApi {
 					serverUrl: config.type === "http" || config.type === "sse" ? config.url : undefined,
 					auth,
 					forceRefresh: opts?.forceRefresh,
+					rejectedAccess: opts?.rejectedAccess,
 					keepCredentialOnRefreshFailure: true,
 					onRefreshFailure: refreshError => {
 						logger.warn("MCP OAuth refresh failed, using existing token", {

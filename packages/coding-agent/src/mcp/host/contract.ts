@@ -215,6 +215,15 @@ export const MCP_NO_STORE = "no-store";
 export const MCP_STATUS_METHOD = "omp/status";
 
 /**
+ * Host → session notification: the server refused, with HTTP 401/403, the
+ * credentials of a request the host made for itself (a discover, a list
+ * revalidation, its subscription). Sessions are answered from the store
+ * meanwhile, so none of their requests reaches the server to be refused: the
+ * session's owner refreshes the credentials on this notice instead.
+ */
+export const MCP_AUTH_REFUSED_METHOD = "omp/auth-refused";
+
+/**
  * Session → host notification: stop the upstream now and forget its crash
  * history; the next request starts a fresh one. Sent by a manual reconnect.
  */

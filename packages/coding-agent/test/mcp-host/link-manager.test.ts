@@ -8,7 +8,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
-import { encodeHostError, MCP_RESTART_METHOD, MCP_STATUS_METHOD } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import {
+	encodeHostError,
+	MCP_AUTH_REFUSED_METHOD,
+	MCP_RESTART_METHOD,
+	MCP_STATUS_METHOD,
+} from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import * as oauthFlow from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
@@ -398,6 +403,63 @@ describe("MCPManager on a scripted host", () => {
 		}
 	});
 
+	it("takes up a token another process rotated when the server refuses this session's, without rotating it again", async () => {
+		const dbPath = path.join(workDir, "agent.db");
+		const session = new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
+		const peerStore = await SqliteAuthCredentialStore.open(dbPath);
+		try {
+			const id = oauthFlow.mcpOAuthCredentialId(URL);
+			const login: oauthFlow.MCPStoredOAuthCredential = {
+				type: "oauth",
+				access: "access-1",
+				refresh: "refresh-1",
+				expires: Date.now() + 3_600_000,
+				tokenUrl: "https://auth.example.test/token",
+			};
+			await session.credentials.reload();
+			await session.credentials.set(id, login);
+			manager.setAuthStorage(session);
+			const first = await connect();
+			expect(authorization(first)).toBe("Bearer access-1");
+
+			// Another process refreshed the login; a provider that rotates revokes access-1 with it.
+			const [row] = peerStore.listAuthCredentials(id);
+			peerStore.updateAuthCredential(row!.id, { ...login, access: "access-2", refresh: "refresh-2" });
+			refuseOn("tools/call", new Set([first]));
+			const exchange = vi.spyOn(oauthFlow, "refreshMCPOAuthToken").mockResolvedValue({
+				access: "access-3",
+				refresh: "refresh-3",
+				expires: Date.now() + 3_600_000,
+			});
+
+			const recovered = await ping();
+
+			expect(recovered.content[0]).toEqual({ type: "text", text: "pong" });
+			expect(authorization(host.tunnel)).toBe("Bearer access-2");
+			expect(exchange).not.toHaveBeenCalled();
+		} finally {
+			session.close();
+			peerStore.close();
+		}
+	});
+
+	it("refreshes credentials the host's own requests had refused, and stays put when the refresh brings nothing new", async () => {
+		const first = await connect(minted());
+		fs.writeFileSync(tokenFile, "Bearer token-2");
+
+		// The host's catalog revalidation was refused; sessions are answered from its store meanwhile.
+		first.push({ method: MCP_AUTH_REFUSED_METHOD });
+		const second = await host.attached(2);
+		await settled();
+		expect(authorization(second)).toBe("Bearer token-2");
+
+		// Refused again with nothing newer to send: retargeting would only fail the requests in flight.
+		second.push({ method: MCP_AUTH_REFUSED_METHOD });
+		await settled();
+		expect(host.tunnels).toHaveLength(2);
+		expect((await ping()).content[0]).toEqual({ type: "text", text: "pong" });
+	});
+
 	it("refreshes once when the reload after a refresh is refused as well", async () => {
 		const first = await connect(minted());
 		refuseOn("tools/call", new Set([first]));
@@ -436,11 +498,12 @@ describe("MCPManager on a scripted host", () => {
 			await settled();
 		};
 		const first = await connect(minted());
+		fs.writeFileSync(tokenFile, "Bearer token-2");
 		let refreshes = 0;
 		const refresh = link().onAuthError;
-		link().onAuthError = () => {
+		link().onAuthError = refused => {
 			refreshes++;
-			return refresh?.() ?? Promise.resolve(null);
+			return refresh?.(refused) ?? Promise.resolve(null);
 		};
 		const reloaded = nextStatus("connected");
 

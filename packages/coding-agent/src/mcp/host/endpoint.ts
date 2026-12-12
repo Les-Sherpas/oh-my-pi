@@ -36,6 +36,7 @@ import {
 	encodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_AUTH_REFUSED_METHOD,
 	MCP_NO_STORE,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
@@ -880,12 +881,21 @@ export class McpEndpoint implements ModuleUnit {
 		for (const controller of this.#hostWork) controller.abort(new Error(`MCP host work abandoned: ${reason}`));
 	}
 
+	/** Tell every link when `error` is the server refusing the credentials of the host's own request. */
+	#noteRefusedCredentials(error: unknown): void {
+		const failure = normalizeMCPTransportError(error, { transport: this.#transport, stage: "receive" });
+		if (failure.failure !== "http_status" || (failure.code !== 401 && failure.code !== 403)) return;
+		const message = { jsonrpc: "2.0", method: MCP_AUTH_REFUSED_METHOD };
+		for (const link of this.#links) link.send(message);
+	}
+
 	/** Fetch a cacheable result in the background so the store catches up with the server. */
 	#refetch(method: string, params: Record<string, unknown>, key: string): void {
 		const work = this.#beginHostWork();
 		this.#join(this.#flight(method, params, key), work.signal)
 			.catch(error => {
 				logger.debug("MCP revalidation failed", { server: this.#name, method, error: String(error) });
+				this.#noteRefusedCredentials(error);
 			})
 			.finally(work.done);
 	}
@@ -1202,6 +1212,7 @@ export class McpEndpoint implements ModuleUnit {
 			discover = await this.#join(this.#flight(DISCOVER_METHOD, { _meta: meta }, FIRST_PAGE), work.signal);
 		} catch (error) {
 			logger.debug("MCP discover after start failed", { server: this.#name, error: String(error) });
+			this.#noteRefusedCredentials(error);
 		} finally {
 			work.done();
 		}
@@ -1236,6 +1247,7 @@ export class McpEndpoint implements ModuleUnit {
 			} catch (error) {
 				const failure = normalizeMCPTransportError(error, { transport: this.#transport, stage: "receive" });
 				logger.debug("MCP host subscription failed", { server: this.#name, error: failure.message });
+				this.#noteRefusedCredentials(failure);
 				// A server that refuses the subscription will refuse it again.
 				if (failure.rpc) return;
 			} finally {
