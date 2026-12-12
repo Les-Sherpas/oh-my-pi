@@ -66,11 +66,13 @@ The repository is public, so GitHub's standard hosted runners cost nothing; the 
   admins create, move or delete `v*-spare.*` tags) or by a manual run, which needs write access. Each secret reaches only
   the step that needs it: `HOMEBREW_TAP_TOKEN` (fine-grained PAT,
   `Les-Sherpas/homebrew-tap` only, contents read-write), `MACOS_SIGNING_P12` and `MACOS_SIGNING_P12_PASSWORD`,
-  `APT_SIGNING_KEY`, `APT_AWS_ACCESS_KEY_ID`, `APT_AWS_SECRET_ACCESS_KEY`, `APT_CLOUDFRONT_DISTRIBUTION_ID`.
+  `APPLE_ID`, `APPLE_APP_PASSWORD` and `APPLE_TEAM_ID` (see "Signing and credentials"), `APT_SIGNING_KEY`,
+  `APT_AWS_ACCESS_KEY_ID`, `APT_AWS_SECRET_ACCESS_KEY`, `APT_CLOUDFRONT_DISTRIBUTION_ID`.
 - **Woodpecker** (`.woodpecker/`, repository 40 on ci.sherpas.com) built everything before. `check.yaml` still runs on
-  pull requests; `linux-deb.yaml` and `release.yaml` run on manual runs only (a release tag is GitHub's alone, so the two
-  never publish the same release). `.woodpecker/`, `scripts/spare/gh-app-token.sh` and linux-deb.sh's GitHub App branch
-  go once a release published by GitHub Actions has succeeded.
+  pull requests, duplicating `fork-check.yml`; `linux-deb.yaml` runs on manual runs only, the Linux fallback should a
+  GitHub release fail. The darwin build is GitHub's alone: Woodpecker holds neither the Developer ID identity nor the
+  notarization credentials. `.woodpecker/`, `scripts/spare/gh-app-token.sh` and linux-deb.sh's GitHub App branch go once
+  a release published by GitHub Actions has succeeded.
 
 ## Release
 
@@ -85,28 +87,30 @@ git tag v19.4.9-spare.2 && git push origin v19.4.9-spare.2
   (`linux-release-tree.sh`, `check-tag.sh`), then gates and builds `omp-linux-x64` and `omp-linux-arm64` from the tag's
   tree (`linux-build.sh`). It packages the debs (`linux-deb.sh`, see "apt"), attaches binaries and debs to the tap's
   `omp-v<version>` release, which it creates, and publishes the debs to apt.
-- `darwin` (`macos-15`) runs after it. It imports the signing identity into a throwaway keychain
+- `darwin` (`macos-15`) runs after it. It imports the Developer ID Application identity into a throwaway keychain
   (`import-signing-identity.sh`; see "Signing and credentials"), fetches the tags and refuses a tag off `les-sherpas`,
-  installs pinned bun, gates, and builds and signs darwin-arm64 and darwin-x64 (`scripts/spare/build-release.ts
-  --targets darwin-arm64,darwin-x64` into `dist/spare/<version>/` with `SHA256SUMS`). Then
-  `scripts/spare/publish-tap.ts` uploads the darwin binaries to that release and writes `Formula/omp.rb` from
-  `scripts/spare/omp.rb.template`, taking the Linux sha256 from the release's asset digests. Its `fetch` step runs
-  `check-tag.sh` from the run's checkout and its `signing identity` step runs before the tag's tree is checked out, so a
-  manual run on `les-sherpas` tests the branch's checks on an older tag. That step fails unless a scratch binary signed as
-  `sign-darwin.ts` signs verifies with the fork's team.
-A darwin build or signing failure therefore never holds back the debs or the apt publish. A failed job is re-run from
-the tag's run on GitHub.
+  installs pinned bun, gates, and builds and signs darwin-arm64 and darwin-x64 (`build-release.ts --targets
+  darwin-arm64,darwin-x64` into `dist/spare/<version>/` with `SHA256SUMS`), and notarizes them (`notarize-darwin.sh`).
+  Then `publish-tap.ts` uploads the darwin binaries to that release and writes `Formula/omp.rb` from
+  `scripts/spare/omp.rb.template`, taking the Linux sha256 from the release's asset digests. Every script runs from the
+  run's own checkout (`scripts/spare`, copied to `scripts/spare-pipeline` in the tag's tree after the tag's gate), so a
+  manual run on `les-sherpas` tests the branch's scripts on an older tag. The `signing identity` step fails unless a
+  scratch binary signed as `sign-darwin.ts` signs verifies with team `APPLE_TEAM_ID` and its Developer ID authority.
+A darwin build, signing or notarization failure therefore never holds back the debs or the apt publish. A failed job is
+re-run from the tag's run on GitHub.
 
-A dry run builds a tag on both platforms, packages and signs everything, prints the formula, and attaches, uploads and
-publishes nothing:
+A dry run builds a tag on both platforms, packages, signs and notarizes everything (notarizing changes no file and
+publishes nothing), prints the formula, and attaches, uploads and publishes nothing:
 
 ```sh
 gh workflow run fork-release.yml --repo Les-Sherpas/oh-my-pi --ref les-sherpas -f TAG=v19.4.9-spare.5 -f DRY_RUN=true
 ```
 
-By hand on a Mac (all four targets, no Linux workflow): `bun scripts/spare/build-release.ts 19.4.9-spare.2`. `publish-tap.ts`
-then needs the Linux binaries already on the tap release: `HOMEBREW_TAP_TOKEN=$(gh auth token -u <account with tap
-write>) bun scripts/spare/publish-tap.ts 19.4.9-spare.2` (`--dry-run` prints the formula only).
+By hand on a Mac that holds the Developer ID identity (all four targets, no Linux workflow):
+`APPLE_TEAM_ID=2A799699M5 bun scripts/spare/build-release.ts 19.4.9-spare.2`, then `APPLE_ID=… APPLE_APP_PASSWORD=…
+APPLE_TEAM_ID=2A799699M5 bash scripts/spare/notarize-darwin.sh dist/spare/19.4.9-spare.2`. `publish-tap.ts` then needs
+the Linux binaries already on the tap release: `APPLE_TEAM_ID=2A799699M5 HOMEBREW_TAP_TOKEN=$(gh auth token -u <account
+with tap write>) bun scripts/spare/publish-tap.ts 19.4.9-spare.2` (`--dry-run` prints the formula only).
 
 Natives: the stack changes no Rust, so a release embeds upstream's published addons
 (`@oh-my-pi/pi-natives-<platform>@<upstream>` from npm, integrity-checked, re-stamped with the fork version).
@@ -142,19 +146,29 @@ designated requirement of the program that created it**: macOS opens it without 
 build with no Team ID (ad-hoc, every unsigned build) is refused the vault by omp itself and reads sealed rows as absent.
 So an unsigned fork build, or a fork signed by another team than the stock one, cannot open anything the stock build sealed.
 
-Every fork darwin binary is therefore signed by team `G8B3Z5UKYV` ("Apple Development: Loup Peluso (J7X92RUMDZ)") with
-identifier `omp-<target>`, hardened runtime and omp's entitlements: the designated requirement stays identical across
-releases, so the Keychain access granted once survives every upgrade. `scripts/spare/sign-darwin.ts` signs and verifies;
-`build-release.ts` fails before compiling when the identity is missing, and `publish-tap.ts` refuses (dry run included) any
-darwin asset that is ad-hoc, signed by another team or identifier, or differs from `SHA256SUMS`. The release workflow
-imports the identity from the secrets `MACOS_SIGNING_P12` (base64 .p12) and `MACOS_SIGNING_P12_PASSWORD` into a throwaway
-keychain made the user's default and search list (`import-signing-identity.sh`, the pattern of
-`apple-actions/import-codesign-certs` and fastlane's `setup_ci`, plus Apple's WWDR G3 intermediate and a signing probe),
-deleted at the end of the job. By hand on a Mac that holds the identity nothing is needed beyond the build.
+Every fork darwin binary is therefore signed by the Les Sherpas team (`2A799699M5`, the `APPLE_TEAM_ID` secret) with its
+**Developer ID Application** certificate, identifier `omp-<target>`, hardened runtime, a secure timestamp and omp's
+entitlements: the designated requirement stays identical across releases, so the Keychain access granted once survives
+every upgrade. `scripts/spare/sign-darwin.ts` signs and verifies against `APPLE_TEAM_ID` (nothing in the tree names a
+certificate or team); `build-release.ts` fails before compiling when no Developer ID Application identity of that team is
+in the keychain search list, and `publish-tap.ts` refuses (dry run included) any darwin asset that is ad-hoc, signed by
+another team, certificate type or identifier, or differs from `SHA256SUMS`. The release workflow imports the identity
+from the secrets `MACOS_SIGNING_P12` (base64 .p12) and `MACOS_SIGNING_P12_PASSWORD` into a throwaway keychain made the
+user's default and search list (`import-signing-identity.sh`, the pattern of `apple-actions/import-codesign-certs` and
+fastlane's `setup_ci`, plus Apple's Developer ID G2 intermediate, pinned by SHA-256). That step takes the one Developer
+ID Application identity the .p12 holds, refuses it unless its team is `APPLE_TEAM_ID`, and signs a scratch binary as the
+build does, printing its authority and team; the keychain is deleted at the end of the job.
 
-An Apple Development certificate is enough for a Homebrew install (formula downloads carry no quarantine) on Macs that
-trust it. It expires on 2027-11-29; the Keychain requirement names the certificate's CN and the Team ID, both unchanged by a
-renewal of the same account, so renewing needs no migration. Moving to another team or account does: re-run the migration.
+**Notarization.** `scripts/spare/notarize-darwin.sh` zips the signed binaries and submits them with `xcrun notarytool
+submit --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait` (the credentials
+sherpas-flock notarizes with, same team; `APPLE_APP_PASSWORD` is an app-specific password). It prints the notary log
+and fails on any status but `Accepted`, then requires `spctl --assess --type install` to report `source=Notarized
+Developer ID` for each binary. A bare Mach-O cannot be stapled (`stapler` takes only app bundles, disk images and
+installer packages), so no ticket travels with the file: Gatekeeper fetches it online from Apple the first time a
+quarantined omp runs. A Homebrew install carries no quarantine; a binary downloaded with a browser does, and opens
+without a warning only while the Mac can reach Apple.
+
+The certificate's renewal keeps the team, so it needs no migration; moving to another team does (below).
 
 ## Switching from stock
 
@@ -164,10 +178,23 @@ dialog), but `security` can delete it. `scripts/spare/migrate-credential-key.sh`
 ```sh
 bash scripts/spare/migrate-credential-key.sh export     # STOCK omp installed: saves its key (0600), backs up agent.db
 brew uninstall can1357/tap/omp && brew install les-sherpas/tap/omp
-bash scripts/spare/migrate-credential-key.sh import     # checks the fork is signed by G8B3Z5UKYV, swaps the Keychain item
+bash scripts/spare/migrate-credential-key.sh import     # checks the fork is signed by a team, not stock's; swaps the item
 ```
 
-Nothing may run the stock omp between the two steps. Rows that already became unreadable need a re-login: `/mcp reauth <name>`, `/login`.
+Nothing may run omp between the two steps. Rows that already became unreadable need a re-login: `/mcp reauth <name>`, `/login`.
+
+## Switching signing team
+
+Releases up to `19.4.9-spare.5` are signed by `G8B3Z5UKYV` ("Apple Development: Loup Peluso"); later ones by the Les
+Sherpas team. The first upgrade across that line moves the key the same way, exporting with the build that holds it:
+
+```sh
+bash scripts/spare/migrate-credential-key.sh export     # the G8B3Z5UKYV fork installed
+brew upgrade les-sherpas/tap/omp
+bash scripts/spare/migrate-credential-key.sh import
+```
+
+Without it, the new build asks for the login password to open `sh.omp.agent` (or reads sealed logins as absent).
 
 ## Moving to a new upstream release
 

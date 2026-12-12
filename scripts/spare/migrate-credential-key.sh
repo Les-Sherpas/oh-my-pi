@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
-# One-time move of omp's credential master key from the stock build to the fork build (FORK.md, "Switching from stock").
+# One-time move of omp's credential master key to another signing team's build (FORK.md, "Switching from stock" and
+# "Switching signing team").
 #
 # The master key lives in the login Keychain item sh.omp.agent / credential-key, readable without a prompt only by the
-# team that created it: the stock omp (VTLHGQC72S) today, the fork (G8B3Z5UKYV, sign-darwin.ts) afterwards. The fork
-# cannot read or overwrite the stock's item (macOS blocks on a password dialog), but anyone can delete it with
-# `security`, and the fork can then create its own and re-seal agent.db under the key it is given.
+# team that created it: the stock omp (VTLHGQC72S), or the fork build that created it (sign-darwin.ts). A build of
+# another team cannot read or overwrite that item (macOS blocks on a password dialog), but anyone can delete it with
+# `security`, and the new build can then create its own and re-seal agent.db under the key it is given.
 #
-#   bash migrate-credential-key.sh export   with the STOCK omp installed: saves its master key (0600) and backs up agent.db
-#   bash migrate-credential-key.sh import   with the FORK omp installed: replaces the Keychain item with the saved key
+#   bash migrate-credential-key.sh export   with the build that holds the key installed (stock, or the fork of the
+#                                           previous team): saves its master key (0600) and backs up agent.db
+#   bash migrate-credential-key.sh import   with the new fork build installed: replaces the Keychain item with the saved key
 #
-# Between the two steps nothing may run the stock omp: it would create a new key and seal new logins under it.
-# Environment overrides (tests): OMP_KEY_MIGRATION_FILE, OMP_AGENT_DB, FORK_TEAM_ID.
+# Between the two steps nothing may run omp: the old build would create a new key and seal new logins under it, the new
+# one would ask for the Keychain password.
+# Environment overrides (tests): OMP_KEY_MIGRATION_FILE, OMP_AGENT_DB.
 set -euo pipefail
 
 phase="${1:-}"
 keyfile="${OMP_KEY_MIGRATION_FILE:-$HOME/.omp/credential-key.migration}"
 db="${OMP_AGENT_DB:-$HOME/.omp/agent/agent.db}"
-fork_team="${FORK_TEAM_ID:-G8B3Z5UKYV}"
+stock_team=VTLHGQC72S
 
 die() { echo "migrate-credential-key: $*" >&2; exit 1; }
 valid_key() { [[ "$1" =~ ^[A-Za-z0-9+/]{43}=$ ]]; }
@@ -30,16 +33,18 @@ export)
 	(umask 077 && printf '%s\n' "$key" >"$keyfile")
 	sqlite3 "$db" ".backup '$db.pre-fork-migration'"
 	echo "saved the master key to $keyfile and backed up $db to $db.pre-fork-migration"
-	echo "next: switch to the fork build, then: bash $0 import"
+	echo "next: switch to the new fork build, then: bash $0 import"
 	;;
 import)
-	[ -f "$keyfile" ] || die "$keyfile not found: run 'export' with the stock omp first"
+	[ -f "$keyfile" ] || die "$keyfile not found: run 'export' with the build that holds the key first"
 	key="$(<"$keyfile")"
 	valid_key "$key" || die "$keyfile does not hold a master key"
 	[[ "$(omp --version)" == *-spare.* ]] || die "the omp on PATH is not a fork build ($(omp --version)); switch to the fork first"
 	omp_path="$(readlink -f "$(command -v omp)")"
 	team="$(codesign -dvv "$omp_path" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
-	[ "$team" = "$fork_team" ] || die "$omp_path is signed by '${team:-no team}', not $fork_team: it could not keep the key in the Keychain"
+	[ -n "$team" ] && [ "$team" != "not set" ] || die "$omp_path is signed by no team: it could not keep the key in the Keychain"
+	[ "$team" != "$stock_team" ] || die "$omp_path is signed by the stock team $stock_team: install the fork build first"
+	echo "the fork build on PATH is signed by team $team"
 	security delete-generic-password -s sh.omp.agent -a credential-key >/dev/null 2>&1 || true
 	printf '%s\n' "$key" | omp auth key - >/dev/null
 	[ "$(omp auth key)" = "$key" ] || die "the fork's Keychain item does not hold the saved key; $keyfile kept"
