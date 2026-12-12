@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Checks out the tree of the fork release linux-deb.yaml builds into ./release-tree (a git worktree), next to this
-# pipeline's own checkout, which keeps the packaging scripts. Writes ./release.env (TAG, VERSION) for the later steps.
+# Checks out the tree of the fork release fork-release.yml's linux job builds into ./release-tree (a git worktree), next
+# to the run's own checkout, which keeps the packaging scripts. Writes ./release.env (TAG, VERSION) for the later steps.
 #   tag event  the pushed v<upstream>-spare.<n> tag.
 #   manual     the TAG variable; without it there is nothing to do: release.env gets an empty TAG and the run succeeds.
 # Refuses a tag off les-sherpas (check-tag.sh). The repository is public, so the fetches need no credentials. The trees

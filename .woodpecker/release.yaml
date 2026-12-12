@@ -9,11 +9,11 @@
 # an ad-hoc omp cannot open the credentials an earlier fork build sealed in the Keychain). `size: large` (7 cores,
 # 10 GiB): the gate and two compiles.
 #
-# Triggers:
-#   tag      the release tag. Publishes.
+# Triggers (release tags are built by .github/workflows/fork-release.yml; this workflow stays as a manual fallback until
+# the first release published by GitHub Actions, then .woodpecker/ goes, see FORK.md "GitHub Actions"; its `publish`
+# step, event tag, no longer runs):
 #   manual   Run pipeline with the variable TAG=v<upstream>-spare.<n>: builds that tag's own tree and prints the formula
-#            it would write (Linux sha256 as placeholders: no tap token on manual runs); publishes nothing. A failed
-#            release is re-run by restarting its tag pipeline.
+#            it would write (Linux sha256 as placeholders: no tap token on manual runs); publishes nothing.
 #
 # Secrets (repository, never printed):
 #   homebrew_tap_token  event tag. A fine-grained PAT scoped to Les-Sherpas/homebrew-tap only (Contents read-write),
@@ -31,8 +31,6 @@ labels:
   size: large
 
 when:
-  - event: tag
-    ref: refs/tags/v*-spare.*
   - event: manual
 
 depends_on:

@@ -2,7 +2,7 @@
 /**
  * Publishes the darwin binaries of a built fork release (dist/spare/<version>/ from build-release.ts) to the Les-Sherpas
  * tap, the private tap Overlord and Mimic also ship through, then writes Formula/omp.rb from omp.rb.template. The tap's
- * `omp-v<version>` release and its Linux binaries come from linux-deb.yaml, which runs first and on its own: the formula
+ * `omp-v<version>` release and its Linux binaries come from fork-release.yml's linux job, which runs first: the formula
  * takes their sha256 from the release (the asset digest GitHub computes), so the darwin build never gates the Linux
  * assets. The darwin binaries upload before the formula moves, so it never names a missing asset.
  *
@@ -69,7 +69,8 @@ if (dryRun) {
 	console.log(formula);
 	process.exit(0);
 }
-if (!github || !release) throw new Error(`${TAP_REPO} has no release ${releaseTag}: linux-deb.yaml creates it`);
+if (!github || !release)
+	throw new Error(`${TAP_REPO} has no release ${releaseTag}: fork-release.yml's linux job creates it`);
 
 for (const target of darwinTargets) {
 	const asset = `omp-${target}`;
