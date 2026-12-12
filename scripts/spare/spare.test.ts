@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $ } from "bun";
-import { darwinSignatureProblem, parseCodesignDisplay, SIGNING_TEAM_ID, verifyDarwinBinary } from "./sign-darwin";
+import { darwinSignatureProblem, parseCodesignDisplay, verifyDarwinBinary } from "./sign-darwin";
 import { tapGithub } from "./tap-github";
 import { linuxFormulaSha, type TapRelease } from "./tap-release";
 
@@ -165,7 +165,9 @@ describe("linux-release-tree.sh", () => {
 });
 
 describe("darwin release signatures", () => {
-	const display = (identifier: string, flags: string, signature: string, team: string) =>
+	const TEAM = "2A799699M5";
+	const DEVELOPER_ID = `Authority=Developer ID Application: Les Sherpas (${TEAM})`;
+	const display = (identifier: string, flags: string, signature: string, team: string, authority = DEVELOPER_ID) =>
 		[
 			`Executable=/tmp/${identifier}`,
 			`Identifier=${identifier}`,
@@ -173,15 +175,18 @@ describe("darwin release signatures", () => {
 			`CodeDirectory v=20500 size=2285244 flags=${flags} hashes=71403+7 location=embedded`,
 			signature,
 			"Info.plist=not bound",
+			authority,
+			"Authority=Developer ID Certification Authority",
+			"Authority=Apple Root CA",
 			`TeamIdentifier=${team}`,
 			"Sealed Resources=none",
 		].join("\n");
-	const fork = display("omp-darwin-arm64", "0x10000(runtime)", "Signature size=4779", SIGNING_TEAM_ID);
-	const adhoc = display("omp-darwin-arm64", "0x2(adhoc)", "Signature=adhoc", "not set");
+	const fork = display("omp-darwin-arm64", "0x10000(runtime)", "Signature size=4779", TEAM);
+	const adhoc = display("omp-darwin-arm64", "0x2(adhoc)", "Signature=adhoc", "not set", "");
 	const stock = display("omp-darwin-arm64", "0x10000(runtime)", "Signature size=8964", "VTLHGQC72S");
 
 	test("ships a hardened-runtime binary signed by the fork's team under its target identifier", () => {
-		expect(darwinSignatureProblem(parseCodesignDisplay(fork), "darwin-arm64")).toBeUndefined();
+		expect(darwinSignatureProblem(parseCodesignDisplay(fork), "darwin-arm64", TEAM)).toBeUndefined();
 	});
 
 	test.each([
@@ -189,13 +194,25 @@ describe("darwin release signatures", () => {
 		["another team's build", stock, "darwin-arm64", "team VTLHGQC72S"],
 		["another target's identifier", fork, "darwin-x64", "signing identifier omp-darwin-arm64"],
 		[
+			"the team's Apple Development certificate",
+			display(
+				"omp-darwin-arm64",
+				"0x10000(runtime)",
+				"Signature size=4779",
+				TEAM,
+				`Authority=Apple Development: Loup Peluso (${TEAM})`,
+			),
+			"darwin-arm64",
+			"not a Developer ID Application certificate",
+		],
+		[
 			"a build without the hardened runtime",
-			display("omp-darwin-arm64", "0x0(none)", "Signature size=4779", SIGNING_TEAM_ID),
+			display("omp-darwin-arm64", "0x0(none)", "Signature size=4779", TEAM),
 			"darwin-arm64",
 			"hardened runtime",
 		],
 	])("refuses %s", (_label, output, target, reason) => {
-		expect(darwinSignatureProblem(parseCodesignDisplay(output), target)).toContain(reason);
+		expect(darwinSignatureProblem(parseCodesignDisplay(output), target, TEAM)).toContain(reason);
 	});
 
 	test.skipIf(process.platform !== "darwin")("refuses to ship a real ad-hoc signed binary", async () => {
@@ -204,7 +221,7 @@ describe("darwin release signatures", () => {
 			const file = path.join(dir, "omp-darwin-arm64");
 			await fs.copyFile("/usr/bin/true", file);
 			await $`codesign --force --sign - --identifier omp-darwin-arm64 ${file}`.quiet();
-			await expect(verifyDarwinBinary(file, "darwin-arm64")).rejects.toThrow(
+			await expect(verifyDarwinBinary(file, "darwin-arm64", TEAM)).rejects.toThrow(
 				"refusing to ship: omp-darwin-arm64 is ad-hoc signed",
 			);
 		} finally {
@@ -269,7 +286,7 @@ esac`,
 		expect((await fs.stat(stock.keyfile)).mode & 0o777).toBe(0o600);
 		expect(await Bun.file(stock.keyfile).text()).toBe(`${KEY}\n`);
 
-		const fork = await shims("19.4.9-spare.2", "G8B3Z5UKYV");
+		const fork = await shims("19.4.9-spare.2", "2A799699M5");
 		await fs.writeFile(fork.keyfile, `${KEY}\n`);
 		const result = await fork.run("import");
 		expect(result.exitCode).toBe(0);
@@ -283,8 +300,8 @@ esac`,
 
 	test.each([
 		["a stock build", "19.4.9", "VTLHGQC72S", "is not a fork build"],
-		["a fork build signed by another team", "19.4.9-spare.2", "VTLHGQC72S", "not G8B3Z5UKYV"],
-		["an unsigned fork build", "19.4.9-spare.2", "", "not G8B3Z5UKYV"],
+		["a fork build signed by the stock team", "19.4.9-spare.2", "VTLHGQC72S", "signed by the stock team"],
+		["an unsigned fork build", "19.4.9-spare.2", "", "signed by no team"],
 	])("import refuses %s before touching the Keychain", async (_label, version, team, reason) => {
 		const { run, calls, keyfile } = await shims(version, team);
 		await fs.writeFile(keyfile, `${KEY}\n`);

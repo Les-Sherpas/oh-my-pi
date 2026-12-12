@@ -1,8 +1,8 @@
 # Builds the Linux omp binaries of a fork release on a Linux agent, packages them as omp_<version>_{amd64,arm64}.deb,
 # attaches binaries and debs to that release's page in the tap (Les-Sherpas/homebrew-tap, release omp-<tag>), creating
-# it when missing, then publishes the debs to the apt repository (FORK.md, "apt"). It depends on no other workflow: a
-# darwin build or signing failure in release.yaml never holds the debs back. release.yaml runs after it and reads the
-# Linux binaries' sha256 for the formula from that release.
+# it when missing, then publishes the debs to the apt repository (FORK.md, "apt"). It depends on no other workflow. The darwin
+# binaries and the formula are fork-release.yml's alone (Developer ID signing and notarization need its secrets); by
+# hand on a Mac, publish-tap.ts reads the Linux binaries' sha256 for the formula from that release.
 # See scripts/spare/linux-release-tree.sh (checkout of the tag's tree), linux-build.sh (gate + build), linux-deb.sh
 # (packaging, upload) and linux-apt.sh (apt publish), and scripts/spare/nfpm.yaml for the package. The apt publish is a
 # step here, not a workflow of its own, because Woodpecker workflows share no files: it reads the debs linux-deb.sh left
