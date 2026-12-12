@@ -4,16 +4,17 @@
  *
  * Usage: bun scripts/spare/build-release.ts <upstream>-spare.<n> [--targets darwin-arm64,linux-x64]
  *
- * Darwin targets must build on macOS: each is signed with the fork's pinned Apple identity (sign-darwin.ts: Team ID and
- * identifier stay the same across releases, so omp keeps reading the credentials it sealed in the Keychain) and
- * verified; the build fails before compiling when that identity is missing, and never writes an ad-hoc darwin binary.
+ * Darwin targets must build on macOS: each is signed with the fork's Developer ID Application identity of the team in
+ * APPLE_TEAM_ID (sign-darwin.ts: Team ID and identifier stay the same across releases, so omp keeps reading the
+ * credentials it sealed in the Keychain) and verified; the build fails before compiling when that identity is missing,
+ * and never writes an ad-hoc darwin binary. Notarization is a separate step (notarize-darwin.sh).
  * The workspace package.json versions and the fetched addons are restored or removed afterwards.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { $ } from "bun";
 import { fetchUpstreamNative } from "./fetch-natives";
-import { findSigningIdentity, signDarwinBinary, verifyDarwinBinary } from "./sign-darwin";
+import { findSigningIdentity, signDarwinBinary, signingTeamId, verifyDarwinBinary } from "./sign-darwin";
 import { FORMULA_TARGETS, parseForkVersion, REPO_ROOT, stampWorkspaceVersions } from "./version";
 
 const fork = parseForkVersion(process.argv[2]);
@@ -23,7 +24,8 @@ const darwinTargets = targets.filter(t => t.startsWith("darwin-"));
 if (darwinTargets.length > 0 && process.platform !== "darwin") {
 	throw new Error(`${darwinTargets.join(", ")} must build on macOS (codesign)`);
 }
-const signingIdentity = darwinTargets.length > 0 ? await findSigningIdentity() : undefined;
+const signingTeam = darwinTargets.length > 0 ? signingTeamId() : undefined;
+const signingIdentity = signingTeam ? await findSigningIdentity(signingTeam) : undefined;
 
 const upstreamTag = `v${fork.upstream}`;
 if ((await $`git rev-parse -q --verify refs/tags/${upstreamTag}`.cwd(REPO_ROOT).quiet().nothrow()).exitCode !== 0) {
@@ -62,9 +64,9 @@ for (const target of targets) {
 	const name = `omp-${target}`;
 	const dest = path.join(outDir, name);
 	await fs.rename(path.join(REPO_ROOT, "packages", "coding-agent", "binaries", name), dest);
-	if (signingIdentity && darwinTargets.includes(target)) {
+	if (signingIdentity && signingTeam && darwinTargets.includes(target)) {
 		await signDarwinBinary(dest, target, signingIdentity);
-		await verifyDarwinBinary(dest, target);
+		await verifyDarwinBinary(dest, target, signingTeam);
 	}
 	const sha = new Bun.CryptoHasher("sha256").update(await fs.readFile(dest)).digest("hex");
 	sums.push(`${sha}  ${name}`);

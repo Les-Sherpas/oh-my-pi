@@ -6,16 +6,17 @@
  * takes their sha256 from the release (the asset digest GitHub computes), so the darwin build never gates the Linux
  * assets. The darwin binaries upload before the formula moves, so it never names a missing asset.
  *
- * Usage: HOMEBREW_TAP_TOKEN=<token with Les-Sherpas/homebrew-tap contents read-write> \
+ * Usage: APPLE_TEAM_ID=<team> HOMEBREW_TAP_TOKEN=<token with Les-Sherpas/homebrew-tap contents read-write> \
  *          bun scripts/spare/publish-tap.ts <upstream>-spare.<n> [--dry-run]
  * --dry-run prints the formula and touches nothing; without HOMEBREW_TAP_TOKEN it shows the Linux sha256 as placeholders.
- * Refuses (dry run included) when a darwin binary differs from SHA256SUMS or is not signed by the fork's pinned identity
- * (sign-darwin.ts): an ad-hoc omp cannot open the credentials earlier fork builds sealed. Runs on macOS.
+ * Refuses (dry run included) when a darwin binary differs from SHA256SUMS or is not signed by the fork's Developer ID
+ * Application identity of the team in APPLE_TEAM_ID (sign-darwin.ts): an ad-hoc omp cannot open the credentials earlier
+ * fork builds sealed. Runs on macOS.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { verifyDarwinBinary } from "./sign-darwin";
+import { signingTeamId, verifyDarwinBinary } from "./sign-darwin";
 import { tapGithub } from "./tap-github";
 import { linuxFormulaSha, TapRelease } from "./tap-release";
 import { FORMULA_TARGETS, parseForkVersion, REPO_ROOT } from "./version";
@@ -30,6 +31,7 @@ const dryRun = process.argv.includes("--dry-run");
 const releaseTag = `omp-v${fork.version}`;
 const distDir = path.join(REPO_ROOT, "dist", "spare", fork.version);
 const darwinTargets = FORMULA_TARGETS.filter(target => target.startsWith("darwin-"));
+const signingTeam = signingTeamId();
 
 const token = Bun.env.HOMEBREW_TAP_TOKEN;
 if (!token && !dryRun)
@@ -56,7 +58,7 @@ for (const target of FORMULA_TARGETS) {
 		const actual = new Bun.CryptoHasher("sha256").update(await fs.readFile(file)).digest("hex");
 		if (actual !== listed)
 			throw new Error(`${file} has sha256 ${actual}, but SHA256SUMS says ${listed}: rebuild the release`);
-		await verifyDarwinBinary(file, target);
+		await verifyDarwinBinary(file, target, signingTeam);
 		sha = listed;
 	} else {
 		sha = linuxFormulaSha(release, asset, releaseTag, TAP_REPO, dryRun);

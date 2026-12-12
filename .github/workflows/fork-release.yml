@@ -2,16 +2,19 @@
 #   linux   ubuntu-latest: checks the tag's tree out beside this run's checkout (linux-release-tree.sh), gates it and
 #           builds omp-linux-{x64,arm64} (linux-build.sh), packages the debs and attaches binaries and debs to the tap
 #           release omp-<tag>, creating it (linux-deb.sh), then publishes the debs to the apt repository (linux-apt.sh).
-#   darwin  macos-15, after linux: imports the signing identity into a throwaway keychain (import-signing-identity.sh,
-#           which fails unless a scratch binary signs and verifies with the fork's team), gates and builds and signs
-#           darwin-arm64 and darwin-x64 from the tag's tree, then uploads them and writes the formula (publish-tap.ts),
-#           which takes the Linux sha256 from the tap release linux created. A darwin failure never holds the debs back.
+#   darwin  macos-15, after linux: imports the Developer ID Application identity into a throwaway keychain
+#           (import-signing-identity.sh, which fails unless a scratch binary signs and verifies with team APPLE_TEAM_ID),
+#           gates the tag's tree and builds and signs darwin-arm64 and darwin-x64 from it, notarizes them
+#           (notarize-darwin.sh, which fails unless Apple accepts them and Gatekeeper assesses them as Notarized Developer
+#           ID), then uploads them and writes the formula (publish-tap.ts), which takes the Linux sha256 from the tap
+#           release linux created. A darwin failure never holds the debs back.
 #
 # Triggers:
 #   push of a v*-spare.* tag   publishes.
 #   workflow_dispatch          TAG names the release built, from the tag's own tree, with this run's scripts (a run on
 #                              les-sherpas tests the branch's scripts on an older tag). DRY_RUN (default) builds the
-#                              binaries, the debs, the signed apt indexes and the formula, and attaches, uploads and
+#                              binaries, the debs, the signed apt indexes and the formula, signs and notarizes the darwin
+#                              binaries (notarizing changes no file and publishes nothing), and attaches, uploads and
 #                              publishes nothing. DRY_RUN off backfills the debs and apt of a released tag; the formula
 #                              is still only printed.
 #
@@ -22,7 +25,13 @@
 #                       creates the tap release and uploads to it; publish-tap.ts uploads the darwin binaries and writes
 #                       the formula (a dry run reads the release for the Linux sha256).
 #   MACOS_SIGNING_P12, MACOS_SIGNING_P12_PASSWORD
-#                       the fork's codesigning identity (.p12, base64) and its password: the signing identity step.
+#                       the fork's Developer ID Application identity (.p12, base64) and its password: the signing
+#                       identity step.
+#   APPLE_TEAM_ID       the team that identity belongs to: the signing identity, build, notarize, formula and publish
+#                       steps check every darwin binary against it.
+#   APPLE_ID, APPLE_APP_PASSWORD
+#                       the Apple Account (team member) and its app-specific password notarytool submits with: the
+#                       notarize step.
 #   APT_SIGNING_KEY, APT_AWS_ACCESS_KEY_ID, APT_AWS_SECRET_ACCESS_KEY, APT_CLOUDFRONT_DISTRIBUTION_ID
 #                       the apt step (linux-apt.sh); a dry run still reads the bucket's pool.
 # The scripts were written for Woodpecker and read its event variables: CI_PIPELINE_EVENT (tag or manual), CI_COMMIT_TAG,
@@ -126,10 +135,11 @@ jobs:
         env:
           MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
           MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: bash scripts/spare/import-signing-identity.sh
 
       # Refuses a tag off les-sherpas with this run's check-tag.sh (a manual run tests the branch's check, not the one frozen
-      # in an older tag), keeps this run's scripts/spare for `formula`, then checks the tag's tree out.
+      # in an older tag), keeps this run's scripts/spare for the steps after the gate, then checks the tag's tree out.
       - name: fetch
         run: |
           . "$RUNNER_TEMP/release.env"
@@ -145,23 +155,37 @@ jobs:
         with:
           bun-version: 1.4.4
 
+      # The tag's gate, then this run's build-release.ts on the tag's tree: copied into the workspace after the gate (which
+      # would lint the copy) so its REPO_ROOT is the tag's tree and its imports resolve from the build's node_modules. An
+      # older tag's own sign-darwin.ts may expect another team or certificate than the release identity.
       - name: build
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           . "$RUNNER_TEMP/release.env"
           bun install --frozen-lockfile
           bash scripts/spare/gate.sh ts # the SDK sections run per pull request in fork-check.yml
-          bun scripts/spare/build-release.ts "$TAG" --targets darwin-arm64,darwin-x64
+          rm -rf scripts/spare-pipeline && cp -R "$RUNNER_TEMP/pipeline-spare" scripts/spare-pipeline
+          bun scripts/spare-pipeline/build-release.ts "$TAG" --targets darwin-arm64,darwin-x64
           (cd "dist/spare/${TAG#v}" && shasum -a 256 -c SHA256SUMS && file omp-*)
 
-      # This run's publish-tap.ts on the tag's build, copied into the workspace so its REPO_ROOT is the tag's tree and its
-      # imports resolve from the build's node_modules.
+      # Every event, dry run included: notarizing publishes nothing and changes no file.
+      - name: notarize
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          . "$RUNNER_TEMP/release.env"
+          bash scripts/spare-pipeline/notarize-darwin.sh "dist/spare/${TAG#v}"
+
       - name: formula
         if: github.event_name == 'workflow_dispatch'
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           . "$RUNNER_TEMP/release.env"
-          rm -rf scripts/spare-pipeline && cp -R "$RUNNER_TEMP/pipeline-spare" scripts/spare-pipeline
           echo "dry run, nothing published; the formula a tag would write:"
           bun scripts/spare-pipeline/publish-tap.ts "$TAG" --dry-run
 
@@ -169,10 +193,11 @@ jobs:
         if: github.event_name == 'push'
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           . "$RUNNER_TEMP/release.env"
           test "$PUBLISH" = 1
-          bun scripts/spare/publish-tap.ts "$TAG"
+          bun scripts/spare-pipeline/publish-tap.ts "$TAG"
 
       - name: delete the signing keychain
         if: always()

@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
-# Imports the fork's codesigning identity (team G8B3Z5UKYV, see sign-darwin.ts) into a throwaway keychain, made the user's
-# default keychain and search list, so build-release.ts (sign-darwin.ts, which picks the identity through the search list)
-# can sign the darwin binaries on a fresh macOS runner of the release workflow. Fails unless trustd builds the leaf's chain under
-# codesign's conditions and a scratch binary signed with that identity (hardened runtime, secure timestamp) verifies with
-# that team: a green step means the build can sign. Never run it on a Mac that already
-# holds the identity in its login keychain.
+# Imports the fork's Developer ID Application identity into a throwaway keychain, made the user's default keychain and
+# search list, so build-release.ts (sign-darwin.ts, which picks the identity through the search list) can sign the darwin
+# binaries on a fresh macOS runner of the release workflow. The identity is the one the .p12 holds; nothing names it here.
+# Fails unless that identity is a Developer ID Application certificate of team APPLE_TEAM_ID, trustd builds its chain under
+# codesign's conditions, and a scratch binary signed with it (hardened runtime, secure timestamp) verifies with that team
+# and authority: a green step means the build can sign. Never run it on a Mac that already holds the identity in its login
+# keychain.
 #
 # Environment (secrets of the `release` environment, never printed):
-#   MACOS_SIGNING_P12           base64 of the .p12 holding the "Apple Development: Loup Peluso (J7X92RUMDZ)" certificate
-#                               and its private key
+#   MACOS_SIGNING_P12           base64 of the .p12 holding the "Developer ID Application: <team name> (<team id>)"
+#                               certificate and its private key
 #   MACOS_SIGNING_P12_PASSWORD  the password protecting that .p12
+#   APPLE_TEAM_ID               the team the certificate must belong to, the one notarization submits as
 set -euo pipefail
 
-: "${MACOS_SIGNING_P12:?the macos_signing_p12 secret is empty: base64 of the fork signing identity .p12 (FORK.md, Signing)}"
-: "${MACOS_SIGNING_P12_PASSWORD:?the macos_signing_p12_password secret is empty}"
+: "${MACOS_SIGNING_P12:?the MACOS_SIGNING_P12 secret is empty: base64 of the fork Developer ID Application .p12 (FORK.md, Signing)}"
+: "${MACOS_SIGNING_P12_PASSWORD:?the MACOS_SIGNING_P12_PASSWORD secret is empty}"
+: "${APPLE_TEAM_ID:?the APPLE_TEAM_ID secret is empty: the Apple team the binaries are signed and notarized by}"
 
-team=G8B3Z5UKYV
+team="$APPLE_TEAM_ID"
 work="$(mktemp -d)"
 # macOS /bin/bash is 3.2: when `set -u` aborts the script while an EXIT trap is set, it exits with the trap's status and
 # `$?` inside the trap reads 0, so only reaching the last line counts as success.
@@ -23,34 +26,27 @@ trap 'rm -rf "$work"; [ "${completed:-}" = 1 ] || exit 1' EXIT
 keychain="$HOME/spare-signing.keychain-db"
 keychain_password="$(uuidgen)"
 
-# The identity only validates with Apple's WWDR G3 intermediate, which a fresh macOS without Xcode lacks.
-wwdr_sha256=dcf21878c77f4198e4b4614f03d696d89c66c66008d4244e1b99161aac91601f
-curl -fsSLo "$work/wwdr.cer" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer
-echo "$wwdr_sha256  $work/wwdr.cer" | shasum -a 256 -c - >/dev/null
+# A Developer ID certificate only validates with Apple's Developer ID G2 intermediate, which a fresh macOS without Xcode
+# may lack. Pinned by SHA-256 (the digest sherpas-flock's macos-keychain.sh pins).
+intermediate_sha256=f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a
+curl -fsSL --retry 3 -o "$work/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+echo "$intermediate_sha256  $work/DeveloperIDG2CA.cer" | shasum -a 256 -c - >/dev/null
 
 security create-keychain -p "$keychain_password" "$keychain"
 security set-keychain-settings -lut 21600 "$keychain"
 security unlock-keychain -p "$keychain_password" "$keychain"
-security import "$work/wwdr.cer" -k "$keychain" >/dev/null
 (umask 077 && printf '%s' "$MACOS_SIGNING_P12" | base64 --decode >"$work/identity.p12")
 # Prints what the .p12 held ("1 identity imported" with its key, "1 certificate imported" without one); no secret.
-security import "$work/identity.p12" -k "$keychain" -P "$MACOS_SIGNING_P12_PASSWORD" -T /usr/bin/codesign
-# Lets codesign use the key without a GUI prompt nobody can answer in the VM.
+security import "$work/identity.p12" -f pkcs12 -k "$keychain" -P "$MACOS_SIGNING_P12_PASSWORD" -T /usr/bin/codesign
+# The .p12 may already carry the intermediate, and the import then refuses a duplicate.
+if ! out="$(security import "$work/DeveloperIDG2CA.cer" -f x509 -k "$keychain" 2>&1)"; then
+	case "$out" in *"already exists"*) ;; *) echo "$out" >&2; exit 1 ;; esac
+fi
+# Lets codesign use the key without a GUI prompt nobody can answer on a runner.
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
 
-# Prints a command, its output and its exit status, and never fails the script: the diagnosis records what the VM does
-# without stopping at the first refusal.
-show() {
-	local status=0
-	echo "\$ $*"
-	"$@" 2>&1 || status=$?
-	echo "(exit $status)"
-}
-
-# The user search list and default keychain live in $HOME/Library/Preferences/com.apple.security.plist. The local
-# backend's fresh HOME has no Library, and without it `list-keychains -d user -s` silently changes nothing (pipeline #70:
-# the list stayed empty until the directories existed), so codesign and `find-identity` never saw this keychain.
-echo "user $(id -un), HOME=$HOME"
+# The user search list and default keychain live in $HOME/Library/Preferences/com.apple.security.plist; without that
+# directory `list-keychains -d user -s` silently changes nothing, and codesign and `find-identity` never see this keychain.
 mkdir -p "$HOME/Library/Preferences" "$HOME/Library/Keychains"
 existing=()
 while IFS= read -r line; do
@@ -59,10 +55,7 @@ while IFS= read -r line; do
 done < <(security list-keychains -d user)
 security list-keychains -d user -s "$keychain" ${existing[@]+"${existing[@]}"}
 security default-keychain -d user -s "$keychain"
-search_list="$(security list-keychains -d user)"
-echo "user search list:"
-echo "$search_list"
-case "$search_list" in
+case "$(security list-keychains -d user)" in
 *"$keychain"*) ;;
 *)
 	echo "FATAL: the user search list does not hold $keychain after list-keychains -d user -s: codesign would not find the identity" >&2
@@ -73,46 +66,44 @@ esac
 valid="$(security find-identity -v -p codesigning "$keychain")"
 echo "--- valid codesigning identities:"
 echo "$valid"
-identity="$(sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) .*/\1/p' <<<"$valid" | head -n 1)"
-if [ -z "$identity" ]; then
+# `  1) <SHA-1> "Developer ID Application: Les Sherpas (2A799699M5)"`: Apple ends the name with the Team ID in parentheses.
+matches="$(sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) "(Developer ID Application: .*)"$/\1 \2/p' <<<"$valid")"
+if [ "$(grep -c . <<<"$matches")" != 1 ]; then
 	echo "--- codesigning identities in the keychain, valid or not, with the reason an invalid one is refused:"
 	security find-identity -p codesigning "$keychain" || true
 	echo "--- keychain items by class (0x80001000 certificate, 0x00000010 private key, 0x0000000F public key):"
 	security dump-keychain "$keychain" | awk '/^class:/ { print $2 }' | sort | uniq -c || true
-	echo "FATAL: no valid codesigning identity in $keychain after importing macos_signing_p12: build-release.ts could not sign." >&2
-	echo "No private key means the .p12 holds the certificate alone (re-export the identity with its key);" >&2
-	echo "CSSMERR_TP_NOT_TRUSTED names a missing intermediate; CSSMERR_TP_CERT_EXPIRED or REVOKED a certificate to renew." >&2
+	echo "FATAL: MACOS_SIGNING_P12 must hold exactly one valid Developer ID Application identity; found the above." >&2
+	echo "An Apple Development or Developer ID Installer certificate cannot sign a notarized CLI; no private key means the" >&2
+	echo ".p12 holds the certificate alone (re-export it with its key); CSSMERR_TP_NOT_TRUSTED names a missing intermediate;" >&2
+	echo "CSSMERR_TP_CERT_EXPIRED or REVOKED a certificate to renew." >&2
 	exit 1
 fi
-echo "--- the same identity under the basic X.509 policy (pipeline #70: CSSMERR_TP_NOT_TRUSTED while codesigning was valid):"
-show security find-identity -v -p basic "$keychain"
+sha="${matches%% *}"
+name="${matches#* }"
+cert_team="$(sed -nE 's/.*\(([A-Z0-9]{10})\)$/\1/p' <<<"$name")"
+[ "$cert_team" = "$team" ] || {
+	echo "FATAL: \"$name\" belongs to team '$cert_team', not APPLE_TEAM_ID: notarization submits as APPLE_TEAM_ID and the binaries must be signed by it" >&2
+	exit 1
+}
+echo "identity: $sha \"$name\""
 
 # codesign builds the signature's certificate chain in trustd under the basic X.509 policy: from the leaf alone, no
-# network, through trustd's own search list (read from its own HOME, never this step's), the System keychain and the
-# system roots. `verify-cert -p basic` on the leaf reproduces exactly that (its -k and -L are no-ops). Pipeline #74: the VM's
-# System keychain holds the expired WWDR G1, not G3, so the chain stopped at the leaf; codesign then prints "unable to
-# build chain to self-signed root" and fails with errSecInternalComponent. The fix is G3 in the golden image's
-# /Library/Keychains/System.keychain (sherpas-infrastructure); nothing in this keychain can reach that trustd.
-sha=93036012BC97AC63690AA6174829BDE09DFA1779
+# network, through the search list, the System keychain and the system roots. `verify-cert -p basic` on the leaf
+# reproduces that; a chain that stops at the leaf makes codesign fail with errSecInternalComponent.
 leaf="$work/leaf.pem"
-security find-certificate -c "Apple Development: Loup Peluso (J7X92RUMDZ)" -p "$keychain" >"$leaf" \
-	|| { echo "FATAL: signing certificate not found in $keychain" >&2; exit 1; }
+security find-certificate -c "$name" -p "$keychain" >"$leaf" || { echo "FATAL: \"$name\" not found in $keychain" >&2; exit 1; }
 [ "$(openssl x509 -in "$leaf" -noout -fingerprint -sha1 | tr -d : | sed 's/.*=//')" = "$sha" ] \
-	|| { echo "FATAL: the certificate found is not $sha" >&2; exit 1; }
-# macOS's LibreSSL has no `x509 -ext`: the CA Issuers URL is read off the -text output.
-openssl x509 -in "$leaf" -noout -text | grep -A1 'Authority Information Access' || true
-echo "--- launchd context of this step (Aqua/Background: the trustd agent of manageruid; System/LoginWindow: the system trustd)"
-echo "uid=$(id -u) managername=$(launchctl managername 2>&1) manageruid=$(launchctl manageruid 2>&1)"
-# shellcheck disable=SC2009 # pgrep prints no uid or user, which tell which trustd answers
-ps -axo uid=,user=,pid=,command= | grep '[t]rustd' || true
+	|| { echo "FATAL: the certificate named \"$name\" is not the identity $sha" >&2; exit 1; }
+openssl x509 -in "$leaf" -noout -subject -issuer -enddate
 echo "--- chain as codesign builds it (basic policy: leaf only, no network)"
-chain_ok=1
-security verify-cert -p basic -v -c "$leaf" || chain_ok=0
-echo "--- code-signing policy (may download the intermediate)"
-security verify-cert -p codeSign -v -c "$leaf" || true
+security verify-cert -p basic -v -c "$leaf" || {
+	echo "FATAL: trustd cannot build a chain from the signing certificate to a trusted root under the basic policy (what codesign uses, no network); see the verify-cert -v chain above" >&2
+	exit 1
+}
 
-# macOS 26 has no timeout(1): runs a command, killed after 60 s so a hung keychain dialog cannot block the step; returns
-# its status (143 when killed). The watchdog's output goes to /dev/null so its orphaned sleep holds no pipe of the step.
+# macOS has no timeout(1): runs a command, killed after 60 s so a hung keychain dialog cannot block the step; returns its
+# status (143 when killed). The watchdog's output goes to /dev/null so its orphaned sleep holds no pipe of the step.
 run_limited() {
 	"$@" &
 	local pid=$!
@@ -126,43 +117,26 @@ run_limited() {
 	kill "$w" 2>/dev/null || true
 	return "$rc"
 }
-# Prints what tells a key refusal from a locked keychain, without key material.
-key_access() {
-	echo "--- keychain settings (fails when the keychain is locked):"
-	show security show-keychain-info "$keychain"
-	echo "--- the private key's access control (application list and partition IDs; no key material):"
-	security dump-keychain -a "$keychain" 2>&1 | tail -n 80 || true
-}
 
-[ "$chain_ok" = 1 ] || {
-	echo "FATAL: trustd cannot build a chain from the signing certificate to a trusted root under the basic policy (what codesign uses, no network); see the verify-cert -v chain above. If it stops at the leaf, the VM lacks WWDR G3 in /Library/Keychains/System.keychain" >&2
-	exit 1
-}
-
-# Two probes on a fresh copy of /usr/bin/true. The first, pinned to this keychain, needs the chain and the private key, no
-# network. The second signs exactly as sign-darwin.ts signs the build (a later step of this workflow, same HOME): the
-# identity looked up through the user search list (no --keychain), an omp-* identifier, hardened runtime, secure timestamp
-# and omp's entitlements. An unsigned copy still carries /usr/bin/true's Apple signature, so the probe is inspected only
-# after codesign signed it.
+# The probe signs a fresh copy of /usr/bin/true exactly as sign-darwin.ts signs the build (a later step of this workflow,
+# same HOME): the identity looked up through the user search list (no --keychain), an omp-* identifier, hardened runtime,
+# secure timestamp and omp's entitlements. An unsigned copy still carries /usr/bin/true's Apple signature, so the probe is
+# inspected only after codesign signed it.
 entitlements="$(cd "$(dirname "$0")/.." && pwd)/macos-entitlements.plist"
 probe="$work/probe"
 cp /usr/bin/true "$probe"
-echo "--- probe 1: chain + private key, --timestamp=none"
-run_limited codesign --force --sign "$sha" --keychain "$keychain" --timestamp=none "$probe" || {
-	echo "(exit $?)"
-	key_access
-	echo "FATAL: codesign refused to sign with $sha without a timestamp. With the chain warning above, trustd still built no chain; without it, the key lookup or the key use failed (locked keychain, ACL or partition refusal); exit 143 means a dialog hung it" >&2
-	exit 1
-}
-echo "--- probe 2: as sign-darwin.ts signs: search list, hardened runtime, secure timestamp (timestamp.apple.com), entitlements"
+echo "--- probe: as sign-darwin.ts signs: search list, hardened runtime, secure timestamp (timestamp.apple.com), entitlements"
 run_limited codesign --force --sign "$sha" --identifier omp-signing-probe --options runtime --timestamp --entitlements "$entitlements" "$probe" || {
 	echo "(exit $?)"
-	echo "FATAL: codesign signed with the keychain named but not as the build signs. \"no identity found\" means the user search list does not reach $keychain (the build would not find it either); a timestamp error means timestamp.apple.com is unreachable from the VM; exit 143 means it hung" >&2
+	echo "--- the private key's access control (application list and partition IDs; no key material):"
+	security dump-keychain -a "$keychain" 2>&1 | tail -n 80 || true
+	echo "FATAL: codesign refused to sign. \"no identity found\" means the user search list does not reach $keychain; a timestamp error means timestamp.apple.com is unreachable; exit 143 means a keychain dialog hung it" >&2
 	exit 1
 }
 codesign --verify --strict "$probe" || { echo "FATAL: the probe was signed but does not verify" >&2; exit 1; }
 details="$(codesign -dvvv "$probe" 2>&1)"
-grep -E '^(Authority|TeamIdentifier|Timestamp)=' <<<"$details" || true
-grep -qx "TeamIdentifier=$team" <<<"$details" || { echo "FATAL: the probe was signed, but not by team $team" >&2; exit 1; }
-echo "signing works: the probe is signed by team $team"
+grep -E '^(Authority|TeamIdentifier|Timestamp|CodeDirectory)' <<<"$details" || true
+grep -qx "TeamIdentifier=$team" <<<"$details" || { echo "FATAL: the probe was signed, but not by team APPLE_TEAM_ID" >&2; exit 1; }
+grep -qx "Authority=$name" <<<"$details" || { echo "FATAL: the probe's leaf authority is not \"$name\"" >&2; exit 1; }
+echo "signing works: the probe is signed by \"$name\" (team APPLE_TEAM_ID), hardened runtime, secure timestamp"
 completed=1
