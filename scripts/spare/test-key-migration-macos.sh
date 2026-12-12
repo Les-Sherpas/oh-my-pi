@@ -156,12 +156,13 @@ rc=0
 limited 45 "${new[@]}" auth export >"$work/refused.json" 2>/dev/null || rc=$?
 ! grep -q "$secret2" "$work/refused.json" || fail "the new build read the login with a key that does not open it"
 [ "$(limited 60 "$stock" auth key 2>/dev/null)" = "$stock_key" ] || fail "the stock build's entry was replaced"
-grep -qxF "$old_key" "$HOME/.omp/credential-key.migration" || fail "credential-key.migration was not kept"
+[ ! -e "$HOME/.omp/credential-key.migration" ] || fail "the refused key is still pending: every start would check it again"
+grep -qxF "$old_key" "$HOME"/.omp/credential-key.migration.refused-* || fail "the refused key was not kept aside"
 grep -hq "does not open the sealed credentials" "$HOME"/.omp/logs/omp.*.log ||
 	fail "omp's log does not record the refusal: the run may have ended before the takeover"
-echo "refused (exit $rc, logged); the stock entry and the saved key are both kept"
+echo "refused (exit $rc, logged); the stock entry is kept, the saved key set aside"
 
-echo "--- the saved key of the entry (migrate-credential-key.sh export from stock) is imported before any reader runs"
+echo "--- when the previous team's omp cannot read the entry, the saved key of the entry (migrate-credential-key.sh export from stock) is imported"
 printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$work/reader-ran" >"$reader"
 chmod 0755 "$reader"
 (umask 077 && printf '%s\n' "$stock_key" >"$HOME/.omp/credential-key.migration")
@@ -169,6 +170,89 @@ limited 60 "${new[@]}" auth export >"$work/from-stock.json" || fail "the new bui
 grep -q "$secret2" "$work/from-stock.json" || fail "the new build does not read the stock build's login"
 [ "$(limited 60 "${new[@]}" auth key 2>/dev/null)" = "$stock_key" ] || fail "the vault does not hold the stock build's key"
 [ ! -e "$HOME/.omp/credential-key.migration" ] || fail "credential-key.migration is left behind"
-[ ! -e "$work/reader-ran" ] || fail "the previous team's omp ran although the saved key opens every sealed login"
+[ -e "$work/reader-ran" ] || fail "the saved key was used before the previous team's omp was tried"
+
+# Counts the lines of omp's logs holding $1.
+logged() { cat "$HOME"/.omp/logs/omp.*.log 2>/dev/null | grep -cF -- "$1" || true; }
+
+echo "--- a saved key is checked against every agent.db sharing the entry, wherever omp put it"
+# ~/.omp keeps logins sealed under key S while the entry moves to key T, which seals logins in another agent dir and in
+# the XDG data home: a saved S opens ~/.omp, and storing it in place of T would lose every login T seals.
+unset XDG_DATA_HOME PI_CODING_AGENT_DIR
+security delete-generic-password -s sh.omp.agent -a credential-key >/dev/null
+rm -rf "$HOME/.omp" "$HOME/.local/share/omp" "$reader"
+custom="$work/custom-agent"
+xdg_db="$HOME/.local/share/omp/agent.db"
+for n in 3 4 5; do
+	printf '{"version":1,"credentials":[{"provider":"spare-key-migration","credential":{"type":"api_key","key":"sk-key-migration-%s-%s"}}]}\n' \
+		"$n" "$(uuidgen)" >"$work/login$n.json"
+done
+secret4="$(sed -n 's/.*"key":"\([^"]*\)".*/\1/p' "$work/login4.json")"
+OMP_AUTH_ENCRYPT=true limited 120 "$stock" auth import "$work/login3.json"
+s_key="$(limited 60 "$stock" auth key 2>/dev/null)" || fail "the stock build cannot read the key it stored"
+t_key="$(openssl rand -base64 32)"
+PI_CODING_AGENT_DIR="$custom" limited 60 "$stock" auth key "$t_key" >/dev/null 2>&1 || fail "the stock build did not take key T"
+PI_CODING_AGENT_DIR="$custom" OMP_AUTH_ENCRYPT=true limited 120 "$stock" auth import "$work/login4.json"
+mkdir -p "$(dirname "$xdg_db")"
+XDG_DATA_HOME="$HOME/.local/share" OMP_AUTH_ENCRYPT=true limited 120 "$stock" auth import "$work/login5.json"
+for db in "$custom/agent.db" "$xdg_db"; do
+	[ "$(sqlite3 "$db" "SELECT count(*) FROM auth_credentials WHERE salt IS NOT NULL")" -ge 1 ] ||
+		fail "the stock build stored no sealed login in $db: the test would prove nothing"
+done
+[ "$(limited 60 "$stock" auth key 2>/dev/null)" = "$t_key" ] || fail "the entry does not hold key T"
+
+echo "the new build records the agent dir it loads the vault key for"
+PI_CODING_AGENT_DIR="$custom" limited 20 "${new[@]}" auth export >/dev/null 2>&1 || true
+grep -qxF "$custom/agent.db" "$HOME/.omp/credential-key.dbs" || fail "credential-key.dbs does not record $custom/agent.db"
+
+# Saves S as migrate-credential-key.sh export would, runs the new build from ~/.omp with no previous team's omp, and
+# checks the refusal named $1, kept the entry and set S aside.
+refused_by() {
+	rm -f "$HOME"/.omp/credential-key.migration.refused-*
+	(umask 077 && printf '%s\n' "$s_key" >"$HOME/.omp/credential-key.migration")
+	limited 30 "${new[@]}" auth export >/dev/null 2>&1 || true
+	[ "$(limited 60 "$stock" auth key 2>/dev/null)" = "$t_key" ] || fail "the entry holding key T was replaced"
+	[ "$(logged "$1")" -ge 1 ] || fail "omp's log does not record a refusal naming: $1"
+	[ ! -e "$HOME/.omp/credential-key.migration" ] || fail "the refused key is still pending"
+	grep -qxF "$s_key" "$HOME"/.omp/credential-key.migration.refused-* || fail "the refused key was not kept aside"
+}
+refused_by "does not open the sealed credentials in $xdg_db"
+echo "refused: S does not open the XDG data home's login"
+mv "$HOME/.local/share/omp" "$work/xdg-aside"
+refused_by "does not open the sealed credentials in $custom/agent.db"
+echo "refused: S does not open the login of the agent dir credential-key.dbs records"
+
+echo "--- an agent.db that cannot be read refuses the saved key once, and later starts do not check it again"
+broken="$HOME/.omp/profiles/broken/agent/agent.db"
+mkdir -p "$(dirname "$broken")"
+printf 'not a database, only bytes that look like nothing sqlite wrote\n' >"$broken"
+refused_by "cannot be checked against $broken, which cannot be read"
+before="$(logged "cannot be checked against")"
+limited 30 "${new[@]}" auth export >/dev/null 2>&1 || true
+[ "$(logged "cannot be checked against")" = "$before" ] || fail "the next start checked the refused key again"
+echo "refused once; the next start left it alone"
+rm -rf "$HOME/.omp/profiles/broken"
+
+echo "--- with the previous team's omp beside it, a saved key that does not open every login is set aside for the entry's"
+cp "$stock" "$reader"
+rm -f "$HOME"/.omp/credential-key.migration.*
+(umask 077 && printf '%s\n' "$s_key" >"$HOME/.omp/credential-key.migration")
+PI_CODING_AGENT_DIR="$custom" limited 120 "${new[@]}" auth export >"$work/with-reader.json" ||
+	fail "the new build failed or hung (a dialog) taking over with the previous team's omp"
+grep -q "$secret4" "$work/with-reader.json" || fail "the new build does not read the login key T seals"
+[ "$(limited 60 "${new[@]}" auth key 2>/dev/null)" = "$t_key" ] || fail "the vault does not hold the entry's key T"
+[ ! -e "$HOME/.omp/credential-key.migration" ] || fail "credential-key.migration is left behind"
+grep -qxF "$s_key" "$HOME"/.omp/credential-key.migration.stale-* || fail "the mismatched saved key was not kept aside"
+
+echo "--- no new key is created while a key waits in credential-key.migration"
+security delete-generic-password -s sh.omp.agent -a credential-key >/dev/null
+printf 'not-a-key\n' >"$HOME/.omp/credential-key.migration"
+PI_CODING_AGENT_DIR="$work/fresh-agent" OMP_AUTH_ENCRYPT=true limited 60 "${new[@]}" auth import "$work/login.json" ||
+	true
+! security find-generic-password -s sh.omp.agent -a credential-key >/dev/null 2>&1 ||
+	fail "a new key was created while credential-key.migration waits"
+[ "$(cat "$HOME/.omp/credential-key.migration")" = not-a-key ] || fail "credential-key.migration was changed"
+[ "$(logged "A credential master key waits in credential-key.migration")" -ge 1 ] ||
+	fail "omp's log does not record the refusal to create a key"
 
 echo "PASS: a $new_team build took over the key a $old_team build stored, with no Keychain dialog"

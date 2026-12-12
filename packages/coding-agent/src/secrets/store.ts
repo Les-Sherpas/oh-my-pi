@@ -50,7 +50,7 @@ async function resolveCipher(db: Database, explicit?: CredentialCipher): Promise
 	const hasSealed = db.query("SELECT 1 FROM user_secrets WHERE salt IS NOT NULL LIMIT 1").get() !== null;
 	const encrypt = hasSealed || (await credentialVaultAvailable());
 	if (!encrypt) return undefined;
-	return loadCredentialCipher({ create: true });
+	return loadCredentialCipher({ create: true, dbPath: db.filename });
 }
 
 /**
