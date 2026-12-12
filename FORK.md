@@ -1,8 +1,10 @@
 # Les-Sherpas/oh-my-pi
 
 A fork of [can1357/oh-my-pi](https://github.com/can1357/oh-my-pi) carrying the patches Overlord needs from omp before
-(or instead of) upstreaming them. omp is MIT licensed; `LICENSE` and its copyright lines stay as upstream wrote them,
-and every fork build names the fork (`homepage`, `desc`) in its formula.
+(or instead of) upstreaming them. It is public and a GitHub fork of upstream. The `(#N)` in the subjects of commits up to
+d71d1a2f14 refer to pull requests of the private repository it replaced, `Les-Sherpas/oh-my-pi-archive`. omp is MIT
+licensed; `LICENSE` and its copyright lines stay as upstream wrote them, and every fork build names the fork
+(`homepage`, `desc`) in its formula.
 
 ## Branches, versions, tags
 
@@ -64,9 +66,7 @@ Two workflows build a release, neither waiting on the other's platform:
   fails unless a scratch binary signed as `sign-darwin.ts` signs verifies with the fork's team.
 A darwin build or signing failure therefore never holds back the debs or the apt publish.
 
-Secrets: `source_token` (events tag and manual; a fine-grained PAT with Contents read on `Les-Sherpas/oh-my-pi`, needed
-only while the repository is private: a public one is fetched anonymously, `scripts/spare/fetch-auth.sh`) and
-`homebrew_tap_token` (event tag; scoped to `Les-Sherpas/homebrew-tap` only, contents
+Secrets: `homebrew_tap_token` (event tag; scoped to `Les-Sherpas/homebrew-tap` only, contents
 read-write, exposed to the publish step alone). A dry run: Run pipeline with the variable `TAG=v19.4.9-spare.1` (and
 `DRY_RUN=1`) builds that tag on both platforms, prints the formula and publishes nothing.
 
@@ -93,8 +93,8 @@ to the tap release `omp-v<version>`. The workflow's next step, `publish to the a
 the bucket's `pool/omp/`, rebuilds and signs the indexes, and invalidates CloudFront. It is a step of linux-deb rather than
 a workflow of its own because Woodpecker workflows share no files: a dry run attaches nothing, yet still builds and signs
 the apt indexes from the very debs a tag would publish. Debs are immutable: a re-run skips an identical deb and fails on
-different content. linux-deb uses the GitHub App secrets `gh_app_id` and `gh_app_pem` (organisation level) and, while the
-repository is private, `source_token`; its apt step alone `apt_signing_key`, `apt_aws_access_key_id`, `apt_aws_secret_access_key` and
+different content. linux-deb uses the GitHub App secrets `gh_app_id` and `gh_app_pem` (organisation level); its apt step
+alone `apt_signing_key`, `apt_aws_access_key_id`, `apt_aws_secret_access_key` and
 `apt_cloudfront_distribution_id`.
 
 Backfill of a tag released before this existed (or a failed publish): Run pipeline (manual) with `TAG=v19.4.9-spare.2`.
