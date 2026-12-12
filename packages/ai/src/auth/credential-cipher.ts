@@ -409,7 +409,7 @@ export async function sealedCredentialMismatch(key: string, dbs: Iterable<string
 		if (!(await Bun.file(file).exists())) continue;
 		let rows: SealedCredential[];
 		try {
-			rows = readSealedRows(file);
+			rows = await readSealedRows(file);
 		} catch (error) {
 			return `cannot be checked against ${file}, which cannot be read (${error instanceof Error ? error.message : String(error)})`;
 		}
@@ -424,11 +424,27 @@ export async function sealedCredentialMismatch(key: string, dbs: Iterable<string
 }
 
 /**
- * The sealed credentials and user secrets in the agent.db at `file`. Opened read-write, never created: a read-only
- * connection of macOS's SQLite cannot open a WAL database whose `-shm` its last writer removed on close.
+ * The sealed credentials and user secrets in the agent.db at `file`. Read-only first; a WAL database whose sidecar
+ * files a read-only connection cannot recreate fails with `SQLITE_CANTOPEN`, and is then opened read-write, never
+ * created (as `mnemopi/config.ts` probes its banks).
  */
-function readSealedRows(file: string): SealedCredential[] {
-	using db = new Database(file, { readwrite: true, create: false });
+async function readSealedRows(file: string): Promise<SealedCredential[]> {
+	try {
+		return querySealedRows(new Database(file, { readonly: true }));
+	} catch (error) {
+		if (!(error instanceof Error) || !("code" in error) || error.code !== "SQLITE_CANTOPEN") throw error;
+		logger.warn("Opening an agent.db read-write for the credential key check: a read-only open failed", {
+			file,
+			error: error.message,
+			wal: await Bun.file(`${file}-wal`).exists(),
+			shm: await Bun.file(`${file}-shm`).exists(),
+		});
+		return querySealedRows(new Database(file, { readwrite: true, create: false }));
+	}
+}
+
+function querySealedRows(opened: Database): SealedCredential[] {
+	using db = opened;
 	const rows: SealedCredential[] = [];
 	for (const table of ["auth_credentials", "user_secrets"]) {
 		const known = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== null;
