@@ -355,6 +355,8 @@
 - An MCP OAuth login that expired with no refresh token, or whose refresh was refused, now reports the server as needing a new login with the reason, instead of connecting without an `Authorization` header or with the expired token.
 - A running session now uses an MCP login made in another omp process (Settings, `/mcp reauth`, `o2ctl mcp`) on its next connect, instead of connecting without an `Authorization` header until it restarts.
 - An omp run from a source checkout no longer takes over the shared daemon of an installed omp, and an installed omp now takes the daemon back from a checkout, whatever their versions (a fork release such as `19.4.9-spare.2` used to sort below a `19.4.9` checkout and could never reclaim it).
+- An MCP server whose access token dies before its stated expiry (Cal.com's) is now refreshed as soon as the server refuses it, even when no tool is called: omp's MCP host refreshes on a refusal of its own background requests, which used to fail quietly until the token's stated expiry, by which time the refresh token could be dead too.
+- When several omp processes get a 401 from an MCP server around the same time, only the first refreshes its OAuth token; the others take up the token it stored instead of refreshing again, which on servers that revoke the previous token at each refresh made every other process fail in turn.
 
 ## [19.4.9] - 2026-12-08
 

@@ -1,9 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createMCPJsonRpcError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
-import { MCP_NO_STORE, MCP_STALE_OK, mcpIdentity, OmpMeta } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import {
+	MCP_AUTH_REFUSED_METHOD,
+	MCP_NO_STORE,
+	MCP_STALE_OK,
+	mcpIdentity,
+	OmpMeta,
+} from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import type { McpEndpoint } from "@oh-my-pi/pi-coding-agent/mcp/host/endpoint";
 import { cacheParamsKey, McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import { MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
+import { unauthorized } from "./link-fake-host";
 import { attachLink, ScriptedUpstreams, scriptedEndpoint, stdioSpec, type TestLink, until } from "./scripted";
 
 const STALE_OK = { [OmpMeta.cache]: MCP_STALE_OK };
@@ -106,6 +113,36 @@ describe("McpEndpoint requests", () => {
 		const link = attachLink(endpoint);
 		expect(await link.call(1, "tools/list")).toMatchObject({ result: { tools: [{ name: "alpha" }] } });
 	});
+
+	it("tells its links when the server refuses the credentials of a revalidation it serves them stale meanwhile", async () => {
+		store.put(IDENTITY, "tools/list", "{}", { tools: [{ name: "old" }] }, 0);
+		upstreams.handler = async method => {
+			if (method === "tools/list") throw unauthorized();
+			return undefined;
+		};
+		const link = attachLink(endpoint);
+
+		const stale = await link.call(1, "tools/list", {}, STALE_OK);
+
+		expect(stale).toMatchObject({ result: { tools: [{ name: "old" }], _meta: { [OmpMeta.stale]: true } } });
+		await link.next(message => message.method === MCP_AUTH_REFUSED_METHOD, "auth refused");
+	});
+
+	it.each([
+		[401, 1],
+		[403, 0],
+	] as const)(
+		"tells its links once per upstream that a server refuses its subscription with %i: %i notice",
+		async (status, notices) => {
+			upstreams.listenError = unauthorized(status);
+			const link = attachLink(endpoint);
+
+			await link.call(1, "tools/list");
+			await until(() => upstreams.last.listenAttempts >= 3, "three refused subscriptions");
+
+			expect(link.messages.filter(message => message.method === MCP_AUTH_REFUSED_METHOD)).toHaveLength(notices);
+		},
+	);
 
 	it("answers a fresh entry from the store without upstream traffic, for another unit too", async () => {
 		const a = attachLink(endpoint);

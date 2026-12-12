@@ -15,6 +15,7 @@ import {
 	decodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_AUTH_REFUSED_METHOD,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
 	MCP_STATUS_METHOD,
@@ -82,6 +83,14 @@ interface PendingRequest {
 	acknowledged?: () => void;
 }
 
+/**
+ * Least time between two credential refreshes a host refusal starts. A refresh
+ * that did not cure the refusal (the token endpoint down, a server that keeps
+ * refusing fresh tokens) would otherwise run again with every new upstream,
+ * each rotation revoking the token every other session holds.
+ */
+const HOST_REFUSAL_REFRESH_INTERVAL_MS = 5 * 60_000;
+
 /** One attachment and the lines waiting for its tunnel to drain. */
 interface Attached {
 	host: McpAttachment;
@@ -139,6 +148,8 @@ export class HostLink implements MCPTransport {
 	 * instead of minting again.
 	 */
 	#recovering: number | undefined;
+	/** When a host refusal may start a credential refresh again ({@link HOST_REFUSAL_REFRESH_INTERVAL_MS}). */
+	#hostRefusalRefreshAt = 0;
 	#status: McpUpstreamStatus | undefined;
 	#lastId = 0;
 	#everAttached = false;
@@ -160,9 +171,10 @@ export class HostLink implements MCPTransport {
 	onReattach?: (change: HostLinkReattach) => void | Promise<void>;
 	/**
 	 * Called on a 401/403 from a remote server, at the era probe of an attach
-	 * or on a request; headers back retarget the link and retry once.
+	 * or on a request, with the headers the server refused; headers back
+	 * retarget the link and retry once.
 	 */
-	onAuthError?: () => Promise<Record<string, string> | null>;
+	onAuthError?: (refusedHeaders: Readonly<Record<string, string>>) => Promise<Record<string, string> | null>;
 
 	constructor(options: HostLinkOptions) {
 		this.#name = options.name;
@@ -416,15 +428,18 @@ export class HostLink implements MCPTransport {
 
 	/**
 	 * `spec` with freshly resolved credentials, for the server that refused the
-	 * old ones. Undefined when there is nothing to refresh, or when the link
-	 * was pointed elsewhere while the owner resolved them: credentials obtained
-	 * for one server are never applied to another.
+	 * old ones. Undefined when there is nothing to refresh, when the owner
+	 * resolved the very headers that were refused (a refresh that failed keeps
+	 * the old token; retargeting to it would only fail the requests in flight),
+	 * or when the link was pointed elsewhere while the owner resolved them:
+	 * credentials obtained for one server are never applied to another.
 	 */
 	async #refreshedSpec(generation: number, spec: McpServerSpec): Promise<McpServerSpec | undefined> {
 		const refresh = this.onAuthError;
 		if (!refresh || spec.transport === "stdio") return undefined;
-		const headers = await refresh();
-		if (!headers || this.#generation !== generation || this.#spec !== spec) return undefined;
+		const headers = await refresh(spec.headers);
+		if (!headers || Bun.deepEquals(headers, spec.headers)) return undefined;
+		if (this.#generation !== generation || this.#spec !== spec) return undefined;
 		return { ...spec, headers };
 	}
 
@@ -554,7 +569,7 @@ export class HostLink implements MCPTransport {
 					);
 					return;
 				}
-				this.#notified(message.method, message.params);
+				this.#notified(attached, message.method, message.params);
 				return;
 			}
 			if (!isRequestId(id)) return;
@@ -581,12 +596,21 @@ export class HostLink implements MCPTransport {
 		return decodeHostError(rpc) ?? createMCPJsonRpcError(this.#kind, rpc);
 	}
 
-	#notified(method: string, params: unknown): void {
+	#notified(attached: Attached, method: string, params: unknown): void {
 		if (method === MCP_STATUS_METHOD) {
 			const status = UpstreamStatus(params);
 			if (status instanceof type.errors) return;
 			this.#status = status;
 			this.onStatus?.(status);
+			return;
+		}
+		if (method === MCP_AUTH_REFUSED_METHOD) {
+			// A notice an attachment sent before it was replaced refused credentials the link no longer holds.
+			if (attached !== this.#attached || Date.now() < this.#hostRefusalRefreshAt) return;
+			this.#hostRefusalRefreshAt = Date.now() + HOST_REFUSAL_REFRESH_INTERVAL_MS;
+			this.#refreshAuth(this.#generation).catch(error => {
+				logger.debug("MCP credential refresh after a host refusal failed", { path: `mcp:${this.#name}`, error });
+			});
 			return;
 		}
 		if (method === MCPNotificationMethods.PROGRESS) {
