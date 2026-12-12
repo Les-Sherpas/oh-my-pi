@@ -423,9 +423,12 @@ export async function sealedCredentialMismatch(key: string, dbs: Iterable<string
 	return checked === 0 ? `cannot be checked: no agent.db holds a sealed credential` : undefined;
 }
 
-/** The sealed credentials and user secrets in the agent.db at `file`. */
+/**
+ * The sealed credentials and user secrets in the agent.db at `file`. Opened read-write, never created: a read-only
+ * connection of macOS's SQLite cannot open a WAL database whose `-shm` its last writer removed on close.
+ */
 function readSealedRows(file: string): SealedCredential[] {
-	using db = new Database(file, { readonly: true });
+	using db = new Database(file, { readwrite: true, create: false });
 	const rows: SealedCredential[] = [];
 	for (const table of ["auth_credentials", "user_secrets"]) {
 		const known = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== null;

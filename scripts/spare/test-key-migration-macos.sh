@@ -216,6 +216,10 @@ refused_by() {
 	[ ! -e "$HOME/.omp/credential-key.migration" ] || fail "the refused key is still pending"
 	grep -qxF "$s_key" "$HOME"/.omp/credential-key.migration.refused-* || fail "the refused key was not kept aside"
 }
+# A database no omp holds open: its last writer removed the WAL files, which a read-only open cannot recreate here.
+echo "$(dirname "$xdg_db") holds: $(ls "$(dirname "$xdg_db")" | tr '\n' ' ')"
+bun -e 'const { Database } = require("bun:sqlite"); try { new Database(process.argv.at(-1), { readonly: true }).query("SELECT 1").get(); console.log("read-only open: ok"); } catch (e) { console.log(`read-only open: ${e.message}`); }' \
+	"$xdg_db"
 refused_by "does not open the sealed credentials in $xdg_db"
 echo "refused: S does not open the XDG data home's login"
 mv "$HOME/.local/share/omp" "$work/xdg-aside"
