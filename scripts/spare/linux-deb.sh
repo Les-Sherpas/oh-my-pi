@@ -4,8 +4,8 @@
 # job linux; .woodpecker/linux-deb.yaml). The
 # binaries are the ones linux-build.sh built from the tag's tree into release-tree/dist/spare/<version>/, checked against
 # that build's SHA256SUMS; a binary the release already holds (an earlier run) is packaged instead, so the debs always
-# carry what the release serves (a rebuild is not byte-identical). Nothing here waits for the darwin build: release.yaml
-# runs after this workflow and takes the Linux sha256 for the formula from the release. The package is
+# carry what the release serves (a rebuild is not byte-identical). Nothing here waits for the darwin build: fork-release.yml's
+# darwin job runs after it and takes the Linux sha256 for the formula from the release. The package is
 # scripts/spare/nfpm.yaml, taken from this pipeline's own checkout (never the tag's tree); nfpm pinned below.
 # The next step of the workflow, linux-apt.sh, publishes the debs this leaves in dist/ to the apt repository. The Debian
 # version is the fork version as is
