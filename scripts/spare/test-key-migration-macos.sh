@@ -133,4 +133,37 @@ limited 60 "${new[@]}" auth export >"$work/pending.json" || fail "the new build 
 grep -q "$secret" "$work/pending.json" || fail "the new build does not read the login after importing credential-key.migration"
 [ ! -e "$HOME/.omp/credential-key.migration" ] || fail "credential-key.migration is left behind"
 
+echo "--- a saved key that differs from the entry's is set aside, never stored"
+stale_key="$(openssl rand -base64 32)"
+(umask 077 && printf '%s\n' "$stale_key" >"$HOME/.omp/credential-key.migration")
+limited 60 "${new[@]}" auth export >"$work/stale.json" || fail "the new build failed with a stale credential-key.migration"
+grep -q "$secret" "$work/stale.json" || fail "the new build does not read the login with a stale credential-key.migration"
+[ "$(limited 60 "${new[@]}" auth key 2>/dev/null)" = "$old_key" ] || fail "the stale key replaced the vault's key"
+[ ! -e "$HOME/.omp/credential-key.migration" ] || fail "the stale credential-key.migration is still pending"
+grep -qxF "$stale_key" "$HOME"/.omp/credential-key.migration.stale-* || fail "the stale key was not kept aside"
+
+echo "--- with no reader, a saved key that does not open every sealed login leaves the other team's entry alone"
+security delete-generic-password -s sh.omp.agent -a credential-key >/dev/null
+rm -rf "$HOME/.omp"
+secret2="sk-key-migration-$(uuidgen)"
+printf '{"version":1,"credentials":[{"provider":"spare-key-migration","credential":{"type":"api_key","key":"%s"}}]}\n' \
+	"$secret2" >"$work/login2.json"
+OMP_AUTH_ENCRYPT=true limited 120 "$stock" auth import "$work/login2.json"
+stock_key="$(limited 60 "$stock" auth key 2>/dev/null)" || fail "the stock build cannot read the key it stored"
+[ "$stock_key" != "$old_key" ] || fail "the stock build reused the earlier key"
+(umask 077 && printf '%s\n' "$old_key" >"$HOME/.omp/credential-key.migration")
+rc=0
+limited 45 "${new[@]}" auth export >"$work/refused.json" 2>/dev/null || rc=$?
+! grep -q "$secret2" "$work/refused.json" || fail "the new build read the login with a key that does not open it"
+[ "$(limited 60 "$stock" auth key 2>/dev/null)" = "$stock_key" ] || fail "the stock build's entry was replaced"
+grep -qxF "$old_key" "$HOME/.omp/credential-key.migration" || fail "credential-key.migration was not kept"
+echo "refused (exit $rc); the stock entry and the saved key are both kept"
+
+echo "--- with no reader, the saved key of the entry (migrate-credential-key.sh export from stock) is imported"
+(umask 077 && printf '%s\n' "$stock_key" >"$HOME/.omp/credential-key.migration")
+limited 60 "${new[@]}" auth export >"$work/from-stock.json" || fail "the new build failed importing the stock build's key"
+grep -q "$secret2" "$work/from-stock.json" || fail "the new build does not read the stock build's login"
+[ "$(limited 60 "${new[@]}" auth key 2>/dev/null)" = "$stock_key" ] || fail "the vault does not hold the stock build's key"
+[ ! -e "$HOME/.omp/credential-key.migration" ] || fail "credential-key.migration is left behind"
+
 echo "PASS: a $new_team build took over the key a $old_team build stored, with no Keychain dialog"
