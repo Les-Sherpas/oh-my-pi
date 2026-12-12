@@ -201,10 +201,11 @@ dialog (`migrateVaultKey` in `packages/ai/src/auth/credential-cipher.ts`):
 2. omp reads the item with Keychain dialogs turned off for its process. When only a dialog would open it, omp runs
    `omp-previous-signing-team auth key` (killed after 30 s), saves the key to `~/.omp/credential-key.migration` (0600,
    synced to disk), deletes the item with `security`, stores the key again as itself, checks the vault returns it, then
-   removes the file. A key that `migrate-credential-key.sh export` saved there is imported the same way: with no old
-   build to read the item, only when it opens every sealed credential in `agent.db` (and each profile's). A saved key
-   that differs from the key the item holds is stale: it is moved to `credential-key.migration.stale-<time>`, never
-   stored. While a saved key waits there, omp never creates a new key.
+   removes the file. A key that `migrate-credential-key.sh export` saved there is used instead of running the old
+   build when it opens every sealed credential, at least one, in `~/.omp/agent/agent.db`, each profile's and the
+   running one's; with no old build to read the item, it is used only then. A saved key that differs from the key
+   the item holds is stale: it is moved to `credential-key.migration.stale-<time>`, never stored. While a saved key
+   waits there, omp never creates a new key.
 3. `~/.omp/credential-key.team` then records the team holding the item, and later processes stop at that file. A
    failure is logged (`Could not move the credential master key`, in `~/.omp/logs`) and retried by the next omp; the
    item is never deleted before the key it holds is known and saved.

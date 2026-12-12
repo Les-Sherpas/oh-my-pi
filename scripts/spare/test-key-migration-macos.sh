@@ -157,13 +157,18 @@ limited 45 "${new[@]}" auth export >"$work/refused.json" 2>/dev/null || rc=$?
 ! grep -q "$secret2" "$work/refused.json" || fail "the new build read the login with a key that does not open it"
 [ "$(limited 60 "$stock" auth key 2>/dev/null)" = "$stock_key" ] || fail "the stock build's entry was replaced"
 grep -qxF "$old_key" "$HOME/.omp/credential-key.migration" || fail "credential-key.migration was not kept"
-echo "refused (exit $rc); the stock entry and the saved key are both kept"
+grep -hq "does not open the sealed credentials" "$HOME"/.omp/logs/omp.*.log ||
+	fail "omp's log does not record the refusal: the run may have ended before the takeover"
+echo "refused (exit $rc, logged); the stock entry and the saved key are both kept"
 
-echo "--- with no reader, the saved key of the entry (migrate-credential-key.sh export from stock) is imported"
+echo "--- the saved key of the entry (migrate-credential-key.sh export from stock) is imported before any reader runs"
+printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$work/reader-ran" >"$reader"
+chmod 0755 "$reader"
 (umask 077 && printf '%s\n' "$stock_key" >"$HOME/.omp/credential-key.migration")
 limited 60 "${new[@]}" auth export >"$work/from-stock.json" || fail "the new build failed importing the stock build's key"
 grep -q "$secret2" "$work/from-stock.json" || fail "the new build does not read the stock build's login"
 [ "$(limited 60 "${new[@]}" auth key 2>/dev/null)" = "$stock_key" ] || fail "the vault does not hold the stock build's key"
 [ ! -e "$HOME/.omp/credential-key.migration" ] || fail "credential-key.migration is left behind"
+[ ! -e "$work/reader-ran" ] || fail "the previous team's omp ran although the saved key opens every sealed login"
 
 echo "PASS: a $new_team build took over the key a $old_team build stored, with no Keychain dialog"

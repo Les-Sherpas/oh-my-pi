@@ -187,14 +187,13 @@ function pendingKeyPath(): string {
 }
 
 /**
- * The key to store comes from the previous team's omp ({@link PREVIOUS_TEAM_OMP}) when this build can open the entry
- * only through a dialog, else from the pending key file ({@link pendingKeyPath}). The entry is deleted only once the key
- * it holds is known to be the one stored again: read from the entry itself (by the previous team's omp), or, when
- * nothing can read the entry, a pending key that opens every sealed credential. A pending key that differs from the
- * entry's is stale: it is set aside as `credential-key.migration.stale-<time>`, never stored. The key is saved to the
- * pending file before the delete (`security` deletes any team's entry without a dialog), stored again by this build, and
- * the file removed once the vault returns it. `credential-key.team` then records the team holding the entry, so later
- * processes read one small file and stop.
+ * The entry is deleted only once the key it holds is known and saved to the pending key file ({@link pendingKeyPath}):
+ * a pending key that opens every sealed credential ({@link sealedCredentialMismatch}), else the key the previous team's
+ * omp ({@link PREVIOUS_TEAM_OMP}) reads from the entry when this build can open it only through a dialog. A pending key
+ * that differs from the entry's is stale: it is set aside as `credential-key.migration.stale-<time>`, never stored. The
+ * pending file is synced before the delete (`security` deletes any team's entry without a dialog); the key is stored
+ * again by this build and the file removed once the vault returns it. `credential-key.team` then records the team
+ * holding the entry, so later processes read one small file and stop.
  */
 async function runVaultKeyMigration(): Promise<void> {
 	const ownTeam = processTeamId();
@@ -228,20 +227,28 @@ async function runVaultKeyMigration(): Promise<void> {
 				return;
 			}
 			key = pendingKey;
-		} else if (hasPreviousOmp) {
-			key = await readPreviousTeamKey(previousOmp);
-			if (pendingKey !== null && pendingKey !== key) await setAsideStaleKey(pending);
-			if (pendingKey !== key) await writeKeyFile(pending, key, false);
-		} else if (pendingKey !== null) {
-			const unopened = await sealedCredentialNotOpenedBy(pendingKey);
-			if (unopened) {
-				throw new Error(
-					`${pending} does not open the sealed credential in ${unopened}, so it may not be the key the vault entry holds: the entry and the file are kept`,
-				);
-			}
-			key = pendingKey;
 		} else {
-			return;
+			const mismatch = pendingKey === null ? undefined : await sealedCredentialMismatch(pendingKey);
+			if (pendingKey !== null && mismatch === undefined) {
+				key = pendingKey;
+			} else if (hasPreviousOmp) {
+				try {
+					key = await readPreviousTeamKey(previousOmp);
+				} catch (error) {
+					if (pendingKey === null) throw error;
+					throw new Error(
+						`${pending} ${mismatch}, and ${error instanceof Error ? error.message : String(error)}: the entry and the file are kept`,
+					);
+				}
+				if (pendingKey !== null && pendingKey !== key) await setAsideStaleKey(pending);
+				if (pendingKey !== key) await writeKeyFile(pending, key, false);
+			} else if (pendingKey !== null) {
+				throw new Error(
+					`${pending} ${mismatch}, so it may not be the key the vault entry holds: the entry and the file are kept (run migrate-credential-key.sh import if it is)`,
+				);
+			} else {
+				return;
+			}
 		}
 		const deleted =
 			await $`/usr/bin/security delete-generic-password -s ${VAULT_ENTRY.service} -a ${VAULT_ENTRY.name}`
@@ -272,19 +279,26 @@ async function setAsideStaleKey(file: string): Promise<void> {
 }
 
 /**
- * The agent.db holding a sealed credential `key` does not open, or `undefined` when it opens every one in this
- * process's agent.db and in every profile's under the base config root (the dbs sharing the vault entry).
+ * Why `key` may not be the vault entry's key, or `undefined` when it opens every sealed credential, at least one, in
+ * the agent.db files sharing the entry: this process's, the default profile's and every named profile's under the base
+ * config root. One it cannot find (another `PI_CODING_AGENT_DIR`, an XDG profile) is not checked.
  */
-async function sealedCredentialNotOpenedBy(key: string): Promise<string | undefined> {
+async function sealedCredentialMismatch(key: string): Promise<string | undefined> {
 	const cipher = new CredentialCipher(Buffer.from(key, "base64"));
-	const profiles = path.join(getBaseConfigRoot(), "profiles");
+	const root = getBaseConfigRoot();
+	const profiles = path.join(root, "profiles");
 	let profileNames: string[] = [];
 	try {
 		profileNames = await fs.readdir(profiles);
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 	}
-	const dbs = [getAgentDbPath(), ...profileNames.map(name => path.join(profiles, name, "agent", "agent.db"))];
+	const dbs = new Set([
+		getAgentDbPath(),
+		path.join(root, "agent", "agent.db"),
+		...profileNames.map(name => path.join(profiles, name, "agent", "agent.db")),
+	]);
+	let checked = 0;
 	for (const file of dbs) {
 		if (!(await Bun.file(file).exists())) continue;
 		using db = new Database(file, { readonly: true });
@@ -295,11 +309,12 @@ async function sealedCredentialNotOpenedBy(key: string): Promise<string | undefi
 			try {
 				for (const row of rows) cipher.open(row);
 			} catch {
-				return file;
+				return `does not open the sealed credentials in ${file}`;
 			}
+			checked += rows.length;
 		}
 	}
-	return undefined;
+	return checked === 0 ? `cannot be checked: no agent.db holds a sealed credential` : undefined;
 }
 
 /** The Team ID `credential-key.team` records; `null` when there is none. */
