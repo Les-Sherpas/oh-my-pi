@@ -102,6 +102,7 @@ import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "./rpc-frame";
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
+import { describeSystemPromptSources } from "./rpc-system-prompt-sources";
 import { RpcBtwController } from "./rpc-btw";
 import { startMcpReauth, testMcpServers } from "./rpc-mcp";
 import { RpcComposerPredictions } from "./rpc-composer-prediction";
@@ -2792,6 +2793,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						parameters: toolWireSchema(tool),
 						examples: tool.examples,
 					})),
+					systemPromptSources: describeSystemPromptSources(session),
 					contextUsage: session.getContextUsage(),
 					goal: session.getGoalModeState() ?? null,
 				};
