@@ -214,9 +214,10 @@ dialog (`migrateVaultKey` in `packages/ai/src/auth/credential-cipher.ts`):
 4. `~/.omp/credential-key.team` then records the team holding the item, and later processes stop at that file. A
    failure is logged (`Could not move the credential master key`, in `~/.omp/logs`) and retried by the next omp; the
    item is never deleted before the key it holds is known and saved. An old build that fails is recorded in
-   `~/.omp/credential-key.reader-failed`, with this omp's version and the old build's size and time: later starts of
-   the same omp skip it instead of waiting up to 30 s each, and go on as in step 3 without it. A newer omp, a
-   reinstalled old build, or `omp auth key` runs it again.
+   `~/.omp/credential-key.reader-failed` (mode 0600), with this omp's version and the old build's size and time: later
+   starts of the same omp skip it instead of waiting up to 30 s each, and go on as in step 3 without it. A newer omp, a
+   reinstalled old build, or `omp auth key` runs it again. An old build killed by its 30 s timeout (a Keychain still
+   locked at boot) is skipped for a day only, then run again.
 
 An omp up to `19.4.9-spare.5` records no agent.db: on a Mac upgrading without the tap, add the path of any agent.db
 outside the places listed in step 3 to `~/.omp/credential-key.dbs`, one per line, before the first start.
