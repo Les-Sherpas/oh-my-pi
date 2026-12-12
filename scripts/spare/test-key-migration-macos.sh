@@ -170,6 +170,8 @@ record="$HOME/.omp/credential-key.reader-failed"
 limited 20 "${new[@]}" auth export >/dev/null 2>&1 || true
 [ -e "$work/reader-ran" ] || fail "the new build did not try the previous team's omp"
 [ -s "$record" ] || fail "the previous team's omp failed and $record does not record it"
+[ "$(sed -n 2p "$record")" = "expires never" ] || fail "$record does not keep a real failure for good: $(sed -n 2p "$record")"
+[ "$(stat -f %Lp "$record")" = 600 ] || fail "$record is mode $(stat -f %Lp "$record"), not 600"
 rm "$work/reader-ran"
 limited 20 "${new[@]}" auth export >/dev/null 2>&1 || true
 [ ! -e "$work/reader-ran" ] || fail "the next start ran the previous team's omp that failed again"
@@ -183,6 +185,27 @@ limited 20 "${new[@]}" auth key >/dev/null 2>&1 || true
 [ -e "$work/reader-ran" ] || fail "omp auth key did not try the previous team's omp again"
 rm -f "$work/reader-ran" "$record"
 echo "recorded once; the next start skipped it, another version and omp auth key ran it again"
+
+echo "--- a previous team's omp killed by its 30 s timeout is skipped for a day only"
+# exec: the reader's pid is sleep's own, so the kill at 30 s closes the pipes omp reads.
+printf '#!/bin/sh\ntouch "%s"\nexec sleep 120\n' "$work/reader-ran" >"$reader"
+chmod 0755 "$reader"
+limited 60 "${new[@]}" auth export >/dev/null 2>&1 || true
+[ -e "$work/reader-ran" ] || fail "the new build did not try the previous team's omp"
+expiry="$(sed -n 's/^expires //p' "$record")"
+case "$expiry" in
+20[0-9][0-9]-*) ;;
+*) fail "$record does not give the timed-out reader an expiry: '$expiry'" ;;
+esac
+[ "$(stat -f %Lp "$record")" = 600 ] || fail "$record is mode $(stat -f %Lp "$record"), not 600"
+rm "$work/reader-ran"
+limited 20 "${new[@]}" auth export >/dev/null 2>&1 || true
+[ ! -e "$work/reader-ran" ] || fail "the start after the timeout ran the previous team's omp again within the day"
+sed -i '' '2s/.*/expires 2000-01-01T00:00:00.000Z/' "$record"
+limited 60 "${new[@]}" auth export >/dev/null 2>&1 || true
+[ -e "$work/reader-ran" ] || fail "the previous team's omp was not run again once its timeout record expired"
+rm -f "$work/reader-ran" "$record"
+echo "timed out (record expires $expiry); the next start skipped it, and ran it again once the record expired"
 
 echo "--- when the previous team's omp cannot read the entry, the saved key of the entry (migrate-credential-key.sh export from stock) is imported"
 printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$work/reader-ran" >"$reader"
