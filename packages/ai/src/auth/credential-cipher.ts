@@ -345,7 +345,8 @@ async function previousTeamReaderRun(file: string): Promise<string | null> {
 
 /**
  * Whether `run` of the previous team's omp is the one {@link recordReaderFailure} recorded, and the record has not
- * expired. A record in another shape (an earlier omp's) is no record.
+ * expired. A record in another shape (an earlier omp's), or one expiring more than {@link READER_TIMEOUT_RECORD_MS}
+ * ahead (hand-edited, or written before the clock went back), is no record.
  */
 export async function readerFailedBefore(run: string): Promise<boolean> {
 	let lines: string[];
@@ -359,7 +360,8 @@ export async function readerFailedBefore(run: string): Promise<boolean> {
 	const expiry = lines[1] ?? "";
 	if (expiry === "expires never") return true;
 	const until = expiry.startsWith("expires ") ? Date.parse(expiry.slice("expires ".length)) : Number.NaN;
-	return until > Date.now();
+	const now = Date.now();
+	return until > now && until <= now + READER_TIMEOUT_RECORD_MS;
 }
 
 /**
@@ -599,9 +601,10 @@ export async function readPreviousTeamKey(file: string, timeoutMs = PREVIOUS_TEA
 	} finally {
 		clearTimeout(timer);
 	}
-	if (timedOut) throw new PreviousTeamOmpTimeoutError(file, timeoutMs);
 	const key = stdout.trim();
+	// A reader that printed its key and exited as the timer fired still counts: the key, not the timer, decides.
 	if (code === 0 && isMasterKey(key)) return key;
+	if (timedOut) throw new PreviousTeamOmpTimeoutError(file, timeoutMs);
 	const reason = child.signalCode ? `killed by ${child.signalCode}` : `exit ${code}`;
 	throw new Error(`${file} auth key printed no master key (${reason}): ${stderr.trim().split("\n").at(-1) ?? ""}`);
 }
