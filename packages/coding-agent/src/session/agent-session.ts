@@ -8896,6 +8896,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.systemPromptSources;
 	}
 
+	/** Labelled spans of every block of {@link systemPrompt}, extension edits and memory recall included. */
+	get effectiveSystemPromptSources(): SystemPromptSources {
+		return this.#tools.effectiveSystemPromptSources;
+	}
+
 	/** Base system prompt blocks the next turn builds on, before any `before_agent_start` override. */
 	get baseSystemPrompt(): string[] {
 		return this.#tools.baseSystemPrompt;
@@ -11423,7 +11428,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
 					if (basePreparation.commit?.() === false) return undefined;
 					if (result?.systemPrompt !== undefined) {
-						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
+						this.#tools.setTurnSystemPromptOverride(
+							result.systemPrompt,
+							basePreparation.systemPrompt,
+							result.systemPromptEdits ?? [],
+						);
 					} else {
 						this.#tools.clearTurnSystemPromptOverride();
 						this.agent.setSystemPrompt(this.#tools.baseSystemPrompt);
