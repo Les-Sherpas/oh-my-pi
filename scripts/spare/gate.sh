@@ -14,7 +14,9 @@ gate_ts() {
   [ -f "packages/natives/native/pi_natives.$(bun -e 'console.log(`${process.platform}-${process.arch}`)').node" ] \
     || bun scripts/spare/fetch-natives.ts
   bun run check:ts
-  bun test \
+  # The marker upstream's runner (scripts/ci-test-ts.ts) gives its test children: the omp processes tests spawn
+  # inherit it, so they too stay off the user's daemon.
+  PI_TEST_RUNTIME=1 bun test \
     packages/coding-agent/test/rpc-composer-prediction.test.ts \
     packages/coding-agent/test/rpc-composer-prediction-e2e.test.ts \
     packages/coding-agent/test/composer-prediction-controller.test.ts \
