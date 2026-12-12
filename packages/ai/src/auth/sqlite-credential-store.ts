@@ -759,7 +759,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					(await credentialVaultAvailable()));
 		}
 		if (!this.#cipher && (encrypt || sealedRows)) {
-			this.#cipher = await loadCredentialCipher({ create: encrypt });
+			this.#cipher = await loadCredentialCipher({ create: encrypt, dbPath: this.#db.filename });
 		}
 		if (this.#cipher && this.#sealedIdentityKeysPending) this.#backfillSealedIdentityKeys();
 		this.#encrypt = encrypt && this.#cipher !== undefined;
@@ -844,7 +844,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 */
 	async rekey(masterKey: Uint8Array): Promise<number> {
 		const next = new CredentialCipher(masterKey);
-		this.#cipher ??= await loadCredentialCipher();
+		this.#cipher ??= await loadCredentialCipher({ dbPath: this.#db.filename });
 		const current = this.#cipher;
 		// A row neither key opens fails here, before the vault changes.
 		this.#openSealedRows(current, next);
