@@ -49,6 +49,13 @@ describe("previous signing team's omp failure record", () => {
 		expect((failed as Error).message).toEndWith("printed no master key (exit 1): locked");
 	});
 
+	it("returns the key of a reader that exited with it as its timer fired", async () => {
+		const key = Buffer.alloc(32, 7).toString("base64");
+		// The shell exits 0 at once; the background sleep holds stdout open past the 200 ms timer.
+		const finished = reader(home.path(), `echo ${key}; sleep 1 &`);
+		expect(await readPreviousTeamKey(finished, 200)).toBe(key);
+	});
+
 	it("skips a reader that timed out for a day only, and writes the record owner-only", async () => {
 		const now = Date.now();
 		await recordReaderFailure(run, new PreviousTeamOmpTimeoutError("/opt/omp-previous-signing-team", 30_000));
@@ -72,5 +79,12 @@ describe("previous signing team's omp failure record", () => {
 		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 365 * DAY_MS);
 		expect(await readerFailedBefore(run)).toBe(true);
 		expect(await readerFailedBefore("19.4.9-spare.7 1234 1700000000000")).toBe(false);
+	});
+
+	it("ignores a record expiring more than a day ahead", async () => {
+		fs.mkdirSync(path.dirname(record), { recursive: true });
+		const farAhead = new Date(Date.now() + 30 * DAY_MS).toISOString();
+		fs.writeFileSync(record, `${run}\nexpires ${farAhead}\ntimed out\n`, { mode: 0o600 });
+		expect(await readerFailedBefore(run)).toBe(false);
 	});
 });
