@@ -87,7 +87,10 @@ interface PendingRequest {
  * Least time between two credential refreshes a host refusal starts. A refresh
  * that did not cure the refusal (the token endpoint down, a server that keeps
  * refusing fresh tokens) would otherwise run again with every new upstream,
- * each rotation revoking the token every other session holds.
+ * each rotation revoking the token every other session holds. The window is
+ * per link: N sessions refused together each refresh once per window, but the
+ * refused bearer they pass on (`rejectedAccess`) turns every refresh after the
+ * first into taking up the token it stored, not another rotation.
  */
 const HOST_REFUSAL_REFRESH_INTERVAL_MS = 5 * 60_000;
 
@@ -171,10 +174,10 @@ export class HostLink implements MCPTransport {
 	onReattach?: (change: HostLinkReattach) => void | Promise<void>;
 	/**
 	 * Called on a 401/403 from a remote server, at the era probe of an attach
-	 * or on a request, with the headers the server refused; headers back
-	 * retarget the link and retry once.
+	 * or on a request, with the headers the server refused (absent when the
+	 * spec carried none); headers back retarget the link and retry once.
 	 */
-	onAuthError?: (refusedHeaders: Readonly<Record<string, string>>) => Promise<Record<string, string> | null>;
+	onAuthError?: (refusedHeaders?: Readonly<Record<string, string>>) => Promise<Record<string, string> | null>;
 
 	constructor(options: HostLinkOptions) {
 		this.#name = options.name;
