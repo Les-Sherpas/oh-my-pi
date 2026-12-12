@@ -18,6 +18,8 @@
 
 ### Fixed
 
+- An MCP server whose access token dies before its stated expiry is now refreshed as soon as the server refuses it, even when no tool is called: the MCP host refreshes on a refusal of its own background requests, which used to fail quietly until the token's stated expiry.
+- When several omp processes get a 401 from an MCP server around the same time, only the first refreshes its OAuth token; the others take up the token it stored instead of refreshing again, which on servers that revoke the previous token at each refresh made every other process fail in turn.
 - Typing into a cold session no longer offers or starts Spotlight compaction for a Stencil account whose Spotlight access is unconfirmed: the pending-compaction chip shows the next method while omp checks access, then switches to Spotlight once access is confirmed
 - <kbd>Home</kbd>/<kbd>End</kbd> in the Agent Hub now select the first/last agent in the roster and the first/last row in Activity ([#22675](https://github.com/can1357/oh-my-pi/issues/22675))
 - Launches with `--append-system-prompt`, which Tern passes to every omp it starts, show the first frame right away instead of ~300 ms later
