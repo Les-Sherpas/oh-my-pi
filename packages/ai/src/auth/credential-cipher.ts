@@ -46,6 +46,7 @@ import {
 	isEexist,
 	isEnoent,
 	logger,
+	ptree,
 	VERSION,
 } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
@@ -580,32 +581,19 @@ export class PreviousTeamOmpTimeoutError extends Error {
 
 /**
  * The master key the previous team's omp at `file` prints (`omp auth key`), reading the entry that team stored.
+ * It runs in its own session and process group: at `timeoutMs` the whole group is SIGKILLed and its pipes stop being
+ * read, so neither a descendant it left in the group nor one in another session holding stdout outlasts the timeout.
  * @throws {PreviousTeamOmpTimeoutError} when it runs past `timeoutMs`; {@link Error} when it prints no key.
  */
 export async function readPreviousTeamKey(file: string, timeoutMs = PREVIOUS_TEAM_OMP_TIMEOUT_MS): Promise<string> {
-	const child = Bun.spawn([file, "auth", "key"], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-	let timedOut = false;
-	const timer = setTimeout(() => {
-		timedOut = true;
-		child.kill("SIGKILL");
-	}, timeoutMs);
-	let stdout: string;
-	let stderr: string;
-	let code: number;
-	try {
-		[stdout, stderr, code] = await Promise.all([
-			new Response(child.stdout).text(),
-			new Response(child.stderr).text(),
-			child.exited,
-		]);
-	} finally {
-		clearTimeout(timer);
-	}
+	const child = ptree.spawn([file, "auth", "key"], { timeout: timeoutMs, detached: true });
+	const { stdout, stderr, exitCode, exitError } = await child.wait({ allowNonZero: true, allowAbort: true });
 	const key = stdout.trim();
 	// A reader that printed its key and exited as the timer fired still counts: the key, not the timer, decides.
-	if (code === 0 && isMasterKey(key)) return key;
-	if (timedOut) throw new PreviousTeamOmpTimeoutError(file, timeoutMs);
-	const reason = child.signalCode ? `killed by ${child.signalCode}` : `exit ${code}`;
+	if (exitCode === 0 && isMasterKey(key)) return key;
+	if (exitError instanceof ptree.TimeoutError) throw new PreviousTeamOmpTimeoutError(file, timeoutMs);
+	const signal = child.proc.signalCode;
+	const reason = signal ? `killed by ${signal}` : `exit ${exitCode}`;
 	throw new Error(`${file} auth key printed no master key (${reason}): ${stderr.trim().split("\n").at(-1) ?? ""}`);
 }
 

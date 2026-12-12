@@ -199,7 +199,8 @@ dialog (`migrateVaultKey` in `packages/ai/src/auth/credential-cipher.ts`):
 1. The formula installs the `19.4.9-spare.5` build, unchanged and still signed by `G8B3Z5UKYV`, as
    `libexec/omp-previous-signing-team` (resource `previous-signing-team`: that release's tap asset, pinned by sha256).
 2. omp reads the item with Keychain dialogs turned off for its process. When only a dialog would open it, omp runs
-   `omp-previous-signing-team auth key` (killed after 30 s), saves the key to `~/.omp/credential-key.migration` (0600,
+   `omp-previous-signing-team auth key` in its own process group (the whole group killed after 30 s, its output no
+   longer awaited, so nothing it started outlasts the timeout), saves the key to `~/.omp/credential-key.migration` (0600,
    flushed with its directory to the disk, `F_FULLFSYNC`), deletes the item with `security`, stores the key again as
    itself, checks the vault returns it, then removes the file. A key already saved there that differs from the one the
    old build reads is stale: it is moved to `credential-key.migration.stale-<time>`, never stored.
