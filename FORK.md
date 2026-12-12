@@ -51,15 +51,17 @@ Two workflows build a release, neither waiting on the other's platform:
 
 - `.woodpecker/linux-deb.yaml` runs on a Linux agent with no dependency on any other workflow. It fetches the tag and
   refuses one off `les-sherpas` (`linux-release-tree.sh`, `check-tag.sh`), then gates and builds `omp-linux-x64` and
-  `omp-linux-arm64` from the tag's tree (`linux-build.sh`). It packages the debs (`linux-deb.sh`, see "apt") and attaches
-  binaries and debs to the tap's `omp-v<version>` release, which it creates.
+  `omp-linux-arm64` from the tag's tree (`linux-build.sh`). It packages the debs (`linux-deb.sh`, see "apt"), attaches
+  binaries and debs to the tap's `omp-v<version>` release, which it creates, and publishes the debs to apt.
 - `.woodpecker/release.yaml` runs after it, in a fresh macOS VM of the Mac VM pool (labels `pool: vm`, `size: large`; as
   the unprivileged user `ci`, no host state). It fetches the tags and refuses a tag off `les-sherpas`, installs
   checksum-pinned bun, gates, and builds and signs darwin-arm64 and darwin-x64 (`scripts/spare/build-release.ts
   --targets darwin-arm64,darwin-x64` into `dist/spare/<version>/` with `SHA256SUMS`). Then
   `scripts/spare/publish-tap.ts` uploads the darwin binaries to that release and writes `Formula/omp.rb` from
-  `scripts/spare/omp.rb.template`, taking the Linux sha256 from the release's asset digests.
-
+  `scripts/spare/omp.rb.template`, taking the Linux sha256 from the release's asset digests. Its `fetch` step runs
+  `check-tag.sh` from the pipeline's checkout and its `signing identity` step (`import-signing-identity.sh`) runs before
+  the tag's tree is checked out, so a manual run on `les-sherpas` tests the branch's checks on an older tag. That step
+  fails unless a scratch binary signed as `sign-darwin.ts` signs verifies with the fork's team.
 A darwin build or signing failure therefore never holds back the debs or the apt publish.
 
 Secrets: `source_token` (events tag and manual; a fine-grained PAT with Contents read on `Les-Sherpas/oh-my-pi`, needed to
@@ -85,16 +87,19 @@ version as is (`19.4.9-spare.2`): `dpkg` orders it after `19.4.9-spare.1` and be
 On a release tag, `.woodpecker/linux-deb.yaml` builds the Linux binaries itself (see "Release") and `linux-deb.sh`
 (`debian:bookworm-slim`) packages them as `omp_<version>_{amd64,arm64}.deb` with pinned nfpm (`scripts/spare/nfpm.yaml`).
 A binary already attached to the release by an earlier run is packaged instead of the fresh build. Binaries and debs go
-to the tap release `omp-v<version>`. Then `.woodpecker/linux-apt.yaml` (`scripts/spare/linux-apt.sh`, twin of Mimic's and
-Overlord's) adds the debs to the bucket's `pool/omp/`, rebuilds and signs the indexes, and invalidates CloudFront.
-Debs are immutable: a re-run skips an identical deb and fails on different content. Both workflows use the GitHub App
-secrets `gh_app_id` and `gh_app_pem` (organisation level); linux-deb also `source_token`, and linux-apt also
-`apt_signing_key`, `apt_aws_access_key_id`, `apt_aws_secret_access_key` and `apt_cloudfront_distribution_id`.
+to the tap release `omp-v<version>`. The workflow's next step, `publish to the apt repository`
+(`scripts/spare/linux-apt.sh`, twin of Mimic's and Overlord's), takes those debs from the workspace's `dist/`, adds them to
+the bucket's `pool/omp/`, rebuilds and signs the indexes, and invalidates CloudFront. It is a step of linux-deb rather than
+a workflow of its own because Woodpecker workflows share no files: a dry run attaches nothing, yet still builds and signs
+the apt indexes from the very debs a tag would publish. Debs are immutable: a re-run skips an identical deb and fails on
+different content. linux-deb uses the GitHub App secrets `gh_app_id` and `gh_app_pem` (organisation level) and
+`source_token`; its apt step alone `apt_signing_key`, `apt_aws_access_key_id`, `apt_aws_secret_access_key` and
+`apt_cloudfront_distribution_id`.
 
 Backfill of a tag released before this existed (or a failed publish): Run pipeline (manual) with `TAG=v19.4.9-spare.2`.
-It starts `linux-deb` (builds, or reuses the attached binaries), then `linux-apt` and `release` (a dry run that publishes
-nothing). `DRY_RUN=1` beside `TAG` builds the binaries, the debs and the indexes and uploads nothing. A manual run without
-`TAG` does nothing and succeeds.
+It starts `linux-deb` (builds, or reuses the attached binaries, then publishes to apt) and then `release` (a dry run
+that publishes nothing). `DRY_RUN=1` beside `TAG` builds the binaries, the debs and the indexes and uploads nothing. A
+manual run without `TAG` does nothing and succeeds.
 
 ## Signing and credentials
 

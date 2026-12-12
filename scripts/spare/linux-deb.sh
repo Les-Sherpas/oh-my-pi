@@ -6,12 +6,13 @@
 # carry what the release serves (a rebuild is not byte-identical). Nothing here waits for the darwin build: release.yaml
 # runs after this workflow and takes the Linux sha256 for the formula from the release. The package is
 # scripts/spare/nfpm.yaml, taken from this pipeline's own checkout (never the tag's tree); nfpm pinned below.
-# linux-apt.yaml publishes the debs to the apt repository. The Debian version is the fork version as is
+# The next step of the workflow, linux-apt.sh, publishes the debs this leaves in dist/ to the apt repository. The Debian
+# version is the fork version as is
 # (19.4.9-spare.2), see nfpm.yaml.
 #   tag event  the pushed v<upstream>-spare.<n> tag.
 #   manual     the TAG variable selects the release built, packaged and attached to; the checkout is the branch the run
 #              started on. Without TAG there is nothing to do and the run succeeds. DRY_RUN=1 builds and checks the
-#              debs and attaches nothing.
+#              debs, leaves them in dist/ for the apt step, and attaches nothing.
 # Binaries and debs are immutable per version: a re-run attaches only what is missing, and a deb of the same name with
 # other content fails the run.
 # GH_APP_ID and GH_APP_PEM (gh_app_id, gh_app_pem) mint a 1 h installation token of the GitHub App
