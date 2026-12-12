@@ -217,7 +217,8 @@ dialog (`migrateVaultKey` in `packages/ai/src/auth/credential-cipher.ts`):
    `~/.omp/credential-key.reader-failed` (mode 0600), with this omp's version and the old build's size and time: later
    starts of the same omp skip it instead of waiting up to 30 s each, and go on as in step 3 without it. A newer omp, a
    reinstalled old build, or `omp auth key` runs it again. An old build killed by its 30 s timeout (a Keychain still
-   locked at boot) is skipped for a day only, then run again.
+   locked at boot) is skipped for a day only, then run again; a record expiring more than a day ahead counts as none.
+   An old build that prints its key as the timer fires is not a timeout: the key is used.
 
 An omp up to `19.4.9-spare.5` records no agent.db: on a Mac upgrading without the tap, add the path of any agent.db
 outside the places listed in step 3 to `~/.omp/credential-key.dbs`, one per line, before the first start.
