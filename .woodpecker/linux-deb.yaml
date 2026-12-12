@@ -8,8 +8,8 @@
 # step here, not a workflow of its own, because Woodpecker workflows share no files: it reads the debs linux-deb.sh left
 # in the workspace's dist/, so a dry run, which attaches nothing, still runs the whole apt path short of the uploads.
 #
-# Triggers:
-#   tag     v<upstream>-spare.<n>, the release tag.
+# Triggers (release tags are built by .github/workflows/fork-release.yml; this workflow stays as a manual fallback until
+# the first release published by GitHub Actions, then .woodpecker/ goes, see FORK.md "GitHub Actions"):
 #   manual  Run pipeline with TAG=v<upstream>-spare.<n>: builds that tag's tree and packages it with this run's
 #           checkout; binaries already attached to the release are packaged instead of the fresh build. DRY_RUN=1 beside
 #           it builds the binaries, the debs and the apt indexes, attaches and uploads nothing. Without TAG the run does
@@ -22,8 +22,6 @@
 # linux-apt.sh); a secret holds the placeholder UNSET until the real value is stored, and a publish with a placeholder
 # stops before it uploads.
 when:
-  - event: tag
-    ref: refs/tags/v*-spare.*
   - event: manual
 
 variables:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The fork's merge gate, run by .woodpecker/check.yaml and before every merge or release.
+# The fork's merge gate, run by .github/workflows/fork-check.yml and before every merge or release.
 #   ts      TypeScript checks (oxlint, oxfmt, every package's typecheck) and the tests of what the patch stack changes.
 #   rust    `cargo check` of the Rust RPC SDK (sdk/rust/omp-rpc), tests included: the stack regenerates its wire.rs, so a
 #           hand-written struct literal that misses a new wire field breaks it (E0063).

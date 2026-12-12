@@ -1,0 +1,179 @@
+# Builds and publishes a fork release when its tag (v<upstream>-spare.<n>) is pushed. See FORK.md, "Release" and "apt".
+#   linux   ubuntu-latest: checks the tag's tree out beside this run's checkout (linux-release-tree.sh), gates it and
+#           builds omp-linux-{x64,arm64} (linux-build.sh), packages the debs and attaches binaries and debs to the tap
+#           release omp-<tag>, creating it (linux-deb.sh), then publishes the debs to the apt repository (linux-apt.sh).
+#   darwin  macos-15, after linux: imports the signing identity into a throwaway keychain (import-signing-identity.sh,
+#           which fails unless a scratch binary signs and verifies with the fork's team), gates and builds and signs
+#           darwin-arm64 and darwin-x64 from the tag's tree, then uploads them and writes the formula (publish-tap.ts),
+#           which takes the Linux sha256 from the tap release linux created. A darwin failure never holds the debs back.
+#
+# Triggers:
+#   push of a v*-spare.* tag   publishes.
+#   workflow_dispatch          TAG names the release built, from the tag's own tree, with this run's scripts (a run on
+#                              les-sherpas tests the branch's scripts on an older tag). DRY_RUN (default) builds the
+#                              binaries, the debs, the signed apt indexes and the formula, and attaches, uploads and
+#                              publishes nothing. DRY_RUN off backfills the debs and apt of a released tag; the formula
+#                              is still only printed.
+#
+# Secrets live in the `release` environment, whose deployment policy admits only v*-spare.* tags and the les-sherpas
+# branch, so neither a pull request (which never triggers this workflow) nor a run from another branch can read them.
+# Each one reaches only the step that needs it:
+#   HOMEBREW_TAP_TOKEN  fine-grained PAT, Les-Sherpas/homebrew-tap only, contents read-write: linux-deb.sh reads and
+#                       creates the tap release and uploads to it; publish-tap.ts uploads the darwin binaries and writes
+#                       the formula (a dry run reads the release for the Linux sha256).
+#   MACOS_SIGNING_P12, MACOS_SIGNING_P12_PASSWORD
+#                       the fork's codesigning identity (.p12, base64) and its password: the signing identity step.
+#   APT_SIGNING_KEY, APT_AWS_ACCESS_KEY_ID, APT_AWS_SECRET_ACCESS_KEY, APT_CLOUDFRONT_DISTRIBUTION_ID
+#                       the apt step (linux-apt.sh); a dry run still reads the bucket's pool.
+# The scripts were written for Woodpecker and read its event variables: CI_PIPELINE_EVENT (tag or manual), CI_COMMIT_TAG,
+# TAG and DRY_RUN, mapped below.
+name: fork release
+
+on:
+  push:
+    tags: ["v*-spare.*"]
+  workflow_dispatch:
+    inputs:
+      TAG:
+        description: The release tag to build, v<upstream>-spare.<n>
+        required: true
+        type: string
+      DRY_RUN:
+        description: Build, package and sign; attach, upload and publish nothing
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: fork-release-${{ github.event_name == 'push' && github.ref_name || inputs.TAG }}
+  cancel-in-progress: false
+
+env:
+  CI_PIPELINE_EVENT: ${{ github.event_name == 'push' && 'tag' || 'manual' }}
+  CI_COMMIT_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+  TAG: ${{ inputs.TAG }}
+  DRY_RUN: ${{ inputs.DRY_RUN }}
+
+jobs:
+  linux:
+    if: github.repository == 'Les-Sherpas/oh-my-pi'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - name: apt tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends apt-utils >/dev/null
+          aws --version
+      - name: release tree
+        run: bash scripts/spare/linux-release-tree.sh
+      - name: build
+        run: bash scripts/spare/linux-build.sh
+      - name: package the debs
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: bash scripts/spare/linux-deb.sh
+      - name: publish to the apt repository
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          APT_AWS_ACCESS_KEY_ID: ${{ secrets.APT_AWS_ACCESS_KEY_ID }}
+          APT_AWS_SECRET_ACCESS_KEY: ${{ secrets.APT_AWS_SECRET_ACCESS_KEY }}
+          APT_DISTRIBUTION_ID: ${{ secrets.APT_CLOUDFRONT_DISTRIBUTION_ID }}
+          APT_BUCKET: sherpas-apt
+        run: bash scripts/spare/linux-apt.sh
+
+  darwin:
+    needs: linux
+    if: github.repository == 'Les-Sherpas/oh-my-pi'
+    runs-on: macos-15
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: read the tag
+        run: |
+          case "$CI_PIPELINE_EVENT" in
+            tag) tag="$CI_COMMIT_TAG"; publish=1 ;;
+            manual) tag="$TAG"; publish=0 ;;
+          esac
+          [[ $tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-spare\.[0-9]+$ ]] || { echo "FATAL: '$tag' is not v<upstream>-spare.<n>" >&2; exit 1; }
+          { printf 'TAG=%q\n' "$tag"; printf 'UPSTREAM_TAG=%q\n' "v${BASH_REMATCH[1]}"; printf 'PUBLISH=%q\n' "$publish"; } >"$RUNNER_TEMP/release.env"
+          cat "$RUNNER_TEMP/release.env"
+
+      # Runs before `fetch` checks the tag's tree out, so it uses this run's own checkout.
+      - name: signing identity
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+        run: bash scripts/spare/import-signing-identity.sh
+
+      # Refuses a tag off les-sherpas with this run's check-tag.sh (a manual run tests the branch's check, not the one frozen
+      # in an older tag), keeps this run's scripts/spare for `formula`, then checks the tag's tree out.
+      - name: fetch
+        run: |
+          . "$RUNNER_TEMP/release.env"
+          git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG" "+refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
+          commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          bash scripts/spare/check-tag.sh "$commit"
+          rm -rf "$RUNNER_TEMP/pipeline-spare" && cp -R scripts/spare "$RUNNER_TEMP/pipeline-spare"
+          git checkout --quiet --detach "$commit"
+          git log -1 --format='%H %s'
+          git diff --name-only "$UPSTREAM_TAG" HEAD -- crates Cargo.toml Cargo.lock >/dev/null
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+
+      - name: build
+        run: |
+          . "$RUNNER_TEMP/release.env"
+          bun install --frozen-lockfile
+          bash scripts/spare/gate.sh ts # the SDK sections run per pull request in fork-check.yml
+          bun scripts/spare/build-release.ts "$TAG" --targets darwin-arm64,darwin-x64
+          (cd "dist/spare/${TAG#v}" && shasum -a 256 -c SHA256SUMS && file omp-*)
+
+      # This run's publish-tap.ts on the tag's build, copied into the workspace so its REPO_ROOT is the tag's tree and its
+      # imports resolve from the build's node_modules.
+      - name: formula
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          . "$RUNNER_TEMP/release.env"
+          rm -rf scripts/spare-pipeline && cp -R "$RUNNER_TEMP/pipeline-spare" scripts/spare-pipeline
+          echo "dry run, nothing published; the formula a tag would write:"
+          bun scripts/spare-pipeline/publish-tap.ts "$TAG" --dry-run
+
+      - name: publish
+        if: github.event_name == 'push'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          . "$RUNNER_TEMP/release.env"
+          test "$PUBLISH" = 1
+          bun scripts/spare/publish-tap.ts "$TAG"
+
+      - name: delete the signing keychain
+        if: always()
+        run: security delete-keychain "$HOME/spare-signing.keychain-db" 2>/dev/null || true

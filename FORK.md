@@ -38,9 +38,35 @@ Back to stock: `brew uninstall les-sherpas/tap/omp && brew install can1357/tap/o
 
 ## Gate
 
-`bash scripts/spare/gate.sh`: `bun run check:ts` plus the tests of what the stack changes, then `cargo check`, `go build`/`go vet` and an import of the Rust, Go and Python RPC SDKs (`gate.sh ts|rust|go|python` runs one section). Its tests, like every `bun run test` chunk, run through `scripts/hermetic-test-env.ts` (a fresh HOME, no `PI_*`/`OMP_*` variable, no credential), so a gate run inside an omp session never reaches that session's agent dir, MCP servers or daemon; run a single test file the same way: `bun scripts/hermetic-test-env.ts bun test <file>`. Woodpecker
-(`.woodpecker/check.yaml`, ci.sherpas.com) runs it on every pull request; upstream's GitHub Actions workflows stay in
-the tree for clean rebases but Actions is disabled on the fork.
+`bash scripts/spare/gate.sh`: `bun run check:ts` plus the tests of what the stack changes, then `cargo check`, `go build`/`go vet` and an import of the Rust, Go and Python RPC SDKs (`gate.sh ts|rust|go|python` runs one section). Its tests, like every `bun run test` chunk, run through `scripts/hermetic-test-env.ts` (a fresh HOME, no `PI_*`/`OMP_*` variable, no credential), so a gate run inside an omp session never reaches that session's agent dir, MCP servers or daemon; run a single test file the same way: `bun scripts/hermetic-test-env.ts bun test <file>`.
+`.github/workflows/fork-check.yml` runs it on every pull request into `les-sherpas` and every push to it, one job per
+section, each in an image carrying its toolchain (see "GitHub Actions").
+
+## GitHub Actions
+
+The repository is public, so GitHub's standard hosted runners cost nothing; the fork uses only those (`ubuntu-latest`,
+`macos-15`): larger runners are billed even on a public repository.
+
+- **The fork's workflows** are `.github/workflows/fork-*.yml`: `fork-check.yml` (the gate) and `fork-release.yml` (see
+  "Release"). Actions are pinned by commit SHA.
+- **Upstream's workflows** (`ci.yml`, `nix.yml`, `bun-cache-warm.yml`, `stale.yml`, …) stay in the tree unchanged, for
+  clean rebases, and are disabled on the repository (`disabled_manually`): `scripts/spare/disable-upstream-workflows.sh`
+  disables every active workflow under `.github/workflows/` not named `fork-*`. A disabled workflow stays disabled across
+  pushes, so only a workflow upstream adds needs it: `rebase-onto.sh` runs it after pushing `main` and prints it again
+  after the `les-sherpas` force push. No file edit can neutralise them, since a push to `main` (upstream's mirror) runs
+  upstream's own files. A new upstream workflow triggered by that very push may run once, before it is disabled; it gets
+  no fork secret (all live in the `release` environment).
+- **Pull requests from forks** run `fork-check.yml` only: it reads no secret and its token is read-only
+  (`permissions: contents: read`). No workflow uses `pull_request_target`.
+- **Release secrets** live in the environment `release`, whose deployment policy admits only `v*-spare.*` tags and the
+  `les-sherpas` branch; `fork-release.yml` alone uses it, triggered by a tag push or a manual run, both of which need
+  write access. Each secret reaches only the step that needs it: `HOMEBREW_TAP_TOKEN` (fine-grained PAT,
+  `Les-Sherpas/homebrew-tap` only, contents read-write), `MACOS_SIGNING_P12` and `MACOS_SIGNING_P12_PASSWORD`,
+  `APT_SIGNING_KEY`, `APT_AWS_ACCESS_KEY_ID`, `APT_AWS_SECRET_ACCESS_KEY`, `APT_CLOUDFRONT_DISTRIBUTION_ID`.
+- **Woodpecker** (`.woodpecker/`, repository 40 on ci.sherpas.com) built everything before. `check.yaml` still runs on
+  pull requests; `linux-deb.yaml` and `release.yaml` run on manual runs only (a release tag is GitHub's alone, so the two
+  never publish the same release). `.woodpecker/`, `scripts/spare/gh-app-token.sh` and linux-deb.sh's GitHub App branch
+  go once a release published by GitHub Actions has succeeded.
 
 ## Release
 
@@ -49,26 +75,30 @@ git switch les-sherpas && git pull
 git tag v19.4.9-spare.2 && git push origin v19.4.9-spare.2
 ```
 
-Two workflows build a release, neither waiting on the other's platform:
+`.github/workflows/fork-release.yml` builds it in two jobs, neither waiting on the other's platform:
 
-- `.woodpecker/linux-deb.yaml` runs on a Linux agent with no dependency on any other workflow. It fetches the tag and
-  refuses one off `les-sherpas` (`linux-release-tree.sh`, `check-tag.sh`), then gates and builds `omp-linux-x64` and
-  `omp-linux-arm64` from the tag's tree (`linux-build.sh`). It packages the debs (`linux-deb.sh`, see "apt"), attaches
-  binaries and debs to the tap's `omp-v<version>` release, which it creates, and publishes the debs to apt.
-- `.woodpecker/release.yaml` runs after it, in a fresh macOS VM of the Mac VM pool (labels `pool: vm`, `size: large`; as
-  the unprivileged user `ci`, no host state). It fetches the tags and refuses a tag off `les-sherpas`, installs
-  checksum-pinned bun, gates, and builds and signs darwin-arm64 and darwin-x64 (`scripts/spare/build-release.ts
+- `linux` (`ubuntu-latest`) depends on nothing. It fetches the tag and refuses one off `les-sherpas`
+  (`linux-release-tree.sh`, `check-tag.sh`), then gates and builds `omp-linux-x64` and `omp-linux-arm64` from the tag's
+  tree (`linux-build.sh`). It packages the debs (`linux-deb.sh`, see "apt"), attaches binaries and debs to the tap's
+  `omp-v<version>` release, which it creates, and publishes the debs to apt.
+- `darwin` (`macos-15`) runs after it. It imports the signing identity into a throwaway keychain
+  (`import-signing-identity.sh`; see "Signing and credentials"), fetches the tags and refuses a tag off `les-sherpas`,
+  installs pinned bun, gates, and builds and signs darwin-arm64 and darwin-x64 (`scripts/spare/build-release.ts
   --targets darwin-arm64,darwin-x64` into `dist/spare/<version>/` with `SHA256SUMS`). Then
   `scripts/spare/publish-tap.ts` uploads the darwin binaries to that release and writes `Formula/omp.rb` from
   `scripts/spare/omp.rb.template`, taking the Linux sha256 from the release's asset digests. Its `fetch` step runs
-  `check-tag.sh` from the pipeline's checkout and its `signing identity` step (`import-signing-identity.sh`) runs before
-  the tag's tree is checked out, so a manual run on `les-sherpas` tests the branch's checks on an older tag. That step
-  fails unless a scratch binary signed as `sign-darwin.ts` signs verifies with the fork's team.
-A darwin build or signing failure therefore never holds back the debs or the apt publish.
+  `check-tag.sh` from the run's checkout and its `signing identity` step runs before the tag's tree is checked out, so a
+  manual run on `les-sherpas` tests the branch's checks on an older tag. That step fails unless a scratch binary signed as
+  `sign-darwin.ts` signs verifies with the fork's team.
+A darwin build or signing failure therefore never holds back the debs or the apt publish. A failed job is re-run from
+the tag's run on GitHub.
 
-Secrets: `homebrew_tap_token` (event tag; scoped to `Les-Sherpas/homebrew-tap` only, contents
-read-write, exposed to the publish step alone). A dry run: Run pipeline with the variable `TAG=v19.4.9-spare.1` (and
-`DRY_RUN=1`) builds that tag on both platforms, prints the formula and publishes nothing.
+A dry run builds a tag on both platforms, packages and signs everything, prints the formula, and attaches, uploads and
+publishes nothing:
+
+```sh
+gh workflow run fork-release.yml --repo Les-Sherpas/oh-my-pi --ref les-sherpas -f TAG=v19.4.9-spare.5 -f DRY_RUN=true
+```
 
 By hand on a Mac (all four targets, no Linux workflow): `bun scripts/spare/build-release.ts 19.4.9-spare.2`. `publish-tap.ts`
 then needs the Linux binaries already on the tap release: `HOMEBREW_TAP_TOKEN=$(gh auth token -u <account with tap
@@ -85,22 +115,20 @@ Servers install the fork from the private apt repository `https://apt.sherpas.co
 architectures `amd64` and `arm64`, package `omp` (`/usr/bin/omp`), never from upstream. The Debian version is the fork
 version as is (`19.4.9-spare.2`): `dpkg` orders it after `19.4.9-spare.1` and before `19.4.10-spare.1`.
 
-On a release tag, `.woodpecker/linux-deb.yaml` builds the Linux binaries itself (see "Release") and `linux-deb.sh`
-(`debian:bookworm-slim`) packages them as `omp_<version>_{amd64,arm64}.deb` with pinned nfpm (`scripts/spare/nfpm.yaml`).
+On a release tag, `fork-release.yml`'s `linux` job builds the Linux binaries itself (see "Release") and `linux-deb.sh`
+packages them as `omp_<version>_{amd64,arm64}.deb` with pinned nfpm (`scripts/spare/nfpm.yaml`).
 A binary already attached to the release by an earlier run is packaged instead of the fresh build. Binaries and debs go
-to the tap release `omp-v<version>`. The workflow's next step, `publish to the apt repository`
+to the tap release `omp-v<version>`. The job's next step, `publish to the apt repository`
 (`scripts/spare/linux-apt.sh`, twin of Mimic's and Overlord's), takes those debs from the workspace's `dist/`, adds them to
-the bucket's `pool/omp/`, rebuilds and signs the indexes, and invalidates CloudFront. It is a step of linux-deb rather than
-a workflow of its own because Woodpecker workflows share no files: a dry run attaches nothing, yet still builds and signs
-the apt indexes from the very debs a tag would publish. Debs are immutable: a re-run skips an identical deb and fails on
-different content. linux-deb uses the GitHub App secrets `gh_app_id` and `gh_app_pem` (organisation level); its apt step
-alone `apt_signing_key`, `apt_aws_access_key_id`, `apt_aws_secret_access_key` and
-`apt_cloudfront_distribution_id`.
+the bucket's `pool/omp/`, rebuilds and signs the indexes, and invalidates CloudFront. Being a step of the same job, a dry
+run, which attaches nothing, still builds and signs the apt indexes from the very debs a tag would publish. Debs are
+immutable: a re-run skips an identical deb and fails on different content. `linux-deb.sh` uses `HOMEBREW_TAP_TOKEN`; the
+apt step alone `APT_SIGNING_KEY`, `APT_AWS_ACCESS_KEY_ID`, `APT_AWS_SECRET_ACCESS_KEY` and
+`APT_CLOUDFRONT_DISTRIBUTION_ID`.
 
-Backfill of a tag released before this existed (or a failed publish): Run pipeline (manual) with `TAG=v19.4.9-spare.2`.
-It starts `linux-deb` (builds, or reuses the attached binaries, then publishes to apt) and then `release` (a dry run
-that publishes nothing). `DRY_RUN=1` beside `TAG` builds the binaries, the debs and the indexes and uploads nothing. A
-manual run without `TAG` does nothing and succeeds.
+Backfill of a tag released before this existed (or a failed publish): the manual run above with `-f DRY_RUN=false`
+builds (or reuses the attached binaries), attaches what is missing and publishes to apt; the formula is still only
+printed.
 
 ## Signing and credentials
 
@@ -114,9 +142,11 @@ Every fork darwin binary is therefore signed by team `G8B3Z5UKYV` ("Apple Develo
 identifier `omp-<target>`, hardened runtime and omp's entitlements: the designated requirement stays identical across
 releases, so the Keychain access granted once survives every upgrade. `scripts/spare/sign-darwin.ts` signs and verifies;
 `build-release.ts` fails before compiling when the identity is missing, and `publish-tap.ts` refuses (dry run included) any
-darwin asset that is ad-hoc, signed by another team or identifier, or differs from `SHA256SUMS`. The Woodpecker release
-imports the identity from the secrets `macos_signing_p12` (base64 .p12) and `macos_signing_p12_password` into a throwaway
-keychain (`import-signing-identity.sh`). By hand on a Mac that holds the identity nothing is needed beyond the build.
+darwin asset that is ad-hoc, signed by another team or identifier, or differs from `SHA256SUMS`. The release workflow
+imports the identity from the secrets `MACOS_SIGNING_P12` (base64 .p12) and `MACOS_SIGNING_P12_PASSWORD` into a throwaway
+keychain made the user's default and search list (`import-signing-identity.sh`, the pattern of
+`apple-actions/import-codesign-certs` and fastlane's `setup_ci`, plus Apple's WWDR G3 intermediate and a signing probe),
+deleted at the end of the job. By hand on a Mac that holds the identity nothing is needed beyond the build.
 
 An Apple Development certificate is enough for a Homebrew install (formula downloads carry no quarantine) on Macs that
 trust it. It expires on 2027-11-29; the Keychain requirement names the certificate's CN and the Team ID, both unchanged by a

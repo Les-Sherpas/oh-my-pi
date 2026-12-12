@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Imports the fork's codesigning identity (team G8B3Z5UKYV, see sign-darwin.ts) into a throwaway keychain, made the user's
 # default keychain and search list, so build-release.ts (sign-darwin.ts, which picks the identity through the search list)
-# can sign the darwin binaries in a fresh macOS VM of the release pipeline. Fails unless trustd builds the leaf's chain under
+# can sign the darwin binaries on a fresh macOS runner of the release workflow. Fails unless trustd builds the leaf's chain under
 # codesign's conditions and a scratch binary signed with that identity (hardened runtime, secure timestamp) verifies with
 # that team: a green step means the build can sign. Never run it on a Mac that already
 # holds the identity in its login keychain.
 #
-# Environment (Woodpecker secrets, never printed):
+# Environment (secrets of the `release` environment, never printed):
 #   MACOS_SIGNING_P12           base64 of the .p12 holding the "Apple Development: Loup Peluso (J7X92RUMDZ)" certificate
 #                               and its private key
 #   MACOS_SIGNING_P12_PASSWORD  the password protecting that .p12
