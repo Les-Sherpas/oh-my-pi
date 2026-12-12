@@ -36,7 +36,7 @@ Back to stock: `brew uninstall les-sherpas/tap/omp && brew install can1357/tap/o
 
 ## Gate
 
-`bash scripts/spare/gate.sh`: `bun run check:ts` plus the tests of what the stack changes, then `cargo check`, `go build`/`go vet` and an import of the Rust, Go and Python RPC SDKs (`gate.sh ts|rust|go|python` runs one section). Woodpecker
+`bash scripts/spare/gate.sh`: `bun run check:ts` plus the tests of what the stack changes, then `cargo check`, `go build`/`go vet` and an import of the Rust, Go and Python RPC SDKs (`gate.sh ts|rust|go|python` runs one section). Its tests, like every `bun run test` chunk, run through `scripts/hermetic-test-env.ts` (a fresh HOME, no `PI_*`/`OMP_*` variable, no credential), so a gate run inside an omp session never reaches that session's agent dir, MCP servers or daemon; run a single test file the same way: `bun scripts/hermetic-test-env.ts bun test <file>`. Woodpecker
 (`.woodpecker/check.yaml`, ci.sherpas.com) runs it on every pull request; upstream's GitHub Actions workflows stay in
 the tree for clean rebases but Actions is disabled on the fork.
 
