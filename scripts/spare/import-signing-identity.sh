@@ -13,7 +13,9 @@ set -euo pipefail
 : "${MACOS_SIGNING_P12_PASSWORD:?the macos_signing_p12_password secret is empty}"
 
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+# macOS /bin/bash is 3.2: when `set -u` aborts the script while an EXIT trap is set, it exits with the trap's status and
+# `$?` inside the trap reads 0, so only reaching the last line counts as success.
+trap 'rm -rf "$work"; [ "${completed:-}" = 1 ] || exit 1' EXIT
 keychain="$HOME/spare-signing.keychain-db"
 keychain_password="$(uuidgen)"
 
@@ -35,5 +37,6 @@ while IFS= read -r line; do
 	line="${line#"${line%%[![:space:]]*}"}"
 	existing+=("${line//\"/}")
 done < <(security list-keychains -d user)
-security list-keychains -d user -s "$keychain" "${existing[@]}"
+security list-keychains -d user -s "$keychain" ${existing[@]+"${existing[@]}"}
 security find-identity -v -p codesigning "$keychain"
+completed=1
