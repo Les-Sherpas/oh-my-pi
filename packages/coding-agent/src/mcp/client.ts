@@ -145,10 +145,10 @@ export interface MCPConnectOptions {
 	onReattach?: (change: HostLinkReattach) => void | Promise<void>;
 	/**
 	 * Resolve the server's credentials again after a 401/403, from the era
-	 * probe of the first attach on. Absent, such a failure is final: an
-	 * anonymous probe stays anonymous.
+	 * probe of the first attach on, given the headers the server refused.
+	 * Absent, such a failure is final: an anonymous probe stays anonymous.
 	 */
-	onAuthError?: () => Promise<Record<string, string> | null>;
+	onAuthError?: (refusedHeaders: Readonly<Record<string, string>>) => Promise<Record<string, string> | null>;
 }
 
 /** One open `subscriptions/listen` stream. */
