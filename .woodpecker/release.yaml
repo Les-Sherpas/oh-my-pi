@@ -54,6 +54,18 @@ steps:
         { printf 'TAG=%q\n' "$tag"; printf 'UPSTREAM_TAG=%q\n' "v$${BASH_REMATCH[1]}"; printf 'PUBLISH=%q\n' "$publish"; } >"$HOME/release.env"
         cat "$HOME/release.env"
 
+  # Runs before `fetch` checks the tag's tree out, so it uses the pipeline's own checkout: a manual run on les-sherpas
+  # tests the branch's import-signing-identity.sh, then builds and signs the TAG's tree with that identity.
+  - name: signing identity
+    image: bash
+    environment:
+      MACOS_SIGNING_P12:
+        from_secret: macos_signing_p12
+      MACOS_SIGNING_P12_PASSWORD:
+        from_secret: macos_signing_p12_password
+    commands:
+      - bash scripts/spare/import-signing-identity.sh
+
   # Fetches les-sherpas, the release tag and the upstream tag the stack sits on, checks the tag out (a manual run starts
   # on a branch), refuses a tag off les-sherpas, and lets the partial clone fetch the trees build-release.ts diffs, so
   # no later step needs the network for git.
@@ -90,16 +102,6 @@ steps:
       - echo "$BUN_DARWIN_AARCH64_SHA256  $HOME/bun.zip" | shasum -a 256 -c -
       - unzip -oj "$HOME/bun.zip" -d "$HOME/bun/bin"
       - test "$("$HOME/bun/bin/bun" --version)" = "$BUN_VERSION"
-
-  - name: signing identity
-    image: bash
-    environment:
-      MACOS_SIGNING_P12:
-        from_secret: macos_signing_p12
-      MACOS_SIGNING_P12_PASSWORD:
-        from_secret: macos_signing_p12_password
-    commands:
-      - bash scripts/spare/import-signing-identity.sh
 
   - name: build
     image: bash
