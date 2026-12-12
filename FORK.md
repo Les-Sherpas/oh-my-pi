@@ -160,8 +160,10 @@ ID Application identity the .p12 holds, refuses it unless its team is `APPLE_TEA
 build does, printing its authority and team; the keychain is deleted at the end of the job.
 
 **Notarization.** `scripts/spare/notarize-darwin.sh` zips the signed binaries and submits them with `xcrun notarytool
-submit --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait` (the credentials
-sherpas-flock notarizes with, same team; `APPLE_APP_PASSWORD` is an app-specific password). It prints the notary log
+submit --keychain-profile spare-notary --wait`. The profile holds `APPLE_ID`, `APPLE_TEAM_ID` and the app-specific
+password `APPLE_APP_PASSWORD` (the credentials sherpas-flock notarizes with, same team): `notarytool store-credentials`
+validates them with Apple and stores them in the throwaway signing keychain, reading the password at its own prompt from
+stdin, so it never appears on a command line. It prints the notary log
 and fails on any status but `Accepted`, then requires `spctl --assess --type install` to report `source=Notarized
 Developer ID` for each binary. A bare Mach-O cannot be stapled (`stapler` takes only app bundles, disk images and
 installer packages), so no ticket travels with the file: Gatekeeper fetches it online from Apple the first time a
@@ -178,23 +180,61 @@ dialog), but `security` can delete it. `scripts/spare/migrate-credential-key.sh`
 ```sh
 bash scripts/spare/migrate-credential-key.sh export     # STOCK omp installed: saves its key (0600), backs up agent.db
 brew uninstall can1357/tap/omp && brew install les-sherpas/tap/omp
-bash scripts/spare/migrate-credential-key.sh import     # checks the fork is signed by a team, not stock's; swaps the item
+omp auth key >/dev/null                                 # a fork build after 19.4.9-spare.5 imports the saved key here
 ```
 
-Nothing may run omp between the two steps. Rows that already became unreadable need a re-login: `/mcp reauth <name>`, `/login`.
+A fork build up to `19.4.9-spare.5` does not import by itself: run `bash scripts/spare/migrate-credential-key.sh import`
+instead of the last line (it checks the fork is signed by a team, not stock's, and swaps the item). Nothing may run omp
+between the export and the import. Rows that already became unreadable need a re-login: `/mcp reauth <name>`, `/login`.
 
 ## Switching signing team
 
 Releases up to `19.4.9-spare.5` are signed by `G8B3Z5UKYV` ("Apple Development: Loup Peluso"); later ones by the Les
-Sherpas team. The first upgrade across that line moves the key the same way, exporting with the build that holds it:
+Sherpas team. macOS opens the item a `G8B3Z5UKYV` build stored silently only to that team, and nothing widens its access
+without the login password, so only a `G8B3Z5UKYV` build can read the key. Homebrew cannot run one before an upgrade:
+a formula has no pre-upgrade hook, and the sandbox of `install` and `post_install` denies any read of
+`~/Library/Keychains`. The new build therefore takes the key over after the upgrade, on its first vault access, with no
+dialog (`migrateVaultKey` in `packages/ai/src/auth/credential-cipher.ts`):
+
+1. The formula installs the `19.4.9-spare.5` build, unchanged and still signed by `G8B3Z5UKYV`, as
+   `libexec/omp-previous-signing-team` (resource `previous-signing-team`: that release's tap asset, pinned by sha256).
+2. omp reads the item with Keychain dialogs turned off for its process. When only a dialog would open it, omp runs
+   `omp-previous-signing-team auth key` (killed after 30 s), saves the key to `~/.omp/credential-key.migration` (0600,
+   synced to disk), deletes the item with `security`, stores the key again as itself, checks the vault returns it, then
+   removes the file. A key that `migrate-credential-key.sh export` saved there is used instead of running the old
+   build when it opens every sealed credential, at least one, in `~/.omp/agent/agent.db`, each profile's and the
+   running one's; with no old build to read the item, it is used only then. A saved key that differs from the key
+   the item holds is stale: it is moved to `credential-key.migration.stale-<time>`, never stored. While a saved key
+   waits there, omp never creates a new key.
+3. `~/.omp/credential-key.team` then records the team holding the item, and later processes stop at that file. A
+   failure is logged (`Could not move the credential master key`, in `~/.omp/logs`) and retried by the next omp; the
+   item is never deleted before the key it holds is known and saved.
+
+The upgrade, in order:
 
 ```sh
-bash scripts/spare/migrate-credential-key.sh export     # the G8B3Z5UKYV fork installed
+brew update
 brew upgrade les-sherpas/tap/omp
-bash scripts/spare/migrate-credential-key.sh import
+omp auth key >/dev/null       # first start: moves the key, and must not ask for a password
 ```
 
-Without it, the new build asks for the login password to open `sh.omp.agent` (or reads sealed logins as absent).
+If it asks for one, or the log reports the failure, deny the dialog and give omp the key by hand from the old build the
+formula installed, then start omp again:
+
+```sh
+(umask 077 && "$(brew --prefix les-sherpas/tap/omp)/libexec/omp-previous-signing-team" auth key >~/.omp/credential-key.migration)
+omp auth key >/dev/null
+```
+
+A Mac that upgrades without the tap exports first, the `G8B3Z5UKYV` build still installed:
+`bash scripts/spare/migrate-credential-key.sh export`, then the upgrade, then `omp auth key >/dev/null`.
+
+The resource costs every darwin install one more ~300 MB download and keg file. Remove it from `omp.rb.template` once
+every Mac that ran a `G8B3Z5UKYV` build has started a later one (its `~/.omp/credential-key.team` reads `2A799699M5`).
+
+`.github/workflows/fork-key-migration.yml` tests the takeover on a macOS runner with no secret: the stock `v19.4.9`
+build (team `VTLHGQC72S`) stores a sealed login, and this tree, run by the signed `bun` (another team), must read it with
+the stock build in the reader's place and no dialog (`scripts/spare/test-key-migration-macos.sh`).
 
 ## Moving to a new upstream release
 
