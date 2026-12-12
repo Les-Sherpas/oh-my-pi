@@ -37,6 +37,8 @@ gate_ts() {
     packages/coding-agent/test/daemon/build.test.ts \
     packages/coding-agent/test/daemon/ps-daemon.test.ts \
     scripts/hermetic-test-env.test.ts \
+    packages/ai/test/auth-broker-disabled-credentials.test.ts \
+    packages/ai/test/auth-broker-local-providers.test.ts \
     scripts/spare/spare.test.ts
 }
 
