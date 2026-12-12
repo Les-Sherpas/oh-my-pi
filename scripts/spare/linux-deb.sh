@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
-# Packages the Linux omp binaries of one fork release as omp_<version>_{amd64,arm64}.deb (.woodpecker/linux-deb.yaml,
-# after release.yaml published the binaries) and attaches the debs to the release `omp-<tag>` of Les-Sherpas/homebrew-tap,
-# the release that holds omp-linux-x64 and omp-linux-arm64. The binaries are read and checked, never rebuilt: the sha256
-# of each is the one Formula/omp.rb carries in the tap commit `omp <version>` that publish-tap.ts wrote right after it
-# uploaded the binaries (the release holds no checksum file). The package is scripts/spare/nfpm.yaml, taken from this
-# pipeline's own checkout (never the tag's tree); nfpm pinned below. linux-apt.yaml publishes the debs to the apt
-# repository. The Debian version is the fork version as is (19.4.9-spare.2), see nfpm.yaml.
-#   tag event  the pushed v<upstream>-spare.<n> tag: the checkout is that tag.
-#   manual     the TAG variable selects the release whose binaries are packaged and whose debs are attached; the checkout is
-#              the branch the run started on. Without TAG there is nothing to do and the run succeeds. DRY_RUN=1 builds
-#              and checks the debs and attaches nothing.
-# Debs are immutable per version: a re-run attaches only what is missing, and a deb of the same name with other content
-# fails the run.
+# Packages the Linux omp binaries of one fork release as omp_<version>_{amd64,arm64}.deb and attaches binaries and debs
+# to the release `omp-<tag>` of Les-Sherpas/homebrew-tap, creating it when missing (.woodpecker/linux-deb.yaml). The
+# binaries are the ones linux-build.sh built from the tag's tree into release-tree/dist/spare/<version>/, checked against
+# that build's SHA256SUMS; a binary the release already holds (an earlier run) is packaged instead, so the debs always
+# carry what the release serves (a rebuild is not byte-identical). Nothing here waits for the darwin build: release.yaml
+# runs after this workflow and takes the Linux sha256 for the formula from the release. The package is
+# scripts/spare/nfpm.yaml, taken from this pipeline's own checkout (never the tag's tree); nfpm pinned below.
+# linux-apt.yaml publishes the debs to the apt repository. The Debian version is the fork version as is
+# (19.4.9-spare.2), see nfpm.yaml.
+#   tag event  the pushed v<upstream>-spare.<n> tag.
+#   manual     the TAG variable selects the release built, packaged and attached to; the checkout is the branch the run
+#              started on. Without TAG there is nothing to do and the run succeeds. DRY_RUN=1 builds and checks the
+#              debs and attaches nothing.
+# Binaries and debs are immutable per version: a re-run attaches only what is missing, and a deb of the same name with
+# other content fails the run.
 # GH_APP_ID and GH_APP_PEM (gh_app_id, gh_app_pem) mint a 1 h installation token of the GitHub App
 # les-sherpas-woodpecker-ci right before the first gh call; the token reaches gh alone (never the environment nfpm runs
-# in), and the key is unset once it is minted. It reads the release and the formula, and uploads the missing debs.
+# in), and the key is unset once it is minted. It reads and creates the release, and uploads the missing assets.
 set -euo pipefail
 
 publish=1
@@ -40,28 +42,31 @@ app_token=$(bash scripts/spare/gh-app-token.sh "$repo")
 unset GH_APP_ID GH_APP_PEM
 gh() { GH_TOKEN=$app_token command gh "$@"; }
 
-# `gh release download --pattern` fails when nothing matches, so the assets are listed first and downloaded by name.
-assets="$(gh release view "$release" --repo "$repo" --json assets --jq '.assets[].name')"
+# The release may not exist yet: this workflow creates it (at the end, unless DRY_RUN).
+if gh release view "$release" --repo "$repo" >/dev/null 2>&1; then
+  release_exists=1
+  # `gh release download --pattern` fails when nothing matches, so the assets are listed first and downloaded by name.
+  assets="$(gh release view "$release" --repo "$repo" --json assets --jq '.assets[].name')"
+else
+  release_exists=0
+  assets=""
+fi
 has_asset() { printf '%s\n' "$assets" | grep -qxF -- "$1"; }
 
-# The binaries and their integrity source: Formula/omp.rb as publish-tap.ts committed it for this version.
+built="$top/release-tree/dist/spare/$version"
+(cd "$built" && sha256sum --check --strict SHA256SUMS)
 rm -rf bin dist stage-* attached && mkdir bin dist attached
+binaries_to_upload=()
 for asset in omp-linux-x64 omp-linux-arm64; do
-  has_asset "$asset" || { echo "FATAL: release $release of $repo lacks $asset: release.yaml did not publish it; re-run it (TAG=$tag)" >&2; exit 1; }
-  gh release download "$release" --repo "$repo" --dir bin --pattern "$asset"
-  [ -s "bin/$asset" ] || { echo "FATAL: $asset of $release is empty" >&2; exit 1; }
+  if has_asset "$asset"; then
+    gh release download "$release" --repo "$repo" --dir bin --pattern "$asset"
+    echo "$asset is attached to $release already: packaging the attached binary, not this run's build"
+  else
+    cp "$built/$asset" "bin/$asset"
+    binaries_to_upload+=("bin/$asset")
+  fi
+  [ -s "bin/$asset" ] || { echo "FATAL: bin/$asset is empty" >&2; exit 1; }
 done
-commit="$(gh api "repos/$repo/commits?path=Formula/omp.rb&per_page=100" \
-  --jq "[.[] | select(.commit.message == \"omp $version\")][0].sha // empty")"
-[ -n "$commit" ] || { echo "FATAL: $repo has no commit 'omp $version' on Formula/omp.rb: release.yaml did not write the formula of $tag" >&2; exit 1; }
-gh api -H 'Accept: application/vnd.github.raw+json' "repos/$repo/contents/Formula/omp.rb?ref=$commit" > formula.rb
-for asset in omp-linux-x64 omp-linux-arm64; do
-  want="$(awk -v u="\"https://github.com/$repo/releases/download/$release/$asset\"," \
-    '$1 == "url" && $2 == u { f = 1; next } f && $1 == "sha256" { gsub(/"/, "", $2); print $2; exit }' formula.rb)"
-  [[ $want =~ ^[0-9a-f]{64}$ ]] || { echo "FATAL: Formula/omp.rb at $commit of $repo has no sha256 for $asset" >&2; exit 1; }
-  echo "$want  bin/$asset" | sha256sum --check --strict
-done
-rm -f formula.rb
 
 # nfpm, pinned and checksummed (goreleaser/nfpm v2.49.1). No root: it packs files, it installs nothing.
 nfpm_version=2.49.1
@@ -121,8 +126,16 @@ for arch in $arches; do
 done
 
 if [ "$publish" = 0 ]; then
-  echo "dry run: the debs of $tag are built and compared, nothing attached"
+  echo "dry run: the binaries and debs of $tag are built and compared, nothing attached"
   exit 0
+fi
+if [ "$release_exists" = 0 ]; then
+  gh release create "$release" --repo "$repo" --title "omp $version" \
+    --notes "omp $version, built from https://github.com/Les-Sherpas/oh-my-pi/releases/tag/$tag"
+fi
+# Binaries before debs, so the release never holds a deb whose binary it lacks.
+if [ "${#binaries_to_upload[@]}" -gt 0 ]; then
+  gh release upload "$release" "${binaries_to_upload[@]}" --repo "$repo"
 fi
 if [ "${#to_upload[@]}" -gt 0 ]; then
   gh release upload "$release" "${to_upload[@]}" --repo "$repo"
