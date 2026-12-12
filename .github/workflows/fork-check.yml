@@ -1,0 +1,68 @@
+# The fork's merge gate (scripts/spare/gate.sh) on every pull request into les-sherpas and every push to it. See FORK.md,
+# "GitHub Actions". Pull requests from forks run here too: this workflow reads no secret and its token is read-only.
+name: fork check
+
+on:
+  pull_request:
+    branches: [les-sherpas]
+  push:
+    branches: [les-sherpas]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: oven/bun:1.4.4
+    steps:
+      # Before the checkout, so it clones with git rather than downloading a tarball.
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bun install --frozen-lockfile
+      - run: bash scripts/spare/gate.sh ts
+
+  # The RPC SDKs, each in an image carrying its toolchain. The Rust SDK is a standalone crate but cargo still reads the
+  # repo's .cargo/config.toml (trim-paths, [unstable]), which needs the nightly rust-toolchain.toml pins: install just
+  # that channel (minimal profile: no Windows targets, no clippy) instead of the image's stable.
+  sdk-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: rust:1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          RUSTUP_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          export RUSTUP_TOOLCHAIN
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          bash scripts/spare/gate.sh rust
+
+  sdk-go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: golang:1.23
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/spare/gate.sh go
+
+  sdk-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: python:3.12-slim
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/spare/gate.sh python

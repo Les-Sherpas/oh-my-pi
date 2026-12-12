@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Publishes the omp debs of one fork release to the apt repository https://apt.sherpas.com, suite `omp`: the
-# `publish to the apt repository` step of .woodpecker/linux-deb.yaml, right after linux-deb.sh left
+# `publish to the apt repository` step of .github/workflows/fork-release.yml (job linux), right after linux-deb.sh left
 # omp_<version>_{amd64,arm64}.deb in the workspace's dist/. Those are the bytes the tap release omp-<tag> of
-# Les-Sherpas/homebrew-tap holds: linux-deb.sh attached them, or failed unless the attached debs are identical. Woodpecker
-# workflows share no files, which is why this is a step of linux-deb and reads the workspace rather than the release: a
-# dry run attaches nothing, and still publishes exactly what a tag would, minus the uploads.
+# Les-Sherpas/homebrew-tap holds: linux-deb.sh attached them, or failed unless the attached debs are identical. It reads
+# the workspace rather than the release, so a dry run attaches nothing and still publishes exactly what a tag would,
+# minus the uploads.
 # Twins: the mimic repository's .woodpecker/scripts/linux-apt.sh (suite mimic, mimic-proxyd) and the overlord repository's
 # (suite overlord, overlord, amd64 only): the same logic, only the suite, package, architectures, tag parsing and where the
 # debs come from (their tap release; here the workspace) differ; a change to the publish belongs there too.

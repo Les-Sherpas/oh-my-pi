@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds omp-linux-x64 and omp-linux-arm64 of the release ./release-tree holds (linux-release-tree.sh wrote it and
 # ./release.env) into release-tree/dist/spare/<version>/ with SHA256SUMS, after the fork gate on that tree. Runs on a
-# Linux agent (linux-deb.yaml), independent of the darwin build: a darwin or signing failure never holds the debs back.
+# Linux runner (fork-release.yml, job linux), independent of the darwin build: a darwin or signing failure never holds the debs back.
 # No secret; no network for git.
 set -euo pipefail
 
