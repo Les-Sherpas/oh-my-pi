@@ -31,6 +31,7 @@ gate_ts() {
     packages/coding-agent/test/plugin-marketplace-json.test.ts \
     packages/ai/test/credential-key-file.test.ts \
     packages/ai/test/credential-key-takeover.test.ts \
+    packages/ai/test/credential-key-reader-record.test.ts \
     packages/ai/test/auth-storage-sealed-credentials.test.ts \
     packages/coding-agent/test/secrets-store.test.ts \
     packages/coding-agent/test/oauth-discovery.test.ts \

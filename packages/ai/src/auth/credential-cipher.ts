@@ -68,6 +68,8 @@ const CS_OPS_TEAMID = 14;
 const PREVIOUS_TEAM_OMP = "omp-previous-signing-team";
 /** How long the previous team's omp may take to print the key; a Keychain dialog nobody answers would block it for good. */
 const PREVIOUS_TEAM_OMP_TIMEOUT_MS = 30_000;
+/** How long a previous team's omp killed by {@link PREVIOUS_TEAM_OMP_TIMEOUT_MS} is skipped before it is run again. */
+const READER_TIMEOUT_RECORD_MS = 24 * 60 * 60 * 1000;
 /** `errSecItemNotFound`, as `security delete-generic-password` exits when there is no entry to delete. */
 const SECURITY_ITEM_NOT_FOUND = 44;
 /** `fcntl` command that flushes a file to the drive's media; macOS's `fsync` stops at the drive's volatile cache. */
@@ -199,7 +201,8 @@ function pendingKeyPath(): string {
  * ({@link PREVIOUS_TEAM_OMP}) reads from it, which opens whatever the entry sealed; a pending key that differs from it is
  * stale: set aside as `credential-key.migration.stale-<time>`, never stored. A previous team's omp that fails is recorded
  * in `credential-key.reader-failed` ({@link recordReaderFailure}), and later processes of the same omp skip it rather
- * than wait on it again, up to {@link PREVIOUS_TEAM_OMP_TIMEOUT_MS} each; a newer omp, a reinstalled reader or
+ * than wait on it again, up to {@link PREVIOUS_TEAM_OMP_TIMEOUT_MS} each: for good after a real failure, for
+ * {@link READER_TIMEOUT_RECORD_MS} after a timeout (a Keychain still locked at boot); a newer omp, a reinstalled reader or
  * `omp auth key` ({@link readCredentialMasterKey}) runs it again. With no previous team's omp, or one that fails or is
  * skipped, a pending key is used only when it opens every sealed credential in every agent.db sharing the entry
  * ({@link vaultSealedDbs}, {@link sealedCredentialMismatch}); otherwise (a row it cannot open, a database that cannot
@@ -340,22 +343,43 @@ async function previousTeamReaderRun(file: string): Promise<string | null> {
 	}
 }
 
-/** Whether `run` of the previous team's omp is the one {@link recordReaderFailure} recorded. */
-async function readerFailedBefore(run: string): Promise<boolean> {
+/**
+ * Whether `run` of the previous team's omp is the one {@link recordReaderFailure} recorded, and the record has not
+ * expired. A record in another shape (an earlier omp's) is no record.
+ */
+export async function readerFailedBefore(run: string): Promise<boolean> {
+	let lines: string[];
 	try {
-		return (await Bun.file(readerFailurePath()).text()).split("\n", 1)[0] === run;
+		lines = (await Bun.file(readerFailurePath()).text()).split("\n", 2);
 	} catch (error) {
 		if (isEnoent(error)) return false;
 		throw error;
 	}
+	if (lines[0] !== run) return false;
+	const expiry = lines[1] ?? "";
+	if (expiry === "expires never") return true;
+	const until = expiry.startsWith("expires ") ? Date.parse(expiry.slice("expires ".length)) : Number.NaN;
+	return until > Date.now();
 }
 
-/** Record that `run` of the previous team's omp failed with `error`: the run on its first line, the error after it. */
-async function recordReaderFailure(run: string, error: unknown): Promise<void> {
+/**
+ * Record, owner-only, that `run` of the previous team's omp failed with `error`: the run on the first line, then
+ * `expires never` for a real failure or `expires <ISO time>` {@link READER_TIMEOUT_RECORD_MS} ahead for a
+ * {@link PreviousTeamOmpTimeoutError}, then the error.
+ */
+export async function recordReaderFailure(run: string, error: unknown): Promise<void> {
 	const file = readerFailurePath();
-	await Bun.write(file, `${run}\n${error instanceof Error ? error.message : String(error)}\n`);
+	const timedOut = error instanceof PreviousTeamOmpTimeoutError;
+	const expiry = timedOut ? new Date(Date.now() + READER_TIMEOUT_RECORD_MS).toISOString() : "never";
+	await writeKeyFile(
+		file,
+		`${run}\nexpires ${expiry}\n${error instanceof Error ? error.message : String(error)}`,
+		false,
+	);
 	logger.warn(
-		`The previous signing team's omp failed; recorded in ${file}, so later starts of this omp skip it. A newer omp, or \`omp auth key\`, runs it again`,
+		timedOut
+			? `The previous signing team's omp timed out; recorded in ${file}, so starts of this omp skip it until ${expiry}. \`omp auth key\` runs it again`
+			: `The previous signing team's omp failed; recorded in ${file}, so later starts of this omp skip it. A newer omp, or \`omp auth key\`, runs it again`,
 	);
 }
 
@@ -544,20 +568,38 @@ async function probeVaultEntry(): Promise<{ state: "held"; key: string } | { sta
 	}
 }
 
-/** The master key the previous team's omp at `file` prints (`omp auth key`), reading the entry that team stored. */
-async function readPreviousTeamKey(file: string): Promise<string> {
-	const child = Bun.spawn([file, "auth", "key"], {
-		stdin: "ignore",
-		stdout: "pipe",
-		stderr: "pipe",
-		timeout: PREVIOUS_TEAM_OMP_TIMEOUT_MS,
-		killSignal: "SIGKILL",
-	});
-	const [stdout, stderr, code] = await Promise.all([
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
+/** The previous team's omp was killed after {@link PREVIOUS_TEAM_OMP_TIMEOUT_MS}: likely a Keychain still locked, not a broken reader. */
+export class PreviousTeamOmpTimeoutError extends Error {
+	constructor(file: string, timeoutMs: number) {
+		super(`${file} auth key printed no master key within ${timeoutMs} ms and was killed`);
+		this.name = "PreviousTeamOmpTimeoutError";
+	}
+}
+
+/**
+ * The master key the previous team's omp at `file` prints (`omp auth key`), reading the entry that team stored.
+ * @throws {PreviousTeamOmpTimeoutError} when it runs past `timeoutMs`; {@link Error} when it prints no key.
+ */
+export async function readPreviousTeamKey(file: string, timeoutMs = PREVIOUS_TEAM_OMP_TIMEOUT_MS): Promise<string> {
+	const child = Bun.spawn([file, "auth", "key"], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		child.kill("SIGKILL");
+	}, timeoutMs);
+	let stdout: string;
+	let stderr: string;
+	let code: number;
+	try {
+		[stdout, stderr, code] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+	if (timedOut) throw new PreviousTeamOmpTimeoutError(file, timeoutMs);
 	const key = stdout.trim();
 	if (code === 0 && isMasterKey(key)) return key;
 	const reason = child.signalCode ? `killed by ${child.signalCode}` : `exit ${code}`;
@@ -602,9 +644,9 @@ async function readKeyFile(file: string): Promise<string | null> {
 }
 
 /**
- * Write `value` to `file`, owner-only, never leaving a partial key readable: a
- * temporary file is linked into place (`exclusive`: fails with `EEXIST` when
- * `file` exists) or renamed over it.
+ * Write `value` to `file`, owner-only (a key file, or the {@link readerFailurePath reader record}), never leaving a
+ * partial file readable: a temporary file is linked into place (`exclusive`: fails with `EEXIST` when `file` exists) or
+ * renamed over it.
  */
 async function writeKeyFile(file: string, value: string, exclusive: boolean): Promise<void> {
 	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
