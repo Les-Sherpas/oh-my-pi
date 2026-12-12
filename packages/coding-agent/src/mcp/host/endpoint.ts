@@ -159,6 +159,11 @@ interface PeerRecord {
 	 * handshake-era process may hold state its session relies on.
 	 */
 	sessionBearing: boolean;
+	/**
+	 * Links were told the server refused this upstream's credentials. Its
+	 * headers never change, so telling them again would bring nothing new.
+	 */
+	refusalNoted: boolean;
 	exit?: McpUpstreamExit;
 }
 
@@ -881,10 +886,16 @@ export class McpEndpoint implements ModuleUnit {
 		for (const controller of this.#hostWork) controller.abort(new Error(`MCP host work abandoned: ${reason}`));
 	}
 
-	/** Tell every link when `error` is the server refusing the credentials of the host's own request. */
-	#noteRefusedCredentials(error: unknown): void {
+	/**
+	 * Tell every link, once per upstream, when `error` is the server refusing
+	 * with 401 the credentials of the host's own request on `record`. A 403
+	 * refuses a permission, which new credentials would not grant.
+	 */
+	#noteRefusedCredentials(error: unknown, record: PeerRecord | undefined): void {
+		if (!record || record.refusalNoted) return;
 		const failure = normalizeMCPTransportError(error, { transport: this.#transport, stage: "receive" });
-		if (failure.failure !== "http_status" || (failure.code !== 401 && failure.code !== 403)) return;
+		if (failure.failure !== "http_status" || failure.code !== 401) return;
+		record.refusalNoted = true;
 		const message = { jsonrpc: "2.0", method: MCP_AUTH_REFUSED_METHOD };
 		for (const link of this.#links) link.send(message);
 	}
@@ -895,7 +906,7 @@ export class McpEndpoint implements ModuleUnit {
 		this.#join(this.#flight(method, params, key), work.signal)
 			.catch(error => {
 				logger.debug("MCP revalidation failed", { server: this.#name, method, error: String(error) });
-				this.#noteRefusedCredentials(error);
+				this.#noteRefusedCredentials(error, this.#current);
 			})
 			.finally(work.done);
 	}
@@ -1179,7 +1190,7 @@ export class McpEndpoint implements ModuleUnit {
 	}
 
 	#adopt(peer: McpPeer): PeerRecord {
-		const record: PeerRecord = { peer, expected: false, sessionBearing: false };
+		const record: PeerRecord = { peer, expected: false, sessionBearing: false, refusalNoted: false };
 		this.#current = record;
 		this.#lastExit = undefined;
 		void peer.closed.then(exit => this.#closed(record, exit));
@@ -1212,7 +1223,7 @@ export class McpEndpoint implements ModuleUnit {
 			discover = await this.#join(this.#flight(DISCOVER_METHOD, { _meta: meta }, FIRST_PAGE), work.signal);
 		} catch (error) {
 			logger.debug("MCP discover after start failed", { server: this.#name, error: String(error) });
-			this.#noteRefusedCredentials(error);
+			this.#noteRefusedCredentials(error, record);
 		} finally {
 			work.done();
 		}
@@ -1247,7 +1258,7 @@ export class McpEndpoint implements ModuleUnit {
 			} catch (error) {
 				const failure = normalizeMCPTransportError(error, { transport: this.#transport, stage: "receive" });
 				logger.debug("MCP host subscription failed", { server: this.#name, error: failure.message });
-				this.#noteRefusedCredentials(failure);
+				this.#noteRefusedCredentials(failure, record);
 				// A server that refuses the subscription will refuse it again.
 				if (failure.rpc) return;
 			} finally {

@@ -443,8 +443,14 @@ describe("MCPManager on a scripted host", () => {
 		}
 	});
 
-	it("refreshes credentials the host's own requests had refused, and stays put when the refresh brings nothing new", async () => {
+	it("refreshes credentials the host's own requests had refused, at most once an interval", async () => {
 		const first = await connect(minted());
+		let refreshes = 0;
+		const refresh = link().onAuthError;
+		link().onAuthError = refused => {
+			refreshes++;
+			return refresh?.(refused) ?? Promise.resolve(null);
+		};
 		fs.writeFileSync(tokenFile, "Bearer token-2");
 
 		// The host's catalog revalidation was refused; sessions are answered from its store meanwhile.
@@ -453,11 +459,28 @@ describe("MCPManager on a scripted host", () => {
 		await settled();
 		expect(authorization(second)).toBe("Bearer token-2");
 
-		// Refused again with nothing newer to send: retargeting would only fail the requests in flight.
+		// The new upstream is refused too, and a notice the replaced attachment still sends arrives late:
+		// neither starts another refresh (each would rotate the token again on a server that keeps refusing).
+		fs.writeFileSync(tokenFile, "Bearer token-3");
+		first.push({ method: MCP_AUTH_REFUSED_METHOD });
 		second.push({ method: MCP_AUTH_REFUSED_METHOD });
 		await settled();
+
+		expect(refreshes).toBe(1);
 		expect(host.tunnels).toHaveLength(2);
 		expect((await ping()).content[0]).toEqual({ type: "text", text: "pong" });
+	});
+
+	it("keeps its attachment when a refresh resolves the very credentials the server refused", async () => {
+		const first = await connect(minted());
+		refuseOn("tools/call", new Set([first]));
+
+		// The token file still names token-1: retargeting to it would only fail the requests in flight.
+		const refused = await ping();
+
+		expect(refused.details?.isError).toBe(true);
+		expect(JSON.stringify(refused.content)).toContain("HTTP 401");
+		expect(host.tunnels).toHaveLength(1);
 	});
 
 	it("refreshes once when the reload after a refresh is refused as well", async () => {

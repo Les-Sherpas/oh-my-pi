@@ -128,6 +128,22 @@ describe("McpEndpoint requests", () => {
 		await link.next(message => message.method === MCP_AUTH_REFUSED_METHOD, "auth refused");
 	});
 
+	it.each([
+		[401, 1],
+		[403, 0],
+	] as const)(
+		"tells its links once per upstream that a server refuses its subscription with %i: %i notice",
+		async (status, notices) => {
+			upstreams.listenError = unauthorized(status);
+			const link = attachLink(endpoint);
+
+			await link.call(1, "tools/list");
+			await until(() => upstreams.last.listenAttempts >= 3, "three refused subscriptions");
+
+			expect(link.messages.filter(message => message.method === MCP_AUTH_REFUSED_METHOD)).toHaveLength(notices);
+		},
+	);
+
 	it("answers a fresh entry from the store without upstream traffic, for another unit too", async () => {
 		const a = attachLink(endpoint);
 		const first = await a.call(1, "tools/list");
