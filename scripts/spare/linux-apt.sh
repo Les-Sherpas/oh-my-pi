@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Publishes the omp debs of one fork release to the apt repository https://apt.sherpas.com, suite `omp`
-# (linux-apt.yaml, after linux-deb attached omp_<version>_{amd64,arm64}.deb to the tap release omp-<tag> of
-# Les-Sherpas/homebrew-tap). Twins: the mimic repository's .woodpecker/scripts/linux-apt.sh (suite mimic, mimic-proxyd) and
-# the overlord repository's (suite overlord, overlord, amd64 only): the same logic, only the suite, package, architectures,
-# tag parsing and the release the debs come from differ; a change here belongs there too.
+# Publishes the omp debs of one fork release to the apt repository https://apt.sherpas.com, suite `omp`: the
+# `publish to the apt repository` step of .woodpecker/linux-deb.yaml, right after linux-deb.sh left
+# omp_<version>_{amd64,arm64}.deb in the workspace's dist/. Those are the bytes the tap release omp-<tag> of
+# Les-Sherpas/homebrew-tap holds: linux-deb.sh attached them, or failed unless the attached debs are identical. Woodpecker
+# workflows share no files, which is why this is a step of linux-deb and reads the workspace rather than the release: a
+# dry run attaches nothing, and still publishes exactly what a tag would, minus the uploads.
+# Twins: the mimic repository's .woodpecker/scripts/linux-apt.sh (suite mimic, mimic-proxyd) and the overlord repository's
+# (suite overlord, overlord, amd64 only): the same logic, only the suite, package, architectures, tag parsing and where the
+# debs come from (their tap release; here the workspace) differ; a change to the publish belongs there too.
 #
 # The repository is the bucket APT_BUCKET (sherpas-apt, eu-west-3, private, served through CloudFront). Its pool/<suite>/
 # holds the debs; this script syncs the pool down, adds the new debs, keeps the newest five versions per package and
@@ -21,10 +25,7 @@
 #   tag event  the pushed v<upstream>-spare.<n> tag; publishes.
 #   manual     the TAG variable; publishes unless DRY_RUN is set (1): the pool is read and the indexes built and printed,
 #              nothing is uploaded. Without TAG there is nothing to publish and the run succeeds.
-# GH_APP_ID and GH_APP_PEM (gh_app_id, gh_app_pem) mint a 1 h installation token of the GitHub App
-# les-sherpas-woodpecker-ci right before the download of the release's debs (Contents read on Les-Sherpas/homebrew-tap);
-# the token reaches gh alone, and the key is unset once it is minted, before the AWS keys, gpg or apt-ftparchive come into
-# play. APT_SIGNING_KEY (apt_signing_key) is the armored private key of the signing key, fingerprint below. APT_AWS_ACCESS_KEY_ID and APT_AWS_SECRET_ACCESS_KEY (apt_aws_access_key_id,
+# APT_SIGNING_KEY (apt_signing_key) is the armored private key of the signing key, fingerprint below. APT_AWS_ACCESS_KEY_ID and APT_AWS_SECRET_ACCESS_KEY (apt_aws_access_key_id,
 # apt_aws_secret_access_key) are the IAM user apt-publisher; APT_DISTRIBUTION_ID (apt_cloudfront_distribution_id) is the
 # CloudFront distribution in front of the bucket. A secret held at the placeholder UNSET stops a publish before it
 # uploads. A dry run still reads the pool, so it needs the AWS keys.
@@ -47,10 +48,6 @@ suite=omp
 package=omp
 arches="amd64 arm64"
 signing_fpr=A6D2F762384B4A56BE2A6CD5AE031DE1B9198EFD
-repo=Les-Sherpas/homebrew-tap
-release="omp-$tag"
-: "${GH_APP_ID:?the gh_app_id secret is empty}"
-: "${GH_APP_PEM:?the gh_app_pem secret is empty}"
 : "${APT_SIGNING_KEY:?the apt_signing_key secret is empty}"
 : "${APT_AWS_ACCESS_KEY_ID:?the apt_aws_access_key_id secret is empty}"
 : "${APT_AWS_SECRET_ACCESS_KEY:?the apt_aws_secret_access_key secret is empty}"
@@ -64,25 +61,10 @@ fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-. scripts/spare/linux-gh.sh
-# Minted right before the download; gh gets it per call, nothing else sees it.
-app_token=$(bash scripts/spare/gh-app-token.sh "$repo")
-unset GH_APP_ID GH_APP_PEM
-gh() { GH_TOKEN=$app_token command gh "$@"; }
-mkdir -p "$work/debs"
-# `gh release download --pattern` fails when nothing matches: the debs are looked up in the listing first, then fetched by name.
-assets="$(gh release view "$release" --repo "$repo" --json assets --jq '.assets[].name')"
+debs="$PWD/dist"
 for arch in $arches; do
-  deb="${package}_${version}_${arch}.deb"
-  printf '%s\n' "$assets" | grep -qxF -- "$deb" \
-    || { echo "FATAL: release $release of $repo lacks $deb: .woodpecker/linux-deb.yaml did not attach it; re-run it (manual, TAG=$tag)" >&2; exit 1; }
-  gh release download "$release" --repo "$repo" --dir "$work/debs" --pattern "$deb"
-done
-unset -f gh
-unset app_token
-for arch in $arches; do
-  deb="$work/debs/${package}_${version}_${arch}.deb"
-  [ -s "$deb" ] || { echo "FATAL: ${package}_${version}_${arch}.deb of $release is empty" >&2; exit 1; }
+  deb="$debs/${package}_${version}_${arch}.deb"
+  [ -s "$deb" ] || { echo "FATAL: $deb is missing or empty: linux-deb.sh, the step before this one, builds it" >&2; exit 1; }
   [ "$(dpkg-deb -f "$deb" Package)" = "$package" ] || { echo "FATAL: $deb is not $package" >&2; exit 1; }
   [ "$(dpkg-deb -f "$deb" Version)" = "$version" ] || { echo "FATAL: $deb is not version $version" >&2; exit 1; }
   [ "$(dpkg-deb -f "$deb" Architecture)" = "$arch" ] || { echo "FATAL: $deb is not $arch" >&2; exit 1; }
@@ -103,8 +85,9 @@ apt_root="$work/apt"
 pool="$apt_root/pool/$suite"
 mkdir -p "$pool"
 aws s3 sync --no-progress "s3://$APT_BUCKET/pool/$suite/" "$pool/"
-for deb in "$work/debs/"*.deb; do
-  name="$(basename "$deb")"
+for arch in $arches; do
+  name="${package}_${version}_${arch}.deb"
+  deb="$debs/$name"
   if [ -e "$pool/$name" ] && [ "$(sha "$pool/$name")" != "$(sha "$deb")" ]; then
     echo "FATAL: $name is in s3://$APT_BUCKET/pool/$suite/ with other content: debs are immutable, a packaging change needs a new version" >&2
     exit 1

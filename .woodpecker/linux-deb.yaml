@@ -1,21 +1,27 @@
-# Builds the Linux omp binaries of a fork release on a Linux agent, packages them as omp_<version>_{amd64,arm64}.deb and
+# Builds the Linux omp binaries of a fork release on a Linux agent, packages them as omp_<version>_{amd64,arm64}.deb,
 # attaches binaries and debs to that release's page in the tap (Les-Sherpas/homebrew-tap, release omp-<tag>), creating
-# it when missing. It depends on no other workflow: a darwin build or signing failure in release.yaml never holds the
-# debs back. release.yaml runs after it and reads the Linux binaries' sha256 for the formula from that release; the debs
-# feed linux-apt.yaml, which publishes them to the apt repository (FORK.md, "apt").
-# See scripts/spare/linux-release-tree.sh (checkout of the tag's tree), linux-build.sh (gate + build) and linux-deb.sh
-# (packaging, upload), and scripts/spare/nfpm.yaml for the package.
+# it when missing, then publishes the debs to the apt repository (FORK.md, "apt"). It depends on no other workflow: a
+# darwin build or signing failure in release.yaml never holds the debs back. release.yaml runs after it and reads the
+# Linux binaries' sha256 for the formula from that release.
+# See scripts/spare/linux-release-tree.sh (checkout of the tag's tree), linux-build.sh (gate + build), linux-deb.sh
+# (packaging, upload) and linux-apt.sh (apt publish), and scripts/spare/nfpm.yaml for the package. The apt publish is a
+# step here, not a workflow of its own, because Woodpecker workflows share no files: it reads the debs linux-deb.sh left
+# in the workspace's dist/, so a dry run, which attaches nothing, still runs the whole apt path short of the uploads.
 #
 # Triggers:
 #   tag     v<upstream>-spare.<n>, the release tag.
 #   manual  Run pipeline with TAG=v<upstream>-spare.<n>: builds that tag's tree and packages it with this run's
 #           checkout; binaries already attached to the release are packaged instead of the fresh build. DRY_RUN=1 beside
-#           it builds the binaries and the debs and attaches nothing. Without TAG the run does nothing and succeeds.
+#           it builds the binaries, the debs and the apt indexes, attaches and uploads nothing. Without TAG the run does
+#           nothing and succeeds.
 # Secrets, events tag and manual: `source_token` (a PAT with Contents read on Les-Sherpas/oh-my-pi), exposed to the
 # `release tree` step alone, which fetches the tag; `gh_app_id` and `gh_app_pem` (organisation level), the GitHub App
 # les-sherpas-woodpecker-ci, whose 1 h installation token, limited to Les-Sherpas/homebrew-tap, reads and creates the
 # release and uploads its assets. linux-deb.sh mints it right before its gh calls and hands it to gh alone; the key is
-# dropped from the environment before nfpm runs, and the package installs below run without it.
+# dropped from the environment before nfpm runs, and the package installs below run without it. The apt step alone gets
+# `apt_signing_key`, `apt_aws_access_key_id`, `apt_aws_secret_access_key` and `apt_cloudfront_distribution_id` (see
+# linux-apt.sh); a secret holds the placeholder UNSET until the real value is stored, and a publish with a placeholder
+# stops before it uploads.
 when:
   - event: tag
     ref: refs/tags/v*-spare.*
@@ -54,3 +60,24 @@ steps:
         env -u GH_APP_ID -u GH_APP_PEM apt-get update -qq
         env -u GH_APP_ID -u GH_APP_PEM apt-get install -y -qq --no-install-recommends ca-certificates curl openssl >/dev/null
       - bash scripts/spare/linux-deb.sh
+
+  - name: publish to the apt repository
+    image: debian:bookworm-slim
+    environment:
+      APT_SIGNING_KEY:
+        from_secret: apt_signing_key
+      APT_AWS_ACCESS_KEY_ID:
+        from_secret: apt_aws_access_key_id
+      APT_AWS_SECRET_ACCESS_KEY:
+        from_secret: apt_aws_secret_access_key
+      APT_DISTRIBUTION_ID:
+        from_secret: apt_cloudfront_distribution_id
+      APT_BUCKET: sherpas-apt
+    commands:
+      - |
+        set -eu
+        # The apt keys stay out of the environment of the package scripts.
+        scrub="env -u APT_SIGNING_KEY -u APT_AWS_ACCESS_KEY_ID -u APT_AWS_SECRET_ACCESS_KEY"
+        $scrub apt-get update -qq
+        $scrub apt-get install -y -qq --no-install-recommends apt-utils awscli ca-certificates gnupg gzip >/dev/null
+      - bash scripts/spare/linux-apt.sh
