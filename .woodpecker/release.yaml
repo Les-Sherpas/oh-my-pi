@@ -1,16 +1,19 @@
-# Builds every formula binary of a fork release and publishes it to the Les-Sherpas tap when its tag
-# (v<upstream>-spare.<n>) is pushed. See FORK.md.
+# Builds the darwin binaries of a fork release and publishes them, with the formula, to the Les-Sherpas tap when its tag
+# (v<upstream>-spare.<n>) is pushed. See FORK.md. The Linux binaries and debs are linux-deb.yaml's, built on a Linux agent
+# with no dependency on this workflow; this one runs after it and takes their sha256 for the formula from the tap release
+# linux-deb created, so a darwin build or signing failure here never holds the Linux release back.
 #
 # Runs in a Mac VM of the pool (`pool: vm`; sherpas-infrastructure, environments/aws/k3s/README.md, "The macOS agent"):
 # a fresh macOS VM deleted after the workflow, steps run as the unprivileged user `ci`, with no Homebrew, no gh and no
 # host state. darwin binaries are signed with the fork's pinned identity (team G8B3Z5UKYV, scripts/spare/sign-darwin.ts:
-# an ad-hoc omp cannot open the credentials an earlier fork build sealed in the Keychain); bun cross-compiles the linux
-# ones there. `size: large` (7 cores, 10 GiB): the gate and four compiles.
+# an ad-hoc omp cannot open the credentials an earlier fork build sealed in the Keychain). `size: large` (7 cores,
+# 10 GiB): the gate and two compiles.
 #
 # Triggers:
 #   tag      the release tag. Publishes.
 #   manual   Run pipeline with the variable TAG=v<upstream>-spare.<n>: builds that tag's own tree and prints the formula
-#            it would write; publishes nothing. A failed release is re-run by restarting its tag pipeline.
+#            it would write (Linux sha256 as placeholders: no tap token on manual runs); publishes nothing. A failed
+#            release is re-run by restarting its tag pipeline.
 #
 # Secrets (repository, never printed):
 #   source_token        events tag, manual. A fine-grained PAT with Contents read on Les-Sherpas/oh-my-pi. The repository
@@ -35,6 +38,9 @@ when:
   - event: tag
     ref: refs/tags/v*-spare.*
   - event: manual
+
+depends_on:
+  - linux-deb
 
 steps:
   - name: read the tag
@@ -111,7 +117,7 @@ steps:
       - export PATH="$HOME/bun/bin:$PATH"
       - bun install --frozen-lockfile
       - bash scripts/spare/gate.sh ts # the SDK sections ran per pull request in check.yaml; this VM has no cargo or go
-      - bun scripts/spare/build-release.ts "$TAG"
+      - bun scripts/spare/build-release.ts "$TAG" --targets darwin-arm64,darwin-x64
       - (cd "dist/spare/$${TAG#v}" && shasum -a 256 -c SHA256SUMS && file omp-*)
 
   - name: formula
