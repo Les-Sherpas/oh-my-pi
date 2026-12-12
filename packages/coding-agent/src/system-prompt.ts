@@ -27,7 +27,7 @@ import { findConfigFile } from "./config";
 import type { SkillsSettings } from "./extensibility/settings";
 import type { Personality } from "./session/settings";
 import { type ContextFile, loadCapability, type SystemPrompt as SystemPromptFile } from "./discovery";
-import { expandAtImports } from "./discovery/at-imports";
+import { type AtImportRange, expandAtImports, expandAtImportsTracked } from "./discovery/at-imports";
 import type { EvalPreludeDefinition } from "./eval/preludes";
 import { renderSkillDescriptions } from "./extensibility/skill-descriptions";
 import { isSkillListed, loadSkills, type Skill } from "./extensibility/skills";
@@ -41,7 +41,7 @@ import pragmaticPersonality from "./prompts/system/personalities/pragmatic.md" w
 import projectPromptTemplate from "./prompts/system/project-prompt.md" with { type: "text" };
 import systemPromptTemplate from "./prompts/system/system-prompt.md" with { type: "text" };
 import userAppendPromptTemplate from "./prompts/system/user-append.md" with { type: "text" };
-import type { SystemPromptSource, SystemPromptSources } from "./session/context-usage";
+import type { SystemPromptSource, SystemPromptSourceKind, SystemPromptSources } from "./session/context-usage";
 import type { ActiveRepoContext } from "./modes/view-model/status-line/host";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
 import { normalizePromptPath } from "./utils/prompt-path";
@@ -231,10 +231,10 @@ export interface PromptFiles {
 }
 
 /** Project, then user `APPEND_SYSTEM.md` with `@path` imports expanded; undefined when neither exists. */
-export async function loadDiscoveredAppendSystemPrompt(): Promise<string | undefined> {
+export async function loadDiscoveredAppendSystemPrompt(): Promise<ResolvedPromptInput | undefined> {
 	const file =
 		findConfigFile("APPEND_SYSTEM.md", { user: false }) ?? findConfigFile("APPEND_SYSTEM.md", { user: true });
-	return await resolvePromptInput(file, "append system prompt", { expandAtImports: true });
+	return await resolvePromptInputSource(file, "append system prompt", { expandAtImports: true });
 }
 
 /** Discover TITLE_SYSTEM.md file for automatic session-title prompt overrides */
@@ -255,6 +255,8 @@ export interface SystemPromptOverride {
 	path: string;
 	/** Already-loaded capability content; it must not be resolved as a path again. */
 	content?: string;
+	/** Files `@`-imported into a text override's `content`. */
+	imports?: readonly AtImportRange[];
 }
 
 /**
@@ -271,7 +273,10 @@ export async function discoverSystemPromptOverride(cwd?: string): Promise<System
 	});
 	for (const level of ["project", "user"] as const) {
 		const text = result.items.find(item => item.level === level && (item.kind ?? "text") === "text");
-		if (text) return { kind: "text", path: text.path, content: await expandAtImports(text.content, text.path) };
+		if (text) {
+			const expanded = await expandAtImportsTracked(text.content, text.path);
+			return { kind: "text", path: text.path, content: expanded.text, imports: expanded.imports };
+		}
 		const template = result.items.find(item => item.level === level && (item.kind ?? "text") === "template");
 		if (template) {
 			if (!template.content.trim()) {
@@ -298,26 +303,46 @@ export interface ResolvePromptInputOptions {
 	expandAtImports?: boolean;
 }
 
+/** The file a prompt input was read from and the files `@`-imported into its text. */
+export interface PromptInputSource {
+	readonly path: string;
+	readonly imports: readonly AtImportRange[];
+}
+
+export interface ResolvedPromptInput {
+	readonly text: string;
+	/** Absent for a literal string. */
+	readonly source?: PromptInputSource;
+}
+
 /** Resolve input as file path or literal string */
 export async function resolvePromptInput(
 	input: string | undefined,
 	description: string,
 	options: ResolvePromptInputOptions = {},
 ): Promise<string | undefined> {
-	if (!input) {
-		return input;
-	} else if (input.includes("\n")) {
-		return input;
-	}
+	return (await resolvePromptInputSource(input, description, options))?.text;
+}
+
+/** {@link resolvePromptInput} that also reports the file the text was read from and its `@`-imports. */
+export async function resolvePromptInputSource(
+	input: string | undefined,
+	description: string,
+	options: ResolvePromptInputOptions = {},
+): Promise<ResolvedPromptInput | undefined> {
+	if (input === undefined) return undefined;
+	if (!input || input.includes("\n")) return { text: input };
 
 	try {
 		const text = await Bun.file(input).text();
-		return options.expandAtImports ? await expandAtImports(text, input) : text;
+		if (!options.expandAtImports) return { text, source: { path: input, imports: [] } };
+		const expanded = await expandAtImportsTracked(text, input);
+		return { text: expanded.text, source: { path: input, imports: expanded.imports } };
 	} catch (error) {
 		if (!hasFsCode(error, "ENAMETOOLONG") && !isEnoent(error)) {
 			logger.warn(`Could not read ${description} file`, { path: input, error: String(error) });
 		}
-		return input;
+		return { text: input };
 	}
 }
 
@@ -519,6 +544,8 @@ export interface BuildSystemPromptOptions {
 	customPrompt?: string;
 	/** Already-loaded custom system prompt text; bypasses path resolution. */
 	resolvedCustomPrompt?: string;
+	/** File `resolvedCustomPrompt` was read from, labelling it in the prompt's sources. */
+	resolvedCustomPromptSource?: PromptInputSource;
 	/** Raw template rendered with the default prompt's live context. */
 	systemPromptTemplate?: string;
 	/**
@@ -540,6 +567,11 @@ export interface BuildSystemPromptOptions {
 	appendSystemPrompt?: string;
 	/** Already-loaded append prompt text; bypasses path resolution. */
 	resolvedAppendSystemPrompt?: string;
+	/**
+	 * The parts composed into `resolvedAppendSystemPrompt`, in order, labelling them in the prompt's sources.
+	 * Absent: the whole append text is one `append-prompt` part.
+	 */
+	appendPromptParts?: readonly AppendPromptPart[];
 	/** Inline full tool descriptors in the system prompt. Default: false */
 	inlineToolDescriptors?: boolean;
 	/**
@@ -656,7 +688,7 @@ export interface BuildSystemPromptOptions {
 export interface BuildSystemPromptResult {
 	/** Ordered system prompt blocks. Providers should preserve entries as distinct messages/blocks. */
 	systemPrompt: string[];
-	/** Context files and skills located in `systemPrompt`; absent for prompts not built from templates. */
+	/** Labelled spans of every block of `systemPrompt`: each block's first source covers it whole. */
 	sources?: SystemPromptSources;
 	/**
 	 * Names of mounted commands whose catalog section this prompt renders.
@@ -679,6 +711,27 @@ export interface RenderedToolCatalog {
 }
 
 type SourceIdentity = Pick<SystemPromptSource, "id" | "kind" | "label" | "path">;
+
+/** One piece of the composed append prompt and what produced it. */
+export interface AppendPromptPart {
+	readonly text: string;
+	readonly kind: SystemPromptSourceKind;
+	readonly label: string;
+	readonly path?: string;
+	/** Files `@`-imported into `text`, with ranges relative to `text`. */
+	readonly imports?: readonly AtImportRange[];
+}
+
+/** The `append-prompt` part for user append text, labelled by the file it was read from. */
+export function userAppendPromptPart(input: ResolvedPromptInput): AppendPromptPart {
+	return {
+		text: input.text,
+		kind: "append-prompt",
+		label: input.source?.path ?? "append system prompt",
+		path: input.source?.path,
+		imports: input.source?.imports,
+	};
+}
 
 /** Drops the leading whitespace `String.trim` removes, shifting ranges with it. */
 function trimTracked(rendered: prompt.TrackedRender): prompt.TrackedRender {
@@ -793,6 +846,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	let resolvedSystemPromptTemplate = options.systemPromptTemplate;
 	let templateFile: string | undefined;
 	let resolvedCustomPromptInput = providedResolvedCustomPrompt;
+	let customPromptSource = options.resolvedCustomPromptSource;
 	const hasExplicitCustomPrompt = customPrompt !== undefined || providedResolvedCustomPrompt !== undefined;
 	if (resolvedSystemPromptTemplate !== undefined && hasExplicitCustomPrompt) {
 		throw new Error("systemPromptTemplate cannot be combined with a literal custom system prompt");
@@ -804,6 +858,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			templateFile = override.path;
 		} else if (override?.content !== undefined) {
 			resolvedCustomPromptInput = override.content;
+			customPromptSource = { path: override.path, imports: override.imports ?? [] };
 		}
 	}
 	const hasDiscoveredTemplate =
@@ -842,8 +897,6 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	}
 
 	const prepDefaults = {
-		resolvedCustomPrompt: undefined as string | undefined,
-		resolvedAppendPrompt: undefined as string | undefined,
 		systemPromptCustomization: null as string | null,
 		contextFiles: dedupeContainedContextFiles(
 			excludeAgentsMd ? withoutAgentsMd(providedContextFiles ?? []) : (providedContextFiles ?? []),
@@ -954,8 +1007,8 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 					.then(override => override ?? bundledPersonality);
 
 	const [
-		resolvedCustomPrompt,
-		resolvedAppendPrompt,
+		customPromptInput,
+		appendPromptInput,
 		systemPromptCustomization,
 		contextFiles,
 		skills,
@@ -963,19 +1016,19 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		activeRepoContext,
 		personalityBlock,
 	] = await Promise.all([
-		withDeadline(
+		withDeadline<ResolvedPromptInput | undefined>(
 			"customPrompt",
 			resolvedCustomPromptInput !== undefined
-				? Promise.resolve(resolvedCustomPromptInput)
-				: resolvePromptInput(customPrompt, "system prompt"),
-			prepDefaults.resolvedCustomPrompt,
+				? Promise.resolve({ text: resolvedCustomPromptInput, source: customPromptSource })
+				: resolvePromptInputSource(customPrompt, "system prompt"),
+			undefined,
 		),
-		withDeadline(
+		withDeadline<ResolvedPromptInput | undefined>(
 			"appendSystemPrompt",
 			providedResolvedAppendPrompt !== undefined
-				? Promise.resolve(providedResolvedAppendPrompt)
-				: resolvePromptInput(appendSystemPrompt, "append system prompt", { expandAtImports: true }),
-			prepDefaults.resolvedAppendPrompt,
+				? Promise.resolve({ text: providedResolvedAppendPrompt })
+				: resolvePromptInputSource(appendSystemPrompt, "append system prompt", { expandAtImports: true }),
+			undefined,
 		),
 		withDeadline("loadSystemPromptFiles", systemPromptCustomizationPromise, prepDefaults.systemPromptCustomization),
 		withDeadline("loadProjectContextFiles", contextFilesPromise, prepDefaults.contextFiles).then(
@@ -987,6 +1040,10 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		withDeadline("loadPersonalityOverride", personalityPromise, bundledPersonality),
 	]);
 	clearTimeout(deadlineTimer);
+	const resolvedCustomPrompt = customPromptInput?.text;
+	const resolvedAppendPrompt = appendPromptInput?.text;
+	const appendPromptParts =
+		options.appendPromptParts ?? (appendPromptInput ? [userAppendPromptPart(appendPromptInput)] : []);
 	const agentsMdFiles = noContextFiles
 		? []
 		: Array.from(new Set(workspaceTree.agentsMdFiles)).sort().slice(0, AGENTS_MD_LIMIT);
@@ -1113,8 +1170,8 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		...file,
 		content: prompt.format(prompt.closeCodeFence(file.content)),
 	}));
-	// Each `{% for %}` iteration over a context file or skill records where that source landed.
-	const sourceItems = [...promptContextFiles, ...filteredSkills];
+	// Each `{% for %}` iteration over a context file, skill or rule records where that source landed.
+	const sourceItems = [...promptContextFiles, ...filteredSkills, ...injectedAlwaysApplyRules, ...(rules ?? [])];
 	const sourceIdentities: SourceIdentity[] = [
 		...promptContextFiles.map((file, index) => ({
 			id: `instruction-${index}`,
@@ -1126,6 +1183,12 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			kind: "skills" as const,
 			label: skill.name,
 			path: skill.filePath,
+		})),
+		...[...injectedAlwaysApplyRules, ...(rules ?? [])].map((rule, index) => ({
+			id: `rule-${index}`,
+			kind: "rules" as const,
+			label: rule.name,
+			path: rule.path,
 		})),
 	];
 	const selectedTemplate = resolvedCustomPrompt
@@ -1218,9 +1281,63 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	}
 	const systemPrompt = [rendered.text];
 	const sources = trackedSources(rendered, 0, sourceIdentities);
+	let spanCount = 0;
+	const addSpan = (identity: Omit<SourceIdentity, "id">, block: number, start: number, end: number) => {
+		sources.push({ ...identity, id: `${identity.kind}-${spanCount++}`, block, start, end });
+	};
+	// Labels the first occurrence of `part` at or after `from`, and the files `@`-imported into it.
+	const addPartSpans = (part: AppendPromptPart, block: number, text: string, from: number): number => {
+		const trimmed = part.text.trim();
+		const start = trimmed ? text.indexOf(trimmed, from) : -1;
+		if (start < 0) return from;
+		const end = start + trimmed.length;
+		addSpan({ kind: part.kind, label: part.label, path: part.path }, block, start, end);
+		const origin = start - (part.text.length - part.text.trimStart().length);
+		for (const range of part.imports ?? []) {
+			const importStart = Math.max(start, origin + range.start);
+			const importEnd = Math.min(end, origin + range.end);
+			if (importStart < importEnd) {
+				addSpan({ kind: "at-import", label: range.path, path: range.path }, block, importStart, importEnd);
+			}
+		}
+		return end;
+	};
+
+	if (resolvedCustomPrompt) {
+		addSpan({ kind: "base", label: "omp custom system prompt template" }, 0, 0, rendered.text.length);
+		addPartSpans(
+			{
+				text: resolvedCustomPrompt,
+				kind: "custom-prompt",
+				label: customPromptSource?.path ?? "custom system prompt",
+				path: customPromptSource?.path,
+				imports: customPromptSource?.imports,
+			},
+			0,
+			rendered.text,
+			0,
+		);
+	} else if (resolvedSystemPromptTemplate !== undefined) {
+		addSpan(
+			{ kind: "template", label: templateFile ?? "system prompt template", path: templateFile },
+			0,
+			0,
+			rendered.text.length,
+		);
+	} else {
+		addSpan({ kind: "base", label: "omp system prompt" }, 0, 0, rendered.text.length);
+	}
+	for (const [kind, label, text] of [
+		["tool-inventory", "tool descriptions", toolInventory],
+		["tool-commands", "tool command catalog", toolCommandDocs],
+	] as const) {
+		addPartSpans({ text, kind, label }, 0, rendered.text, 0);
+	}
 	for (const prelude of evalPreludes) {
 		const guidance = prelude.guidance?.trim();
-		if (guidance) systemPrompt.push(guidance);
+		if (!guidance) continue;
+		addSpan({ kind: "eval-prelude", label: prelude.name }, systemPrompt.length, 0, guidance.length);
+		systemPrompt.push(guidance);
 	}
 	// Working-directory content (context files with their paths, workspace
 	// tree/roots, active repo) and session append text form one trailing
@@ -1232,9 +1349,17 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	for (const text of unplacedInstructions) project.block("append").append(text);
 	const projectPrompt = trimTracked(prompt.renderDocumentTracked(project, sourceItems));
 	if (projectPrompt.text) {
-		sources.push(...trackedSources(projectPrompt, systemPrompt.length, sourceIdentities));
+		const block = systemPrompt.length;
+		sources.push(...trackedSources(projectPrompt, block, sourceIdentities));
+		addSpan({ kind: "project-context", label: "omp project context" }, block, 0, projectPrompt.text.length);
+		// The append slot closes the block; its parts were placed verbatim, in order.
+		let cursor = resolvedAppendPrompt ? projectPrompt.text.lastIndexOf(resolvedAppendPrompt.trim()) : -1;
+		if (cursor >= 0) {
+			for (const part of appendPromptParts) cursor = addPartSpans(part, block, projectPrompt.text, cursor);
+		}
 		systemPrompt.push(projectPrompt.text);
 	}
+	sources.sort((a, b) => a.block - b.block || a.start - b.start || b.end - a.end);
 
 	// Claim delivery only when the rendered block 0 actually carries the tool-command
 	// catalog, so a template that references {{toolCommandDocs}} keeps mount-notice

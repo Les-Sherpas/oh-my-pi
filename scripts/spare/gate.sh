@@ -24,6 +24,8 @@ gate_ts() {
     packages/coding-agent/test/mcp-host \
     packages/coding-agent/test/update-cli.test.ts \
     packages/coding-agent/test/plugin-list-schema.test.ts \
+    packages/coding-agent/test/system-prompt-sources.test.ts \
+    packages/coding-agent/test/system-prompt-at-imports.test.ts \
     packages/coding-agent/test/plugin-marketplace-json.test.ts \
     packages/ai/test/credential-key-file.test.ts \
     packages/coding-agent/test/secrets-store.test.ts \
