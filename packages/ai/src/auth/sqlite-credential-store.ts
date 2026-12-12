@@ -525,6 +525,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#listActiveByProviderStmt: Statement;
 	#listDisabledStmt: Statement;
 	#listDisabledByProviderStmt: Statement;
+	#forgetDisabledByProviderStmt: Statement;
 	#insertStmt: Statement;
 	#updateStmt: Statement;
 	#deleteStmt: Statement;
@@ -590,6 +591,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 			this.#listDisabledByProviderStmt = prepare(
 				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key, updated_at FROM auth_credentials WHERE provider = ? AND disabled_cause IS NOT NULL ORDER BY id ASC",
+			);
+			this.#forgetDisabledByProviderStmt = prepare(
+				"DELETE FROM auth_credentials WHERE provider = ? AND disabled_cause IS NOT NULL",
 			);
 			this.#insertStmt = prepare(
 				`INSERT INTO auth_credentials (provider, credential_type, data, salt, identity_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ${SQLITE_NOW_EPOCH}, ${SQLITE_NOW_EPOCH}) RETURNING id`,
@@ -1845,6 +1849,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			results.push(summary);
 		}
 		return results;
+	}
+
+	async forgetDisabledCredentials(provider: string): Promise<number> {
+		return this.#forgetDisabledByProviderStmt.run(provider).changes;
 	}
 
 	async replaceAuthCredentials(provider: string, credentials: AuthCredential[]): Promise<StoredAuthCredential[]> {
