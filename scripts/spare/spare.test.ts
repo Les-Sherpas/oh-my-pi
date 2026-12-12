@@ -7,6 +7,18 @@ import { darwinSignatureProblem, parseCodesignDisplay, SIGNING_TEAM_ID, verifyDa
 import { tapGithub } from "./tap-github";
 
 const checkTag = path.join(import.meta.dir, "check-tag.sh");
+const fetchAuth = path.join(import.meta.dir, "fetch-auth.sh");
+const linuxReleaseTree = path.join(import.meta.dir, "linux-release-tree.sh");
+
+/** process.env without SOURCE_TOKEN, plus `extra`: the environment of a pipeline step with no source_token secret. */
+function stepEnv(extra: Record<string, string>): Record<string, string> {
+	const env = Object.fromEntries(
+		Object.entries(process.env).filter(
+			(entry): entry is [string, string] => entry[0] !== "SOURCE_TOKEN" && entry[1] !== undefined,
+		),
+	);
+	return { ...env, ...extra };
+}
 
 describe("tapGithub", () => {
 	const answering = (status: number): typeof fetch =>
@@ -93,6 +105,53 @@ describe("check-tag.sh", () => {
 		const result = await $`bash ${checkTag} ${tagged}`.cwd(clone).quiet().nothrow();
 		expect(result.exitCode).toBe(1);
 		expect(result.stderr.toString()).toContain("not on origin/les-sherpas");
+	});
+});
+
+describe("release fetches", () => {
+	let dir: string | undefined;
+	afterEach(async () => {
+		if (dir) await fs.rm(dir, { recursive: true, force: true });
+	});
+
+	test("linux-release-tree.sh checks out a release tag of a repository it can read without a source_token", async () => {
+		dir = await fs.mkdtemp(path.join(os.tmpdir(), "release-tree-"));
+		const source = path.join(dir, "source");
+		const clone = path.join(dir, "clone");
+		const git = (cwd: string, ...args: string[]) => $`git -c user.name=t -c user.email=t@t ${args}`.cwd(cwd).quiet();
+		await fs.mkdir(path.join(source, "scripts/spare"), { recursive: true });
+		await fs.copyFile(checkTag, path.join(source, "scripts/spare/check-tag.sh"));
+		await fs.copyFile(fetchAuth, path.join(source, "scripts/spare/fetch-auth.sh"));
+		await git(source, "init", "-q", "-b", "les-sherpas");
+		await git(source, "add", ".");
+		await git(source, "commit", "-q", "-m", "upstream release");
+		await git(source, "tag", "v1.0.0");
+		await git(source, "commit", "-q", "--allow-empty", "-m", "patch");
+		const tagged = (await git(source, "rev-parse", "HEAD").text()).trim();
+		await git(source, "tag", "v1.0.0-spare.1");
+		await git(source, "commit", "-q", "--allow-empty", "-m", "later");
+		await git(dir, "clone", "-q", "--depth", "1", "--no-tags", "--branch", "les-sherpas", `file://${source}`, clone);
+
+		const result = await $`bash ${linuxReleaseTree}`
+			.cwd(clone)
+			.env(stepEnv({ CI_PIPELINE_EVENT: "tag", CI_COMMIT_TAG: "v1.0.0-spare.1" }))
+			.quiet()
+			.nothrow();
+		expect(result.stderr.toString()).not.toContain("FATAL");
+		expect(result.exitCode).toBe(0);
+		expect(await Bun.file(path.join(clone, "release.env")).text()).toBe(
+			"TAG=v1.0.0-spare.1\nVERSION=1.0.0-spare.1\n",
+		);
+		expect((await git(path.join(clone, "release-tree"), "rev-parse", "HEAD").text()).trim()).toBe(tagged);
+	});
+
+	test("fetch-auth.sh sends a set source_token as GitHub's basic authorization header", async () => {
+		const header =
+			await $`bash -c ${`. ${fetchAuth} >/dev/null; git config --get http.https://github.com/.extraheader`}`
+				.env(stepEnv({ SOURCE_TOKEN: "tok" }))
+				.quiet()
+				.text();
+		expect(header.trim()).toBe(`AUTHORIZATION: basic ${Buffer.from("x-access-token:tok").toString("base64")}`);
 	});
 });
 

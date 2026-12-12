@@ -8,7 +8,7 @@ and every fork build names the fork (`homepage`, `desc`) in its formula.
 
 | Thing | Value |
 | --- | --- |
-| `upstream` | Mirror of can1357 `main`, pushed by `scripts/spare/rebase-onto.sh`. Never commit to it. |
+| `main` | Mirror of can1357 `main`, fast-forwarded by `scripts/spare/rebase-onto.sh` (or GitHub's fork sync on `main` only; never sync `les-sherpas`). Upstream pull requests branch from it. Never commit to it. |
 | `les-sherpas` | Default branch: the upstream release tag the installed omp runs (`v19.4.9`) plus the patch stack, one commit per merged pull request. Pull requests target it. |
 | Version | `<upstream>-spare.<n>`, e.g. `19.4.9-spare.1`; `<n>` restarts at 1 on each upstream release. The branch keeps upstream's `version` fields: a release stamps the fork version at build time (`scripts/spare/version.ts`). |
 | Release tag | `v<upstream>-spare.<n>` on a `les-sherpas` commit. Pushing it builds and publishes the release. |
@@ -64,8 +64,9 @@ Two workflows build a release, neither waiting on the other's platform:
   fails unless a scratch binary signed as `sign-darwin.ts` signs verifies with the fork's team.
 A darwin build or signing failure therefore never holds back the debs or the apt publish.
 
-Secrets: `source_token` (events tag and manual; a fine-grained PAT with Contents read on `Les-Sherpas/oh-my-pi`, needed to
-fetch from the private repository) and `homebrew_tap_token` (event tag; scoped to `Les-Sherpas/homebrew-tap` only, contents
+Secrets: `source_token` (events tag and manual; a fine-grained PAT with Contents read on `Les-Sherpas/oh-my-pi`, needed
+only while the repository is private: a public one is fetched anonymously, `scripts/spare/fetch-auth.sh`) and
+`homebrew_tap_token` (event tag; scoped to `Les-Sherpas/homebrew-tap` only, contents
 read-write, exposed to the publish step alone). A dry run: Run pipeline with the variable `TAG=v19.4.9-spare.1` (and
 `DRY_RUN=1`) builds that tag on both platforms, prints the formula and publishes nothing.
 
@@ -92,8 +93,8 @@ to the tap release `omp-v<version>`. The workflow's next step, `publish to the a
 the bucket's `pool/omp/`, rebuilds and signs the indexes, and invalidates CloudFront. It is a step of linux-deb rather than
 a workflow of its own because Woodpecker workflows share no files: a dry run attaches nothing, yet still builds and signs
 the apt indexes from the very debs a tag would publish. Debs are immutable: a re-run skips an identical deb and fails on
-different content. linux-deb uses the GitHub App secrets `gh_app_id` and `gh_app_pem` (organisation level) and
-`source_token`; its apt step alone `apt_signing_key`, `apt_aws_access_key_id`, `apt_aws_secret_access_key` and
+different content. linux-deb uses the GitHub App secrets `gh_app_id` and `gh_app_pem` (organisation level) and, while the
+repository is private, `source_token`; its apt step alone `apt_signing_key`, `apt_aws_access_key_id`, `apt_aws_secret_access_key` and
 `apt_cloudfront_distribution_id`.
 
 Backfill of a tag released before this existed (or a failed publish): Run pipeline (manual) with `TAG=v19.4.9-spare.2`.
@@ -140,7 +141,7 @@ Nothing may run the stock omp between the two steps. Rows that already became un
 bash scripts/spare/rebase-onto.sh v19.4.10
 ```
 
-It mirrors upstream `main` to `upstream`, pushes the new tag, and rebases the stack onto it on a
+It fast-forwards origin's `main` to upstream `main`, pushes the new tag, and rebases the stack onto it on a
 `spare-rebase/<tag>` branch. Resolve conflicts (`git rebase --continue`), then run the steps it prints: gate, archive the
 old stack as `spare-archive/<old tag>`, force-push the new stack to `les-sherpas` (the one force push of the routine,
 lease-pinned), tag `v19.4.10-spare.1`. Rebase onto the release the stock tap ships (`brew info can1357/tap/omp`), not
