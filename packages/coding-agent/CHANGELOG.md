@@ -924,7 +924,7 @@
 - `edit.autoRepair` no longer overwrites concurrent saves. Auto-repair and magic edits also omit prompt and reply contents from `model_usage.completion` entries ([#22270](https://github.com/can1357/oh-my-pi/pull/22270) by [@asuffield](https://github.com/asuffield)).
 ### Added
 
-- RPC `get_state` returns `systemPromptSources`: every part of each `systemPrompt` block is labelled by where it came from (omp's templates, each context file, skill and rule, each MCP server's instructions, the appended prompt and every file it `@`-imports, memory recall, text an extension's `before_agent_start` handler injected), and each `dumpTools` entry by its origin (built-in, extension file, MCP server).
+- RPC `get_state` returns `systemPromptSources`: every part of each `systemPrompt` block is labelled by where it came from (omp's templates or your template file, each context file, skill and rule, each MCP server's instructions, the appended prompt and every file it `@`-imports, memory recall, text an extension's `before_agent_start` handler injected), and each `dumpTools` entry by its origin (built-in, extension file, MCP server, SDK).
 - `OMP_CREDENTIAL_KEY_FILE=<path>` keeps the credential master key in that file (created owner-only on first use) instead of the OS vault, so every omp that sees the file reads and encrypts credentials with the same key whatever its signature or session. `omp secrets list` and `/secrets` now say `agent.db (encrypted)` instead of `OS keychain`.
 ### Changed
 

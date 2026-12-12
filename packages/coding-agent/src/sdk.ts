@@ -875,6 +875,8 @@ export interface CreateAgentSessionOptions {
 	systemPrompt?: string | string[] | ((defaultPrompt: string[]) => string | string[]);
 	/** Raw template replacing the bundled default system prompt rendering. */
 	systemPromptTemplate?: string;
+	/** File `systemPromptTemplate` was read from, labelling it in the prompt's sources. */
+	systemPromptTemplatePath?: string;
 	/** Already-loaded custom prompt text rendered through the bundled custom system prompt template. */
 	customSystemPrompt?: string;
 	/** File `customSystemPrompt` was read from, labelling it in the prompt's sources. */
@@ -5206,7 +5208,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					: "",
 				resolvedCustomPrompt: filePrompt ? filePrompt.text : options.customSystemPrompt,
 				resolvedCustomPromptSource: filePrompt ? filePrompt.source : options.customSystemPromptSource,
-				systemPromptTemplate: fileTemplate?.text ?? options.systemPromptTemplate,
+				systemPromptTemplate: fileTemplate ? fileTemplate.text : options.systemPromptTemplate,
+				systemPromptTemplatePath: fileTemplate ? options.promptFiles?.systemPromptTemplateFile : options.systemPromptTemplatePath,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				modelInstructions: selectModelInstructions(agent?.state.model ?? model),
 				skills: cfgSkillful.get(settings) ? (session?.skills ?? skills) : [],
@@ -6364,6 +6367,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			builtInToolNames: builtInRegistryToolNames,
 			hasNativeTool: name => extensionRunner.hasNativeTool(name),
 			mcpManagerToolNames: initialMcpManagerToolNames,
+			sdkCustomToolNames,
 			transformContext,
 			transformProviderContext,
 			persistentThinking,
