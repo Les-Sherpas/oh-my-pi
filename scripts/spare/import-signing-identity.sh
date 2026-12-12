@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Imports the fork's codesigning identity (team G8B3Z5UKYV, see sign-darwin.ts) into a throwaway keychain, made the user's
 # default keychain and search list, so build-release.ts (sign-darwin.ts, which picks the identity through the search list)
-# can sign the darwin binaries in a fresh macOS VM of the release pipeline. Fails unless a scratch binary signed the way
-# sign-darwin.ts signs verifies with that team: a green step means the build can sign. Never run it on a Mac that already
+# can sign the darwin binaries in a fresh macOS VM of the release pipeline. Fails unless trustd builds the leaf's chain under
+# codesign's conditions and a scratch binary signed with that identity (hardened runtime, secure timestamp) verifies with
+# that team: a green step means the build can sign. Never run it on a Mac that already
 # holds the identity in its login keychain.
 #
 # Environment (Woodpecker secrets, never printed):
@@ -86,32 +87,78 @@ fi
 echo "--- the same identity under the basic X.509 policy (pipeline #70: CSSMERR_TP_NOT_TRUSTED while codesigning was valid):"
 show security find-identity -v -p basic "$keychain"
 
-# The gate: signs a fresh copy of /usr/bin/true as sign-darwin.ts signs (through the search list, hardened runtime,
-# secure timestamp) and fails unless it verifies with the fork's team; an unsigned copy still carries /usr/bin/true's
-# Apple signature, so it is verified only when codesign signed it. Pipeline #70's probes failed here with "unable to build
-# chain to self-signed root" then errSecInternalComponent; codesign says no more, so the security subsystem's log of the
-# attempt is printed with it (it names the refusal: MissingIntermediate, NOT_TRUSTED, or a key access denial).
-probe="$work/omp-signing-probe"
-cp /usr/bin/true "$probe"
-since="$(date '+%Y-%m-%d %H:%M:%S')"
-status=0
-echo "--- probe signature:"
-echo "\$ codesign --force --sign $identity --identifier omp-signing-probe --options runtime --timestamp $probe"
-codesign --force --sign "$identity" --identifier omp-signing-probe --options runtime --timestamp "$probe" 2>&1 || status=$?
-echo "(exit $status)"
-sleep 2
-echo "--- security log since $since (codesign, trustd, securityd; last 60 lines):"
-/usr/bin/log show --start "$since" --info --debug --style compact \
-	--predicate 'process == "codesign" OR process == "trustd" OR process == "securityd" OR subsystem == "com.apple.securityd"' 2>&1 \
-	| grep -v '^Timestamp' | tail -n 60 || true
-if [ "$status" -ne 0 ]; then
+# codesign builds the signature's certificate chain in trustd under the basic X.509 policy: from the leaf alone, no
+# network, through trustd's own search list (read from its own HOME, never this step's), the System keychain and the
+# system roots. `verify-cert -p basic` on the leaf reproduces exactly that (its -k and -L are no-ops). Pipeline #74: the VM's
+# System keychain holds the expired WWDR G1, not G3, so the chain stopped at the leaf; codesign then prints "unable to
+# build chain to self-signed root" and fails with errSecInternalComponent. The fix is G3 in the golden image's
+# /Library/Keychains/System.keychain (sherpas-infrastructure); nothing in this keychain can reach that trustd.
+sha=93036012BC97AC63690AA6174829BDE09DFA1779
+leaf="$work/leaf.pem"
+security find-certificate -c "Apple Development: Loup Peluso (J7X92RUMDZ)" -p "$keychain" >"$leaf" \
+	|| { echo "FATAL: signing certificate not found in $keychain" >&2; exit 1; }
+[ "$(openssl x509 -in "$leaf" -noout -fingerprint -sha1 | tr -d : | sed 's/.*=//')" = "$sha" ] \
+	|| { echo "FATAL: the certificate found is not $sha" >&2; exit 1; }
+# macOS's LibreSSL has no `x509 -ext`: the CA Issuers URL is read off the -text output.
+openssl x509 -in "$leaf" -noout -text | grep -A1 'Authority Information Access' || true
+echo "--- launchd context of this step (Aqua/Background: the trustd agent of manageruid; System/LoginWindow: the system trustd)"
+echo "uid=$(id -u) managername=$(launchctl managername 2>&1) manageruid=$(launchctl manageruid 2>&1)"
+# shellcheck disable=SC2009 # pgrep prints no uid or user, which tell which trustd answers
+ps -axo uid=,user=,pid=,command= | grep '[t]rustd' || true
+echo "--- chain as codesign builds it (basic policy: leaf only, no network)"
+chain_ok=1
+security verify-cert -p basic -v -c "$leaf" || chain_ok=0
+echo "--- code-signing policy (may download the intermediate)"
+security verify-cert -p codeSign -v -c "$leaf" || true
+
+# macOS 26 has no timeout(1): runs a command, killed after 60 s so a hung keychain dialog cannot block the step; returns
+# its status (143 when killed). The watchdog's output goes to /dev/null so its orphaned sleep holds no pipe of the step.
+run_limited() {
+	"$@" &
+	local pid=$!
+	(
+		sleep 60
+		kill "$pid" 2>/dev/null
+	) >/dev/null 2>&1 &
+	local w=$!
+	wait "$pid"
+	local rc=$?
+	kill "$w" 2>/dev/null || true
+	return "$rc"
+}
+# Prints what tells a key refusal from a locked keychain, without key material.
+key_access() {
+	echo "--- keychain settings (fails when the keychain is locked):"
+	show security show-keychain-info "$keychain"
 	echo "--- the private key's access control (application list and partition IDs; no key material):"
 	security dump-keychain -a "$keychain" 2>&1 | tail -n 80 || true
-	echo "FATAL: codesign refused to sign with $identity (see its output and the security log above): the build could not sign." >&2
+}
+
+[ "$chain_ok" = 1 ] || {
+	echo "FATAL: trustd cannot build a chain from the signing certificate to a trusted root under the basic policy (what codesign uses, no network); see the verify-cert -v chain above. If it stops at the leaf, the VM lacks WWDR G3 in /Library/Keychains/System.keychain" >&2
 	exit 1
-fi
+}
+
+# Two probes on a fresh copy of /usr/bin/true: the first needs the chain and the private key, no network; the second adds
+# the hardened runtime and the secure timestamp sign-darwin.ts uses. An unsigned copy still carries /usr/bin/true's Apple
+# signature, so the probe is inspected only after codesign signed it.
+probe="$work/probe"
+cp /usr/bin/true "$probe"
+echo "--- probe 1: chain + private key, --timestamp=none"
+run_limited codesign --force --sign "$sha" --keychain "$keychain" --timestamp=none "$probe" || {
+	echo "(exit $?)"
+	key_access
+	echo "FATAL: codesign refused to sign with $sha without a timestamp. With the chain warning above, trustd still built no chain; without it, the key lookup or the key use failed (locked keychain, ACL or partition refusal); exit 143 means a dialog hung it" >&2
+	exit 1
+}
+echo "--- probe 2: + hardened runtime and secure timestamp (timestamp.apple.com)"
+run_limited codesign --force --sign "$sha" --keychain "$keychain" --options runtime --timestamp "$probe" || {
+	echo "(exit $?)"
+	echo "FATAL: codesign signed without a timestamp but not with one: timestamp.apple.com is unreachable from the VM (exit 143: it hung)" >&2
+	exit 1
+}
 codesign --verify --strict "$probe" || { echo "FATAL: the probe was signed but does not verify" >&2; exit 1; }
-details="$(codesign -dvv "$probe" 2>&1)"
+details="$(codesign -dvvv "$probe" 2>&1)"
 grep -E '^(Authority|TeamIdentifier|Timestamp)=' <<<"$details" || true
 grep -qx "TeamIdentifier=$team" <<<"$details" || { echo "FATAL: the probe was signed, but not by team $team" >&2; exit 1; }
 echo "signing works: the probe is signed by team $team"
