@@ -2662,13 +2662,13 @@ export class MCPManager implements MCPManagerApi {
 	 */
 	#authRefreshHook(
 		config: MCPServerConfig,
-	): ((refusedHeaders: Readonly<Record<string, string>>) => Promise<Record<string, string> | null>) | undefined {
+	): ((refusedHeaders?: Readonly<Record<string, string>>) => Promise<Record<string, string> | null>) | undefined {
 		if (config.type !== "http" && config.type !== "sse") return undefined;
 		if (commandValues(config).length === 0 && !lookupMcpOAuthCredential(this.#authStorage, config)) return undefined;
-		return async refusedHeaders => {
+		return async (refusedHeaders = {}) => {
 			invalidateCommandValues(config);
 			const authorization = Object.entries(refusedHeaders).find(
-				([name]) => name.toLowerCase() === "authorization",
+				([header]) => header.toLowerCase() === "authorization",
 			)?.[1];
 			const rejectedAccess = /^Bearer\s+(.+)$/i.exec(authorization ?? "")?.[1];
 			const refreshed = await this.#resolveAuthConfig(config, { forceRefresh: true, rejectedAccess });
