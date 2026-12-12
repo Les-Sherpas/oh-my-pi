@@ -48,19 +48,23 @@ The repository is public, so GitHub's standard hosted runners cost nothing; the 
 `macos-15`): larger runners are billed even on a public repository.
 
 - **The fork's workflows** are `.github/workflows/fork-*.yml`: `fork-check.yml` (the gate) and `fork-release.yml` (see
-  "Release"). Actions are pinned by commit SHA.
+  "Release"). The repository's Actions settings require actions pinned by commit SHA and allow only GitHub-owned ones and
+  `oven-sh/setup-bun`.
 - **Upstream's workflows** (`ci.yml`, `nix.yml`, `bun-cache-warm.yml`, `stale.yml`, …) stay in the tree unchanged, for
   clean rebases, and are disabled on the repository (`disabled_manually`): `scripts/spare/disable-upstream-workflows.sh`
   disables every active workflow under `.github/workflows/` not named `fork-*`. A disabled workflow stays disabled across
   pushes, so only a workflow upstream adds needs it: `rebase-onto.sh` runs it after pushing `main` and prints it again
   after the `les-sherpas` force push. No file edit can neutralise them, since a push to `main` (upstream's mirror) runs
-  upstream's own files. A new upstream workflow triggered by that very push may run once, before it is disabled; it gets
-  no fork secret (all live in the `release` environment).
+  upstream's own files. A new upstream workflow triggered by that very push may run once, before it is disabled. It
+  cannot read the release secrets (environment `release`, see below), but it can read every organisation secret shared
+  with this repository: `ANTHROPIC_API_KEY` today, which no fork workflow uses. An organisation secret should therefore
+  exclude this public repository from its access.
 - **Pull requests from forks** run `fork-check.yml` only: it reads no secret and its token is read-only
   (`permissions: contents: read`). No workflow uses `pull_request_target`.
 - **Release secrets** live in the environment `release`, whose deployment policy admits only `v*-spare.*` tags and the
-  `les-sherpas` branch; `fork-release.yml` alone uses it, triggered by a tag push or a manual run, both of which need
-  write access. Each secret reaches only the step that needs it: `HOMEBREW_TAP_TOKEN` (fine-grained PAT,
+  `les-sherpas` branch; `fork-release.yml` alone uses it, triggered by a tag push (a tag ruleset lets only repository
+  admins create, move or delete `v*-spare.*` tags) or by a manual run, which needs write access. Each secret reaches only
+  the step that needs it: `HOMEBREW_TAP_TOKEN` (fine-grained PAT,
   `Les-Sherpas/homebrew-tap` only, contents read-write), `MACOS_SIGNING_P12` and `MACOS_SIGNING_P12_PASSWORD`,
   `APT_SIGNING_KEY`, `APT_AWS_ACCESS_KEY_ID`, `APT_AWS_SECRET_ACCESS_KEY`, `APT_CLOUDFRONT_DISTRIBUTION_ID`.
 - **Woodpecker** (`.woodpecker/`, repository 40 on ci.sherpas.com) built everything before. `check.yaml` still runs on
