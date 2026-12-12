@@ -37,6 +37,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	APP_NAME,
 	acquireFileLock,
 	type FileLockHandle,
 	getAgentDbPath,
@@ -68,6 +69,8 @@ const PREVIOUS_TEAM_OMP = "omp-previous-signing-team";
 const PREVIOUS_TEAM_OMP_TIMEOUT_MS = 30_000;
 /** `errSecItemNotFound`, as `security delete-generic-password` exits when there is no entry to delete. */
 const SECURITY_ITEM_NOT_FOUND = 44;
+/** `fcntl` command that flushes a file to the drive's media; macOS's `fsync` stops at the drive's volatile cache. */
+const F_FULLFSYNC = 51;
 
 /** A sealed `data` column and the per-row salt it was sealed with, both base64. */
 export interface SealedCredential {
@@ -120,6 +123,7 @@ let trusted: boolean | undefined;
 let teamRead = false;
 let team: string | null | undefined;
 let vaultKeyMigration: Promise<void> | undefined;
+const recordedVaultDbs = new Set<string>();
 
 /**
  * Whether this process may reach the OS vault without a password dialog nobody
@@ -187,13 +191,17 @@ function pendingKeyPath(): string {
 }
 
 /**
- * The entry is deleted only once the key it holds is known and saved to the pending key file ({@link pendingKeyPath}):
- * a pending key that opens every sealed credential ({@link sealedCredentialMismatch}), else the key the previous team's
- * omp ({@link PREVIOUS_TEAM_OMP}) reads from the entry when this build can open it only through a dialog. A pending key
- * that differs from the entry's is stale: it is set aside as `credential-key.migration.stale-<time>`, never stored. The
- * pending file is synced before the delete (`security` deletes any team's entry without a dialog); the key is stored
- * again by this build and the file removed once the vault returns it. `credential-key.team` then records the team
- * holding the entry, so later processes read one small file and stop.
+ * The entry is deleted only once the key it holds is known and saved to the pending key file ({@link pendingKeyPath}).
+ * When this build can open the entry only through a dialog, that key is the one the previous team's omp
+ * ({@link PREVIOUS_TEAM_OMP}) reads from it, which opens whatever the entry sealed; a pending key that differs from it is
+ * stale: set aside as `credential-key.migration.stale-<time>`, never stored. With no previous team's omp, or one that
+ * fails, a pending key is used only when it opens every sealed credential in every agent.db sharing the entry
+ * ({@link vaultSealedDbs}, {@link sealedCredentialMismatch}); otherwise (a row it cannot open, a database that cannot
+ * be read) it is refused once: set aside as `credential-key.migration.refused-<time>` and the entry kept, so later
+ * processes do not check it again. The pending file and its directory reach the disk before the delete (`security`
+ * deletes any team's entry without a dialog); the key is stored again by this build and the file removed once the vault
+ * returns it. `credential-key.team` then records the team holding the entry, so later processes read one small file
+ * and stop.
  */
 async function runVaultKeyMigration(): Promise<void> {
 	const ownTeam = processTeamId();
@@ -228,28 +236,40 @@ async function runVaultKeyMigration(): Promise<void> {
 			}
 			key = pendingKey;
 		} else {
-			const mismatch = pendingKey === null ? undefined : await sealedCredentialMismatch(pendingKey);
-			if (pendingKey !== null && mismatch === undefined) {
-				key = pendingKey;
-			} else if (hasPreviousOmp) {
+			let entryKey: string | undefined;
+			let readerError: unknown;
+			if (hasPreviousOmp) {
 				try {
-					key = await readPreviousTeamKey(previousOmp);
+					entryKey = await readPreviousTeamKey(previousOmp);
 				} catch (error) {
-					if (pendingKey === null) throw error;
-					throw new Error(
-						`${pending} ${mismatch}, and ${error instanceof Error ? error.message : String(error)}: the entry and the file are kept`,
-					);
+					readerError = error;
 				}
-				if (pendingKey !== null && pendingKey !== key) await setAsideStaleKey(pending);
-				if (pendingKey !== key) await writeKeyFile(pending, key, false);
-			} else if (pendingKey !== null) {
-				throw new Error(
-					`${pending} ${mismatch}, so it may not be the key the vault entry holds: the entry and the file are kept (run migrate-credential-key.sh import if it is)`,
-				);
-			} else {
+			}
+			if (entryKey !== undefined) {
+				if (pendingKey !== null && pendingKey !== entryKey) await setAsideStaleKey(pending);
+				if (pendingKey !== entryKey) await writeKeyFile(pending, entryKey, false);
+				key = entryKey;
+			} else if (pendingKey === null) {
+				if (hasPreviousOmp) throw readerError;
 				return;
+			} else {
+				const mismatch = await sealedCredentialMismatch(pendingKey, await vaultSealedDbs());
+				if (mismatch !== undefined) {
+					const aside = await setAsideKey(pending, "refused");
+					const reader = hasPreviousOmp
+						? `, and ${readerError instanceof Error ? readerError.message : String(readerError)}`
+						: "";
+					logger.warn(
+						`Kept the credential master key entry of another signing team: ${pending} ${mismatch}${reader}, so it may not be the key the entry holds. The file was moved to ${aside}; if it holds the entry's key, move it back and run migrate-credential-key.sh import`,
+					);
+					return;
+				}
+				key = pendingKey;
 			}
 		}
+		// The key's only copy once the entry is gone: its bytes and its name in the directory must survive a power loss.
+		await syncToDisk(pending);
+		await syncToDisk(root);
 		const deleted =
 			await $`/usr/bin/security delete-generic-password -s ${VAULT_ENTRY.service} -a ${VAULT_ENTRY.name}`
 				.quiet()
@@ -273,48 +293,165 @@ async function runVaultKeyMigration(): Promise<void> {
 
 /** Move a pending key file that is not the vault's key out of the way, keeping it: it may still open old rows. */
 async function setAsideStaleKey(file: string): Promise<void> {
-	const aside = `${file}.stale-${Date.now()}`;
-	await fs.rename(file, aside);
+	const aside = await setAsideKey(file, "stale");
 	logger.warn("Set aside a credential master key file that differs from the vault's key", { file: aside });
+}
+
+/** Rename `file` to `<file>.<reason>-<time>`; the new path. */
+async function setAsideKey(file: string, reason: "stale" | "refused"): Promise<string> {
+	const aside = `${file}.${reason}-${Date.now()}`;
+	await fs.rename(file, aside);
+	return aside;
+}
+
+/**
+ * Flush `file`, a file or a directory, to stable storage: `F_FULLFSYNC` on macOS, where `fsync` leaves the data in the
+ * drive's cache; `fsync` elsewhere, and where the file system refuses `F_FULLFSYNC`.
+ */
+async function syncToDisk(file: string): Promise<void> {
+	const handle = await fs.open(file, "r");
+	try {
+		if (process.platform === "darwin") {
+			const libSystem = dlopen("libSystem.B.dylib", {
+				fcntl: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+			});
+			try {
+				if (libSystem.symbols.fcntl(handle.fd, F_FULLFSYNC) === 0) return;
+			} finally {
+				libSystem.close();
+			}
+		}
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
+/**
+ * Every agent.db that may hold rows sealed under the vault entry's key, which every agent dir and profile on this
+ * machine shares: this process's; the default profile's and each named profile's under the base config root and under
+ * the XDG data home (`$XDG_DATA_HOME/omp` and `~/.local/share/omp`); and each one an omp loading the vault key recorded
+ * in `credential-key.dbs` ({@link recordVaultDb}), wherever `PI_CODING_AGENT_DIR` put it.
+ */
+export async function vaultSealedDbs(): Promise<string[]> {
+	const root = getBaseConfigRoot();
+	const dbs = new Set([getAgentDbPath(), path.join(root, "agent", "agent.db")]);
+	for (const name of await listDirectory(path.join(root, "profiles"))) {
+		dbs.add(path.join(root, "profiles", name, "agent", "agent.db"));
+	}
+	const dataHomes = new Set([path.join(os.homedir(), ".local", "share")]);
+	if (Bun.env.XDG_DATA_HOME) dataHomes.add(path.resolve(Bun.env.XDG_DATA_HOME));
+	for (const dataHome of dataHomes) {
+		const app = path.join(dataHome, APP_NAME);
+		dbs.add(path.join(app, "agent.db"));
+		for (const name of await listDirectory(path.join(app, "profiles"))) {
+			dbs.add(path.join(app, "profiles", name, "agent.db"));
+		}
+	}
+	for (const file of await readVaultDbRegistry()) dbs.add(file);
+	return [...dbs];
+}
+
+/** The entries of directory `dir`; none when it does not exist. */
+async function listDirectory(dir: string): Promise<string[]> {
+	try {
+		return await fs.readdir(dir);
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
+	}
+}
+
+/** `credential-key.dbs` in the base config root: the agent.db files omp loaded the vault key for, one path a line. */
+function vaultDbRegistryPath(): string {
+	return path.join(getBaseConfigRoot(), "credential-key.dbs");
+}
+
+async function readVaultDbRegistry(): Promise<string[]> {
+	try {
+		return (await Bun.file(vaultDbRegistryPath()).text()).split("\n").filter(line => path.isAbsolute(line));
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
+	}
+}
+
+/**
+ * Add `dbPath` to `credential-key.dbs` unless it is listed, so a takeover of the vault entry by another signing team
+ * ({@link runVaultKeyMigration}) checks it wherever it lives. macOS only: the entry changes team there alone.
+ */
+async function recordVaultDb(dbPath: string): Promise<void> {
+	if (process.platform !== "darwin" || !path.isAbsolute(dbPath) || dbPath.includes("\n")) return;
+	if (recordedVaultDbs.has(dbPath)) return;
+	recordedVaultDbs.add(dbPath);
+	try {
+		if ((await readVaultDbRegistry()).includes(dbPath)) return;
+		const registry = vaultDbRegistryPath();
+		await fs.mkdir(path.dirname(registry), { recursive: true, mode: 0o700 });
+		// One short O_APPEND write: concurrent recorders add whole lines, at worst one twice.
+		await fs.appendFile(registry, `${dbPath}\n`, { mode: 0o600 });
+	} catch (error) {
+		logger.warn("Could not record an agent.db sealed under the credential master key", {
+			dbPath,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
 }
 
 /**
  * Why `key` may not be the vault entry's key, or `undefined` when it opens every sealed credential, at least one, in
- * the agent.db files sharing the entry: this process's, the default profile's and every named profile's under the base
- * config root. One it cannot find (another `PI_CODING_AGENT_DIR`, an XDG profile) is not checked.
+ * `dbs`. A database that exists but cannot be read counts against the key: the takeover it guards cannot be undone.
  */
-async function sealedCredentialMismatch(key: string): Promise<string | undefined> {
+export async function sealedCredentialMismatch(key: string, dbs: Iterable<string>): Promise<string | undefined> {
 	const cipher = new CredentialCipher(Buffer.from(key, "base64"));
-	const root = getBaseConfigRoot();
-	const profiles = path.join(root, "profiles");
-	let profileNames: string[] = [];
-	try {
-		profileNames = await fs.readdir(profiles);
-	} catch (error) {
-		if (!isEnoent(error)) throw error;
-	}
-	const dbs = new Set([
-		getAgentDbPath(),
-		path.join(root, "agent", "agent.db"),
-		...profileNames.map(name => path.join(profiles, name, "agent", "agent.db")),
-	]);
 	let checked = 0;
 	for (const file of dbs) {
 		if (!(await Bun.file(file).exists())) continue;
-		using db = new Database(file, { readonly: true });
-		for (const table of ["auth_credentials", "user_secrets"]) {
-			const known = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== null;
-			if (!known) continue;
-			const rows = db.query(`SELECT data, salt FROM ${table} WHERE salt IS NOT NULL`).all() as SealedCredential[];
-			try {
-				for (const row of rows) cipher.open(row);
-			} catch {
-				return `does not open the sealed credentials in ${file}`;
-			}
-			checked += rows.length;
+		let rows: SealedCredential[];
+		try {
+			rows = await readSealedRows(file);
+		} catch (error) {
+			return `cannot be checked against ${file}, which cannot be read (${error instanceof Error ? error.message : String(error)})`;
 		}
+		try {
+			for (const row of rows) cipher.open(row);
+		} catch {
+			return `does not open the sealed credentials in ${file}`;
+		}
+		checked += rows.length;
 	}
 	return checked === 0 ? `cannot be checked: no agent.db holds a sealed credential` : undefined;
+}
+
+/**
+ * The sealed credentials and user secrets in the agent.db at `file`. Read-only first; a WAL database whose sidecar
+ * files a read-only connection cannot recreate fails with `SQLITE_CANTOPEN`, and is then opened read-write, never
+ * created (as `mnemopi/config.ts` probes its banks).
+ */
+async function readSealedRows(file: string): Promise<SealedCredential[]> {
+	try {
+		return querySealedRows(new Database(file, { readonly: true }));
+	} catch (error) {
+		if (!(error instanceof Error) || !("code" in error) || error.code !== "SQLITE_CANTOPEN") throw error;
+		logger.warn("Opening an agent.db read-write for the credential key check: a read-only open failed", {
+			file,
+			error: error.message,
+			wal: await Bun.file(`${file}-wal`).exists(),
+			shm: await Bun.file(`${file}-shm`).exists(),
+		});
+		return querySealedRows(new Database(file, { readwrite: true, create: false }));
+	}
+}
+
+function querySealedRows(opened: Database): SealedCredential[] {
+	using db = opened;
+	const rows: SealedCredential[] = [];
+	for (const table of ["auth_credentials", "user_secrets"]) {
+		const known = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== null;
+		if (!known) continue;
+		rows.push(...(db.query(`SELECT data, salt FROM ${table} WHERE salt IS NOT NULL`).all() as SealedCredential[]));
+	}
+	return rows;
 }
 
 /** The Team ID `credential-key.team` records; `null` when there is none. */
@@ -421,7 +558,7 @@ async function writeKeyFile(file: string, value: string, exclusive: boolean): Pr
 	try {
 		try {
 			await handle.writeFile(`${value}\n`);
-			// On disk before the caller relies on it: runVaultKeyMigration deletes the vault entry next.
+			// No partial key under the final name after a crash; runVaultKeyMigration flushes further before a delete.
 			await handle.sync();
 		} finally {
 			await handle.close();
@@ -474,12 +611,17 @@ export async function loadCredentialKeyFile(
  * generated and stored first. Memoized once found. `undefined` when the vault is
  * unavailable or, without `create`, holds no key, or when another process is
  * still creating it. Without a key file, test processes and
- * {@link vaultTrusted untrusted} builds get no cipher.
+ * {@link vaultTrusted untrusted} builds get no cipher. `dbPath` names the
+ * agent.db the key opens or seals; a vault key's is recorded for a later change
+ * of signing team ({@link recordVaultDb}).
  * @throws {Error} when the key file is unreadable or malformed.
  */
-export async function loadCredentialCipher(options: { create?: boolean } = {}): Promise<CredentialCipher | undefined> {
-	if (unlocked) return unlocked;
+export async function loadCredentialCipher(
+	options: { create?: boolean; dbPath?: string } = {},
+): Promise<CredentialCipher | undefined> {
 	const keyFile = credentialKeyFile();
+	if (!keyFile && options.dbPath && !TEST_PROCESS && vaultTrusted()) await recordVaultDb(options.dbPath);
+	if (unlocked) return unlocked;
 	if (keyFile) {
 		unlocked = await loadCredentialKeyFile(keyFile, options);
 		return unlocked;

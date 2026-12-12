@@ -200,15 +200,23 @@ dialog (`migrateVaultKey` in `packages/ai/src/auth/credential-cipher.ts`):
    `libexec/omp-previous-signing-team` (resource `previous-signing-team`: that release's tap asset, pinned by sha256).
 2. omp reads the item with Keychain dialogs turned off for its process. When only a dialog would open it, omp runs
    `omp-previous-signing-team auth key` (killed after 30 s), saves the key to `~/.omp/credential-key.migration` (0600,
-   synced to disk), deletes the item with `security`, stores the key again as itself, checks the vault returns it, then
-   removes the file. A key that `migrate-credential-key.sh export` saved there is used instead of running the old
-   build when it opens every sealed credential, at least one, in `~/.omp/agent/agent.db`, each profile's and the
-   running one's; with no old build to read the item, it is used only then. A saved key that differs from the key
-   the item holds is stale: it is moved to `credential-key.migration.stale-<time>`, never stored. While a saved key
-   waits there, omp never creates a new key.
-3. `~/.omp/credential-key.team` then records the team holding the item, and later processes stop at that file. A
+   flushed with its directory to the disk, `F_FULLFSYNC`), deletes the item with `security`, stores the key again as
+   itself, checks the vault returns it, then removes the file. A key already saved there that differs from the one the
+   old build reads is stale: it is moved to `credential-key.migration.stale-<time>`, never stored.
+3. With no old build beside it, or one that fails (a stock item it cannot read either), a key that
+   `migrate-credential-key.sh export` saved there is used only when it opens every sealed credential, at least one, in
+   every agent.db that shares the item: the running one's, `~/.omp/agent/agent.db` and each profile's, the XDG data
+   home's (`$XDG_DATA_HOME/omp`, `~/.local/share/omp`) and each profile's there, and every agent.db listed in
+   `~/.omp/credential-key.dbs`, where omp records each one it loads the item's key for (a `PI_CODING_AGENT_DIR`
+   elsewhere). An agent.db that cannot be read counts as one the key does not open. Otherwise the key is refused once:
+   moved to `credential-key.migration.refused-<time>`, the item kept, the reason logged (`Kept the credential master
+   key entry of another signing team`). While a key waits in `credential-key.migration`, omp never creates a new one.
+4. `~/.omp/credential-key.team` then records the team holding the item, and later processes stop at that file. A
    failure is logged (`Could not move the credential master key`, in `~/.omp/logs`) and retried by the next omp; the
    item is never deleted before the key it holds is known and saved.
+
+An omp up to `19.4.9-spare.5` records no agent.db: on a Mac upgrading without the tap, add the path of any agent.db
+outside the places listed in step 3 to `~/.omp/credential-key.dbs`, one per line, before the first start.
 
 The upgrade, in order:
 
