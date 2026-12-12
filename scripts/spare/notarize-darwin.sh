@@ -29,7 +29,16 @@ mkdir "$work/omp"
 cp "${binaries[@]}" "$work/omp/"
 ditto -c -k --keepParent "$work/omp" "$work/omp-darwin.zip"
 
-auth=(--apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID")
+# The app-specific password never goes on a command line: notarytool reads it at its own password prompt, here from
+# stdin (a CI step has no terminal), validates it with Apple and stores it as a profile in the throwaway signing keychain
+# import-signing-identity.sh made, which the workflow deletes at the end. Every later call names only the profile.
+keychain="$HOME/spare-signing.keychain-db"
+[ -f "$keychain" ] || { echo "FATAL: $keychain not found: run import-signing-identity.sh first" >&2; exit 1; }
+profile=spare-notary
+printf '%s\n' "$APPLE_APP_PASSWORD" |
+	xcrun notarytool store-credentials "$profile" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --keychain "$keychain" ||
+	{ echo "FATAL: notarytool could not store and validate the notary credentials of APPLE_ID for APPLE_TEAM_ID" >&2; exit 1; }
+auth=(--keychain-profile "$profile" --keychain "$keychain")
 echo "--- submitting $(cd "$work/omp" && echo *) to Apple's notary service"
 status=0
 xcrun notarytool submit "$work/omp-darwin.zip" "${auth[@]}" --wait --timeout 45m --output-format json >"$work/result.json" || status=$?

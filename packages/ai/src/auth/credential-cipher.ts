@@ -23,8 +23,15 @@
  * const sealed = cipher?.seal(JSON.stringify(credential));
  * const data = sealed && cipher?.open(sealed);
  * ```
+ *
+ * On macOS the vault entry opens without a dialog only to the signing team that
+ * stored it. A build of another team takes the entry over on its first vault
+ * access ({@link migrateVaultKey}), from the key `migrate-credential-key.sh
+ * export` saved or from the previous team's omp that the Homebrew formula
+ * installs beside it.
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
+import { Database } from "bun:sqlite";
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -32,12 +39,14 @@ import * as path from "node:path";
 import {
 	acquireFileLock,
 	type FileLockHandle,
+	getAgentDbPath,
 	getBaseConfigRoot,
 	isBunTestRuntime,
 	isEexist,
 	isEnoent,
 	logger,
 } from "@oh-my-pi/pi-utils";
+import { $ } from "bun";
 
 /** The master key's vault entry, shared by every agent dir and profile on this machine. */
 const VAULT_ENTRY = { service: "sh.omp.agent", name: "credential-key" } as const;
@@ -50,6 +59,15 @@ const HKDF_INFO = Buffer.from("omp credential v1");
 const TEST_PROCESS = isBunTestRuntime() || Bun.env.NODE_ENV === "test" || Bun.env.BUN_ENV === "test";
 /** `CS_OPS_TEAMID`: the running process's signing Team ID; fails with `ENOENT` when the signature has none. */
 const CS_OPS_TEAMID = 14;
+/**
+ * The omp of the team that signed earlier releases, installed by the Homebrew formula in `libexec` beside this build:
+ * the one program that reads that team's vault entry without a dialog ({@link migrateVaultKey}).
+ */
+const PREVIOUS_TEAM_OMP = "omp-previous-signing-team";
+/** How long the previous team's omp may take to print the key; a Keychain dialog nobody answers would block it for good. */
+const PREVIOUS_TEAM_OMP_TIMEOUT_MS = 30_000;
+/** `errSecItemNotFound`, as `security delete-generic-password` exits when there is no entry to delete. */
+const SECURITY_ITEM_NOT_FOUND = 44;
 
 /** A sealed `data` column and the per-row salt it was sealed with, both base64. */
 export interface SealedCredential {
@@ -99,6 +117,9 @@ export class CredentialCipher {
 
 let unlocked: CredentialCipher | undefined;
 let trusted: boolean | undefined;
+let teamRead = false;
+let team: string | null | undefined;
+let vaultKeyMigration: Promise<void> | undefined;
 
 /**
  * Whether this process may reach the OS vault without a password dialog nobody
@@ -110,11 +131,14 @@ let trusted: boolean | undefined;
  * bun. Off macOS, or when the signature cannot be inspected, the vault is used.
  */
 function vaultTrusted(): boolean {
-	trusted ??= process.platform !== "darwin" || teamSigned();
+	trusted ??= process.platform !== "darwin" || processTeamId() !== null;
 	return trusted;
 }
 
-function teamSigned(): boolean {
+/** This process's signing Team ID: `null` when its signature has none, `undefined` when it cannot be inspected. */
+function processTeamId(): string | null | undefined {
+	if (teamRead) return team;
+	teamRead = true;
 	try {
 		const libSystem = dlopen("libSystem.B.dylib", {
 			csops: { args: [FFIType.i32, FFIType.u32, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
@@ -122,13 +146,236 @@ function teamSigned(): boolean {
 		try {
 			// An 8-byte blob header, then the NUL-terminated 10-character Team ID.
 			const blob = new Uint8Array(64);
-			return libSystem.symbols.csops(process.pid, CS_OPS_TEAMID, ptr(blob), blob.byteLength) === 0;
+			if (libSystem.symbols.csops(process.pid, CS_OPS_TEAMID, ptr(blob), blob.byteLength) !== 0) {
+				team = null;
+			} else {
+				const end = blob.indexOf(0, 8);
+				team = Buffer.from(blob.subarray(8, end === -1 ? blob.length : end)).toString("latin1");
+			}
 		} finally {
 			libSystem.close();
 		}
 	} catch {
-		return true;
+		team = undefined;
 	}
+	return team;
+}
+
+/**
+ * Hand this build the vault entry a build of another signing team stored, once per machine and without a dialog.
+ * macOS opens `sh.omp.agent` silently only to the team that stored it, so the first release signed by a new team would
+ * ask for the login password, and an omp nobody watches (run by Overlord, on a server) would read every sealed login as
+ * absent. Awaited before this process's first vault access, on macOS only; a failure is logged and leaves the vault as
+ * it was, to be retried by the next process.
+ */
+function migrateVaultKey(): Promise<void> {
+	if (process.platform !== "darwin") return Promise.resolve();
+	vaultKeyMigration ??= runVaultKeyMigration().catch(error => {
+		logger.warn("Could not move the credential master key to this build's signing team", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	});
+	return vaultKeyMigration;
+}
+
+/**
+ * Where a key waiting to be stored in the vault is kept: `credential-key.migration` in the base config root, written by
+ * `migrate-credential-key.sh export`, or by {@link runVaultKeyMigration} before it deletes the entry.
+ */
+function pendingKeyPath(): string {
+	return path.join(getBaseConfigRoot(), "credential-key.migration");
+}
+
+/**
+ * The entry is deleted only once the key it holds is known and saved to the pending key file ({@link pendingKeyPath}):
+ * a pending key that opens every sealed credential ({@link sealedCredentialMismatch}), else the key the previous team's
+ * omp ({@link PREVIOUS_TEAM_OMP}) reads from the entry when this build can open it only through a dialog. A pending key
+ * that differs from the entry's is stale: it is set aside as `credential-key.migration.stale-<time>`, never stored. The
+ * pending file is synced before the delete (`security` deletes any team's entry without a dialog); the key is stored
+ * again by this build and the file removed once the vault returns it. `credential-key.team` then records the team
+ * holding the entry, so later processes read one small file and stop.
+ */
+async function runVaultKeyMigration(): Promise<void> {
+	const ownTeam = processTeamId();
+	if (!ownTeam) return;
+	const root = getBaseConfigRoot();
+	const pending = pendingKeyPath();
+	const marker = path.join(root, "credential-key.team");
+	const previousOmp = path.join(path.dirname(await fs.realpath(process.execPath)), "..", "libexec", PREVIOUS_TEAM_OMP);
+	const hasPreviousOmp = await Bun.file(previousOmp).exists();
+	if ((await readKeyFile(pending)) === null && (!hasPreviousOmp || (await readTeamMarker(marker)) === ownTeam)) return;
+	await fs.mkdir(root, { recursive: true, mode: 0o700 });
+	// The lock vault key creation takes, held up to 60 s: the holder may be waiting on the previous team's omp.
+	const lock = await acquireFileLock(path.join(root, "credential-key"), { retries: 600, retryDelayMs: 100 });
+	try {
+		const pendingKey = await readKeyFile(pending);
+		if (pendingKey !== null && !isMasterKey(pendingKey)) {
+			throw new Error(`${pending} does not hold a ${KEY_BYTES}-byte base64 master key: restore it, or delete it`);
+		}
+		if (pendingKey === null && (await readTeamMarker(marker)) === ownTeam) return;
+		const entry = await probeVaultEntry();
+		let key: string;
+		if (entry.state === "held") {
+			if (pendingKey !== null && pendingKey !== entry.key) await setAsideStaleKey(pending);
+			else await fs.rm(pending, { force: true });
+			await Bun.write(marker, `${ownTeam}\n`);
+			return;
+		}
+		if (entry.state === "absent") {
+			if (pendingKey === null) {
+				await Bun.write(marker, `${ownTeam}\n`);
+				return;
+			}
+			key = pendingKey;
+		} else {
+			const mismatch = pendingKey === null ? undefined : await sealedCredentialMismatch(pendingKey);
+			if (pendingKey !== null && mismatch === undefined) {
+				key = pendingKey;
+			} else if (hasPreviousOmp) {
+				try {
+					key = await readPreviousTeamKey(previousOmp);
+				} catch (error) {
+					if (pendingKey === null) throw error;
+					throw new Error(
+						`${pending} ${mismatch}, and ${error instanceof Error ? error.message : String(error)}: the entry and the file are kept`,
+					);
+				}
+				if (pendingKey !== null && pendingKey !== key) await setAsideStaleKey(pending);
+				if (pendingKey !== key) await writeKeyFile(pending, key, false);
+			} else if (pendingKey !== null) {
+				throw new Error(
+					`${pending} ${mismatch}, so it may not be the key the vault entry holds: the entry and the file are kept (run migrate-credential-key.sh import if it is)`,
+				);
+			} else {
+				return;
+			}
+		}
+		const deleted =
+			await $`/usr/bin/security delete-generic-password -s ${VAULT_ENTRY.service} -a ${VAULT_ENTRY.name}`
+				.quiet()
+				.nothrow();
+		if (deleted.exitCode !== 0 && deleted.exitCode !== SECURITY_ITEM_NOT_FOUND) {
+			throw new Error(
+				`security delete-generic-password exited ${deleted.exitCode} (${deleted.stderr.toString().trim()}); ${pending} keeps the key`,
+			);
+		}
+		await Bun.secrets.set({ ...VAULT_ENTRY, value: key });
+		if ((await Bun.secrets.get(VAULT_ENTRY)) !== key) {
+			throw new Error(`the vault does not return the key just stored; ${pending} keeps it`);
+		}
+		await fs.rm(pending, { force: true });
+		await Bun.write(marker, `${ownTeam}\n`);
+		logger.info("Moved the credential master key to this build's signing team", { team: ownTeam });
+	} finally {
+		lock.release();
+	}
+}
+
+/** Move a pending key file that is not the vault's key out of the way, keeping it: it may still open old rows. */
+async function setAsideStaleKey(file: string): Promise<void> {
+	const aside = `${file}.stale-${Date.now()}`;
+	await fs.rename(file, aside);
+	logger.warn("Set aside a credential master key file that differs from the vault's key", { file: aside });
+}
+
+/**
+ * Why `key` may not be the vault entry's key, or `undefined` when it opens every sealed credential, at least one, in
+ * the agent.db files sharing the entry: this process's, the default profile's and every named profile's under the base
+ * config root. One it cannot find (another `PI_CODING_AGENT_DIR`, an XDG profile) is not checked.
+ */
+async function sealedCredentialMismatch(key: string): Promise<string | undefined> {
+	const cipher = new CredentialCipher(Buffer.from(key, "base64"));
+	const root = getBaseConfigRoot();
+	const profiles = path.join(root, "profiles");
+	let profileNames: string[] = [];
+	try {
+		profileNames = await fs.readdir(profiles);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	const dbs = new Set([
+		getAgentDbPath(),
+		path.join(root, "agent", "agent.db"),
+		...profileNames.map(name => path.join(profiles, name, "agent", "agent.db")),
+	]);
+	let checked = 0;
+	for (const file of dbs) {
+		if (!(await Bun.file(file).exists())) continue;
+		using db = new Database(file, { readonly: true });
+		for (const table of ["auth_credentials", "user_secrets"]) {
+			const known = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== null;
+			if (!known) continue;
+			const rows = db.query(`SELECT data, salt FROM ${table} WHERE salt IS NOT NULL`).all() as SealedCredential[];
+			try {
+				for (const row of rows) cipher.open(row);
+			} catch {
+				return `does not open the sealed credentials in ${file}`;
+			}
+			checked += rows.length;
+		}
+	}
+	return checked === 0 ? `cannot be checked: no agent.db holds a sealed credential` : undefined;
+}
+
+/** The Team ID `credential-key.team` records; `null` when there is none. */
+async function readTeamMarker(file: string): Promise<string | null> {
+	try {
+		return (await Bun.file(file).text()).trim();
+	} catch (error) {
+		if (isEnoent(error)) return null;
+		throw error;
+	}
+}
+
+/**
+ * The vault entry as this build reads it with Keychain dialogs turned off for the process
+ * (`SecKeychainSetUserInteractionAllowed`): `"dialog"` when only a dialog would open it (another team's entry, or a
+ * locked keychain). Bun.secrets rejects a refused read rather than returning `null`, so `"absent"` means no entry.
+ */
+async function probeVaultEntry(): Promise<{ state: "held"; key: string } | { state: "absent" | "dialog" }> {
+	const security = dlopen("/System/Library/Frameworks/Security.framework/Security", {
+		SecKeychainSetUserInteractionAllowed: { args: [FFIType.u8], returns: FFIType.i32 },
+	});
+	try {
+		const status = security.symbols.SecKeychainSetUserInteractionAllowed(0);
+		if (status !== 0) throw new Error(`SecKeychainSetUserInteractionAllowed(false) failed with OSStatus ${status}`);
+		try {
+			const key = await Bun.secrets.get(VAULT_ENTRY);
+			return key === null ? { state: "absent" } : { state: "held", key };
+		} catch {
+			return { state: "dialog" };
+		} finally {
+			security.symbols.SecKeychainSetUserInteractionAllowed(1);
+		}
+	} finally {
+		security.close();
+	}
+}
+
+/** The master key the previous team's omp at `file` prints (`omp auth key`), reading the entry that team stored. */
+async function readPreviousTeamKey(file: string): Promise<string> {
+	const child = Bun.spawn([file, "auth", "key"], {
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+		timeout: PREVIOUS_TEAM_OMP_TIMEOUT_MS,
+		killSignal: "SIGKILL",
+	});
+	const [stdout, stderr, code] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	const key = stdout.trim();
+	if (code === 0 && isMasterKey(key)) return key;
+	const reason = child.signalCode ? `killed by ${child.signalCode}` : `exit ${code}`;
+	throw new Error(`${file} auth key printed no master key (${reason}): ${stderr.trim().split("\n").at(-1) ?? ""}`);
+}
+
+/** Whether `value` is a master key as the vault and key files hold it: 32 bytes, base64. */
+function isMasterKey(value: string): boolean {
+	const key = Buffer.from(value, "base64");
+	return key.length === KEY_BYTES && key.toString("base64") === value;
 }
 
 /**
@@ -170,8 +417,15 @@ async function readKeyFile(file: string): Promise<string | null> {
 async function writeKeyFile(file: string, value: string, exclusive: boolean): Promise<void> {
 	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
 	const temporary = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-	await fs.writeFile(temporary, `${value}\n`, { mode: 0o600, flag: "wx" });
+	const handle = await fs.open(temporary, "wx", 0o600);
 	try {
+		try {
+			await handle.writeFile(`${value}\n`);
+			// On disk before the caller relies on it: runVaultKeyMigration deletes the vault entry next.
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
 		if (exclusive) await fs.link(temporary, file);
 		else await fs.rename(temporary, file);
 	} finally {
@@ -200,8 +454,7 @@ export async function loadCredentialKeyFile(
 		stored = await readKeyFile(file);
 	}
 	if (stored === null) return undefined;
-	const key = Buffer.from(stored, "base64");
-	if (key.length !== KEY_BYTES || key.toString("base64") !== stored) {
+	if (!isMasterKey(stored)) {
 		throw new Error(
 			`The credential master key file ${file} (OMP_CREDENTIAL_KEY_FILE) does not hold a ${KEY_BYTES}-byte base64 key: restore it, or delete it to start a new key (credentials sealed under the old one then need a new login)`,
 		);
@@ -212,7 +465,7 @@ export async function loadCredentialKeyFile(
 			`The credential master key file ${file} (OMP_CREDENTIAL_KEY_FILE) is readable by other users (mode ${(mode & 0o777).toString(8)}): run chmod 600 on it`,
 		);
 	}
-	return new CredentialCipher(key);
+	return new CredentialCipher(Buffer.from(stored, "base64"));
 }
 
 /**
@@ -232,6 +485,7 @@ export async function loadCredentialCipher(options: { create?: boolean } = {}): 
 		return unlocked;
 	}
 	if (TEST_PROCESS || !vaultTrusted()) return undefined;
+	await migrateVaultKey();
 	try {
 		let stored = await Bun.secrets.get(VAULT_ENTRY);
 		if (stored === null && options.create && (await vaultWritable())) stored = await createVaultKey();
@@ -275,6 +529,11 @@ async function createVaultKey(): Promise<string | null> {
 		return null;
 	}
 	try {
+		// A migration that failed after deleting the entry left its key there: a fresh key would bury it.
+		if (process.platform === "darwin" && (await readKeyFile(pendingKeyPath())) !== null) {
+			logger.warn("A credential master key waits in credential-key.migration; not creating a new one");
+			return null;
+		}
 		const stored = await Bun.secrets.get(VAULT_ENTRY);
 		if (stored !== null) return stored;
 		await Bun.secrets.set({ ...VAULT_ENTRY, value: randomBytes(KEY_BYTES).toString("base64") });
@@ -299,6 +558,7 @@ export async function credentialVaultAvailable(): Promise<boolean> {
 		Boolean(env.SSH_CONNECTION || env.SSH_TTY || env.SSH_CLIENT || env.CI) ||
 		(process.platform === "linux" && !env.DISPLAY && !env.WAYLAND_DISPLAY);
 	if (TEST_PROCESS || headless || !vaultTrusted()) return false;
+	await migrateVaultKey();
 	try {
 		await Bun.secrets.get(VAULT_ENTRY);
 		return true;
@@ -318,6 +578,7 @@ export async function readCredentialMasterKey(): Promise<string | null> {
 	if (TEST_PROCESS) throw new Error("The OS credential vault is off limits to tests");
 	const keyFile = credentialKeyFile();
 	if (keyFile) return readKeyFile(keyFile);
+	await migrateVaultKey();
 	return Bun.secrets.get(VAULT_ENTRY);
 }
 
@@ -332,8 +593,12 @@ export async function storeCredentialMasterKey(masterKey: Uint8Array): Promise<C
 	const cipher = new CredentialCipher(masterKey);
 	const value = Buffer.from(masterKey).toString("base64");
 	const keyFile = credentialKeyFile();
-	if (keyFile) await writeKeyFile(keyFile, value, false);
-	else await Bun.secrets.set({ ...VAULT_ENTRY, value });
+	if (keyFile) {
+		await writeKeyFile(keyFile, value, false);
+	} else {
+		await migrateVaultKey();
+		await Bun.secrets.set({ ...VAULT_ENTRY, value });
+	}
 	unlocked = cipher;
 	return cipher;
 }
