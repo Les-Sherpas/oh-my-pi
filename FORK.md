@@ -2,9 +2,9 @@
 
 A fork of [can1357/oh-my-pi](https://github.com/can1357/oh-my-pi) carrying the patches Overlord needs from omp before
 (or instead of) upstreaming them. It is public and a GitHub fork of upstream. The `(#N)` in the subjects of commits up to
-d71d1a2f14 refer to pull requests of the private repository it replaced, `Les-Sherpas/oh-my-pi-archive`. omp is MIT
-licensed; `LICENSE` and its copyright lines stay as upstream wrote them, and every fork build names the fork
-(`homepage`, `desc`) in its formula.
+d71d1a2f14 name pull requests of the private repository it replaced, since deleted: they are not this repository's pull
+requests of the same number. omp is MIT licensed; `LICENSE` and its copyright lines stay as upstream wrote them, and
+every fork build names the fork (`homepage`, `desc`) in its formula.
 
 ## Branches, versions, tags
 
