@@ -9,6 +9,11 @@ import { getMCPConfigPath, isRecord, removeWithRetries } from "@oh-my-pi/pi-util
 import { type FakeMcpServer, startFakeMcpServer } from "./helpers/fake-mcp-http";
 
 const FIXTURE = path.join(import.meta.dir, "fixtures", "mcp-rpc-agent.ts");
+/**
+ * Each test boots a real omp RPC process (SDK imports and a session) before its first command: ~1s idle,
+ * past 10s on a loaded machine, so bun's 5s default cannot hold it.
+ */
+const RPC_TEST_TIMEOUT_MS = 60_000;
 
 type Frame = Record<string, unknown>;
 
@@ -85,70 +90,78 @@ describe("RPC MCP commands over the wire", () => {
 		return rpc;
 	}
 
-	test("mcp_test answers one typed result per server: open with its tools, needs_login on a 401", async () => {
-		const open = startFakeMcpServer({ tools: ["read", "write"] });
-		const locked = startFakeMcpServer({
-			refuse: { challenge: 'Bearer realm="fake"', body: { error: "unauthorized" } },
-		});
-		servers.push(open, locked);
-		const { send, until } = await setup({
-			good: { type: "http", url: open.url, timeout: 5_000 },
-			locked: { type: "http", url: locked.url, timeout: 5_000 },
-		});
+	test(
+		"mcp_test answers one typed result per server: open with its tools, needs_login on a 401",
+		async () => {
+			const open = startFakeMcpServer({ tools: ["read", "write"] });
+			const locked = startFakeMcpServer({
+				refuse: { challenge: 'Bearer realm="fake"', body: { error: "unauthorized" } },
+			});
+			servers.push(open, locked);
+			const { send, until } = await setup({
+				good: { type: "http", url: open.url, timeout: 5_000 },
+				locked: { type: "http", url: locked.url, timeout: 5_000 },
+			});
 
-		send({ id: "t1", type: "mcp_test", names: ["good", "locked", "missing"] });
-		const response = await until(frame => frame.type === "response" && frame.id === "t1");
+			send({ id: "t1", type: "mcp_test", names: ["good", "locked", "missing"] });
+			const response = await until(frame => frame.type === "response" && frame.id === "t1");
 
-		expect(response).toMatchObject({ command: "mcp_test", success: true });
-		expect(response.data).toEqual({
-			servers: [
-				{ name: "good", state: "open", tools: 2 },
-				{
-					name: "locked",
-					state: "needs_login",
-					reason: { code: "auth_required", message: expect.any(String) },
+			expect(response).toMatchObject({ command: "mcp_test", success: true });
+			expect(response.data).toEqual({
+				servers: [
+					{ name: "good", state: "open", tools: 2 },
+					{
+						name: "locked",
+						state: "needs_login",
+						reason: { code: "auth_required", message: expect.any(String) },
+					},
+					{ name: "missing", state: "failed", reason: { code: "not_found", message: expect.any(String) } },
+				],
+			});
+		},
+		RPC_TEST_TIMEOUT_MS,
+	);
+
+	test(
+		"mcp_reauth answers started with the authorization URL, and the completed frame follows the response",
+		async () => {
+			const tokens = { access_token: "fresh-access", refresh_token: "fresh-refresh", expires_in: 3600 };
+			const refusal = { challenge: 'Bearer realm="fake"', body: {} as object };
+			const refusing = startFakeMcpServer({ refuse: refusal }, { "/token": tokens });
+			servers.push(refusing);
+			// The refusal names this same server's OAuth endpoints.
+			refusal.body = { authorization_url: `${refusing.origin}/authorize`, token_url: `${refusing.origin}/token` };
+			const { send, until, frames } = await setup({
+				locked: {
+					type: "http",
+					url: refusing.url,
+					timeout: 5_000,
+					oauth: { clientId: "public-client", callbackPort: 38481 },
 				},
-				{ name: "missing", state: "failed", reason: { code: "not_found", message: expect.any(String) } },
-			],
-		});
-	});
+				local: { type: "stdio", command: "local-server" },
+			});
 
-	test("mcp_reauth answers started with the authorization URL, and the completed frame follows the response", async () => {
-		const tokens = { access_token: "fresh-access", refresh_token: "fresh-refresh", expires_in: 3600 };
-		const refusal = { challenge: 'Bearer realm="fake"', body: {} as object };
-		const refusing = startFakeMcpServer({ refuse: refusal }, { "/token": tokens });
-		servers.push(refusing);
-		// The refusal names this same server's OAuth endpoints.
-		refusal.body = { authorization_url: `${refusing.origin}/authorize`, token_url: `${refusing.origin}/token` };
-		const { send, until, frames } = await setup({
-			locked: {
-				type: "http",
-				url: refusing.url,
-				timeout: 5_000,
-				oauth: { clientId: "public-client", callbackPort: 38481 },
-			},
-			local: { type: "stdio", command: "local-server" },
-		});
+			send({ id: "r0", type: "mcp_reauth", name: "local", openBrowser: false });
+			const refused = await until(frame => frame.type === "response" && frame.id === "r0");
+			expect(refused.data).toMatchObject({ name: "local", state: "failed", reason: { code: "stdio_unsupported" } });
 
-		send({ id: "r0", type: "mcp_reauth", name: "local", openBrowser: false });
-		const refused = await until(frame => frame.type === "response" && frame.id === "r0");
-		expect(refused.data).toMatchObject({ name: "local", state: "failed", reason: { code: "stdio_unsupported" } });
+			send({ id: "r1", type: "mcp_reauth", name: "locked", openBrowser: false });
+			const response = await until(frame => frame.type === "response" && frame.id === "r1");
+			const start = response.data as { state: string; authorizationUrl: string };
+			expect(start.state).toBe("started");
+			const authorizeUrl = new URL(start.authorizationUrl);
+			expect(authorizeUrl.origin + authorizeUrl.pathname).toBe(`${refusing.origin}/authorize`);
 
-		send({ id: "r1", type: "mcp_reauth", name: "locked", openBrowser: false });
-		const response = await until(frame => frame.type === "response" && frame.id === "r1");
-		const start = response.data as { state: string; authorizationUrl: string };
-		expect(start.state).toBe("started");
-		const authorizeUrl = new URL(start.authorizationUrl);
-		expect(authorizeUrl.origin + authorizeUrl.pathname).toBe(`${refusing.origin}/authorize`);
+			const callback = new URL(authorizeUrl.searchParams.get("redirect_uri")!);
+			callback.searchParams.set("code", "the-code");
+			callback.searchParams.set("state", authorizeUrl.searchParams.get("state")!);
+			await fetch(callback);
+			const result = await until(frame => frame.type === "mcp_reauth_result");
 
-		const callback = new URL(authorizeUrl.searchParams.get("redirect_uri")!);
-		callback.searchParams.set("code", "the-code");
-		callback.searchParams.set("state", authorizeUrl.searchParams.get("state")!);
-		await fetch(callback);
-		const result = await until(frame => frame.type === "mcp_reauth_result");
-
-		expect(result).toEqual({ type: "mcp_reauth_result", name: "locked", state: "completed" });
-		expect(frames.indexOf(result)).toBeGreaterThan(frames.indexOf(response));
-		expect(frames.filter(frame => frame.type === "mcp_reauth_result")).toHaveLength(1);
-	});
+			expect(result).toEqual({ type: "mcp_reauth_result", name: "locked", state: "completed" });
+			expect(frames.indexOf(result)).toBeGreaterThan(frames.indexOf(response));
+			expect(frames.filter(frame => frame.type === "mcp_reauth_result")).toHaveLength(1);
+		},
+		RPC_TEST_TIMEOUT_MS,
+	);
 });
