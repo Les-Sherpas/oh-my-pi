@@ -29,7 +29,8 @@ security set-keychain-settings -lut 21600 "$keychain"
 security unlock-keychain -p "$keychain_password" "$keychain"
 security import "$work/wwdr.cer" -k "$keychain" >/dev/null
 (umask 077 && printf '%s' "$MACOS_SIGNING_P12" | base64 --decode >"$work/identity.p12")
-security import "$work/identity.p12" -k "$keychain" -P "$MACOS_SIGNING_P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+# Prints what the .p12 held ("1 identity imported" with its key, "1 certificate imported" without one); no secret.
+security import "$work/identity.p12" -k "$keychain" -P "$MACOS_SIGNING_P12_PASSWORD" -T /usr/bin/codesign
 # Lets codesign use the key without a GUI prompt nobody can answer in the VM.
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
 existing=()
@@ -38,5 +39,34 @@ while IFS= read -r line; do
 	existing+=("${line//\"/}")
 done < <(security list-keychains -d user)
 security list-keychains -d user -s "$keychain" ${existing[@]+"${existing[@]}"}
-security find-identity -v -p codesigning "$keychain"
+
+# Diagnosis for a codesigning identity that does not validate; prints certificates and item classes, never key material.
+echo "--- codesigning identities in the keychain, valid or not, with the reason an invalid one is refused:"
+security find-identity -p codesigning "$keychain" || true
+echo "--- keychain items by class (0x80001000 certificate, 0x00000010 private key, 0x0000000F public key):"
+security dump-keychain "$keychain" | awk '/^class:/ { print $2 }' | sort | uniq -c || true
+echo "--- certificates in the keychain:"
+security find-certificate -a -p "$keychain" >"$work/certificates.pem"
+awk -v dir="$work" '/-----BEGIN CERTIFICATE-----/ { n++ } n { print > (dir "/certificate-" n ".pem") }' "$work/certificates.pem"
+for certificate in "$work"/certificate-*.pem; do
+	openssl x509 -in "$certificate" -noout -subject -issuer -dates -fingerprint -sha256 || true
+	issuer="$(openssl x509 -in "$certificate" -noout -issuer || true)"
+	case "$issuer" in
+	*"Developer Relations"*)
+		echo "trust evaluation (codeSign policy, intermediates from this keychain):"
+		security verify-cert -c "$certificate" -p codeSign -k "$keychain" 2>&1 || true
+		;;
+	esac
+	echo
+done
+
+valid="$(security find-identity -v -p codesigning "$keychain")"
+echo "--- valid codesigning identities:"
+echo "$valid"
+if ! grep -Eq '^ *[0-9]+\) [0-9A-F]{40} ' <<<"$valid"; then
+	echo "FATAL: no valid codesigning identity in $keychain after importing macos_signing_p12: build-release.ts could not sign." >&2
+	echo "See the diagnosis above: no private key means the .p12 holds the certificate alone (re-export the identity with its key);" >&2
+	echo "CSSMERR_TP_NOT_TRUSTED names a missing intermediate; CSSMERR_TP_CERT_EXPIRED or REVOKED a certificate to renew." >&2
+	exit 1
+fi
 completed=1
