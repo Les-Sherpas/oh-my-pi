@@ -231,6 +231,8 @@ export async function refreshStoredManagedMcpOAuthCredential(
 		recoverServerUrlFromCredentialId?: boolean;
 		auth?: MCPAuthConfig;
 		forceRefresh?: boolean;
+		/** The access token a 401/403 refused: a stored token that differs from it is adopted, not refreshed again. */
+		rejectedAccess?: string;
 		keepCredentialOnRefreshFailure?: boolean;
 		onRefreshFailure?: (error: unknown) => void;
 	} = {},
@@ -253,6 +255,7 @@ export async function refreshStoredManagedMcpOAuthCredential(
 		observedCredential,
 		credentialFromRow: credential => credential,
 		forceRefresh: opts.forceRefresh,
+		rejectedAccess: opts.rejectedAccess,
 		refreshSkewMs: 5 * 60_000,
 		canRefresh: current => mcpOAuthRefreshBlocker(current, opts.auth) === undefined,
 		refresh: (current, signal) =>

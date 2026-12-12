@@ -141,6 +141,10 @@ export class FakePeer implements McpPeer {
 	listenGate: Promise<void> | undefined;
 	/** `listen` calls waiting at {@link listenGate}. */
 	pendingListens = 0;
+	/** Every `listen` fails with this, as a server refusing the subscription does. */
+	listenError: MCPTransportError | undefined;
+	/** `listen` calls made, failed ones included. */
+	listenAttempts = 0;
 	/** `listen` calls the endpoint aborted before their acknowledgement. */
 	abortedListens = 0;
 	/** Holds back the process's exit after `close` until it resolves. */
@@ -194,7 +198,9 @@ export class FakePeer implements McpPeer {
 		sink: (method: string, params: Record<string, unknown>) => void,
 		signal?: AbortSignal,
 	): Promise<McpPeerSubscription> {
+		this.listenAttempts++;
 		if (this.gone) throw upstreamClosed();
+		if (this.listenError) throw this.listenError;
 		this.pendingListens++;
 		try {
 			await gated(filter.resourceSubscriptions ? this.listenGate : undefined, signal, () => this.abortedListens++);
@@ -250,6 +256,8 @@ export class ScriptedUpstreams implements McpUpstreams {
 	probeAborts = 0;
 	/** Given to every peer started from here on. */
 	listenGate: Promise<void> | undefined;
+	/** Given to every peer started from here on. */
+	listenError: MCPTransportError | undefined;
 	closeGate: Promise<void> | undefined;
 	probeResult: McpProbeResult = { era: "modern" };
 	/** What the endpoint handed the latest start. */
@@ -293,6 +301,7 @@ export class ScriptedUpstreams implements McpUpstreams {
 			this.#answer(method, params, options),
 		);
 		peer.listenGate = this.listenGate;
+		peer.listenError = this.listenError;
 		peer.closeGate = this.closeGate;
 		this.peers.push(peer);
 		return peer;
