@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CredentialCipher, sealedCredentialMismatch, vaultSealedDbs } from "@oh-my-pi/pi-ai/auth/credential-cipher";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { APP_NAME, getConfigDirName, TempDir } from "@oh-my-pi/pi-utils";
 
 const keyA = Buffer.alloc(32, 1).toString("base64");
 const keyB = Buffer.alloc(32, 2).toString("base64");
@@ -38,11 +38,11 @@ describe("credential key takeover check", () => {
 	});
 
 	it("lists the agent.db of every profile, XDG data home and recorded agent dir", async () => {
-		const root = path.join(home.path(), ".omp");
+		const root = path.join(home.path(), getConfigDirName());
 		fs.mkdirSync(path.join(root, "profiles", "work"), { recursive: true });
-		fs.mkdirSync(path.join(home.path(), ".local", "share", "omp", "profiles", "xdg-work"), { recursive: true });
+		fs.mkdirSync(path.join(home.path(), ".local", "share", APP_NAME, "profiles", "xdg-work"), { recursive: true });
 		const xdg = path.join(home.path(), "xdg-data");
-		fs.mkdirSync(path.join(xdg, "omp", "profiles", "other"), { recursive: true });
+		fs.mkdirSync(path.join(xdg, APP_NAME, "profiles", "other"), { recursive: true });
 		Bun.env.XDG_DATA_HOME = xdg;
 		const custom = path.join(home.path(), "custom-agent", "agent.db");
 		fs.writeFileSync(path.join(root, "credential-key.dbs"), `${custom}\nnot/absolute\n`);
@@ -53,10 +53,10 @@ describe("credential key takeover check", () => {
 			expect.arrayContaining([
 				path.join(root, "agent", "agent.db"),
 				path.join(root, "profiles", "work", "agent", "agent.db"),
-				path.join(home.path(), ".local", "share", "omp", "agent.db"),
-				path.join(home.path(), ".local", "share", "omp", "profiles", "xdg-work", "agent.db"),
-				path.join(xdg, "omp", "agent.db"),
-				path.join(xdg, "omp", "profiles", "other", "agent.db"),
+				path.join(home.path(), ".local", "share", APP_NAME, "agent.db"),
+				path.join(home.path(), ".local", "share", APP_NAME, "profiles", "xdg-work", "agent.db"),
+				path.join(xdg, APP_NAME, "agent.db"),
+				path.join(xdg, APP_NAME, "profiles", "other", "agent.db"),
 				custom,
 			]),
 		);
@@ -64,7 +64,7 @@ describe("credential key takeover check", () => {
 	});
 
 	it("refuses a key that opens one agent.db but not another one sharing the entry", async () => {
-		const own = path.join(home.path(), ".omp", "agent", "agent.db");
+		const own = path.join(home.path(), getConfigDirName(), "agent", "agent.db");
 		const custom = path.join(home.path(), "custom-agent", "agent.db");
 		sealedDb(own, keyA);
 		sealedDb(custom, keyB, "user_secrets");
@@ -76,8 +76,8 @@ describe("credential key takeover check", () => {
 	});
 
 	it("refuses, without throwing, when an agent.db cannot be read or none holds a sealed row", async () => {
-		const own = path.join(home.path(), ".omp", "agent", "agent.db");
-		const broken = path.join(home.path(), ".omp", "profiles", "broken", "agent", "agent.db");
+		const own = path.join(home.path(), getConfigDirName(), "agent", "agent.db");
+		const broken = path.join(home.path(), getConfigDirName(), "profiles", "broken", "agent", "agent.db");
 		sealedDb(own, keyA);
 		fs.mkdirSync(path.dirname(broken), { recursive: true });
 		fs.writeFileSync(broken, "not a database, but 32+ bytes of something else");
