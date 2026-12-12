@@ -72,9 +72,11 @@ steps:
     commands:
       - bash scripts/spare/import-signing-identity.sh
 
-  # Fetches les-sherpas, the release tag and the upstream tag the stack sits on, checks the tag out (a manual run starts
-  # on a branch), refuses a tag off les-sherpas, and lets the partial clone fetch the trees build-release.ts diffs, so
-  # no later step needs the network for git.
+  # Fetches les-sherpas, the release tag and the upstream tag the stack sits on, refuses a tag off les-sherpas, checks the
+  # tag out (a manual run starts on a branch), and lets the partial clone fetch the trees build-release.ts diffs, so no
+  # later step needs the network for git. check-tag.sh runs from the pipeline's own checkout, before the tag's tree
+  # replaces it: a manual run on les-sherpas tests the branch's check, not the one frozen in an older tag (pipeline #70:
+  # spare.4's own check-tag.sh lacked the shallow-clone deepening and refused its own commit).
   - name: fetch
     image: bash
     environment:
@@ -91,9 +93,10 @@ steps:
         export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
         export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
         git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG" "+refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
-        git checkout --quiet --detach "refs/tags/$TAG"
+        commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
+        bash scripts/spare/check-tag.sh "$commit"
+        git checkout --quiet --detach "$commit"
         git log -1 --format='%H %s'
-        bash scripts/spare/check-tag.sh "$(git rev-parse HEAD)"
         git diff --name-only "$UPSTREAM_TAG" HEAD -- crates Cargo.toml Cargo.lock >/dev/null
 
   - name: bun
