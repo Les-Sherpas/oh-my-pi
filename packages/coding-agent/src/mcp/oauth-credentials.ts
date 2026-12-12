@@ -113,8 +113,11 @@ export function lookupMcpOAuthCredential(
 const MCP_OAUTH_REFRESH_REJECTED_CAUSE = "oauth refresh failed: ";
 
 /**
- * Whether the newest torn-down login among the ids {@link lookupMcpOAuthCredential} consults was torn down by a
- * refused refresh. Row ids grow with each login, so a later login or `/mcp logout` supersedes it.
+ * Whether `config`'s server held an OAuth login that its authorization server refused on refresh, with nothing since:
+ * the newest torn-down row among the ids {@link lookupMcpOAuthCredential} consults was torn down by a refused
+ * refresh. Durable, so it holds on a retry and in every process sharing the store. Row ids grow with each login, so a
+ * newer login is an active row that lookup returns first, and its removal supersedes the refusal;
+ * {@link removeManagedMcpOAuthCredential} (`/mcp unauth`) forgets the torn-down rows outright.
  */
 export async function isMcpOAuthLoginRefreshRejected(
 	authStorage: AuthStorage,
@@ -281,6 +284,10 @@ export async function refreshStoredManagedMcpOAuthCredential(
 	});
 }
 
+/**
+ * Sign `credentialId` out: disable its active login, then forget its torn-down rows, so a refused refresh no longer
+ * reports the server as needing a login ({@link isMcpOAuthLoginRefreshRejected}). True when either existed.
+ */
 export async function removeManagedMcpOAuthCredential(
 	authStorage: AuthStorage,
 	credentialId: string | undefined,
@@ -288,9 +295,10 @@ export async function removeManagedMcpOAuthCredential(
 	if (!isManagedMCPOAuthCredentialId(credentialId)) return false;
 	const scopedProfile = mcpOAuthCredentialProfile(credentialId);
 	if (scopedProfile !== undefined && scopedProfile !== (getActiveProfile() ?? "default")) return false;
-	if (authStorage.credentials.get(credentialId)?.type !== "oauth") return false;
-	await authStorage.credentials.remove(credentialId);
-	return true;
+	const active = authStorage.credentials.get(credentialId)?.type === "oauth";
+	if (active) await authStorage.credentials.remove(credentialId);
+	const forgotten = await authStorage.credentials.forgetDisabled(credentialId);
+	return active || forgotten > 0;
 }
 
 export async function removeManagedMcpOAuthCredentials(
