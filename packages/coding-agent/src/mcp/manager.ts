@@ -2766,7 +2766,7 @@ export class MCPManager implements MCPManagerApi {
 	#authRefreshHook(
 		name: string,
 		config: MCPServerConfig,
-	): ((refusedHeaders: Readonly<Record<string, string>>) => Promise<Record<string, string> | null>) | undefined {
+	): ((refusedHeaders?: Readonly<Record<string, string>>) => Promise<Record<string, string> | null>) | undefined {
 		if (config.type !== "http" && config.type !== "sse") return undefined;
 		// A skipped login keeps the hook even once its row is cleared, so a refusal reports the login as needing renewal.
 		if (
@@ -2776,7 +2776,7 @@ export class MCPManager implements MCPManagerApi {
 		) {
 			return undefined;
 		}
-		return async refusedHeaders => {
+		return async (refusedHeaders = {}) => {
 			invalidateCommandValues(config);
 			const authorization = Object.entries(refusedHeaders).find(
 				([header]) => header.toLowerCase() === "authorization",

@@ -542,6 +542,13 @@ describe("MCPManager on a scripted host", () => {
 		expect(host.tunnels).toHaveLength(1);
 	});
 
+	it("refreshes for a refusal that names no headers", async () => {
+		await connect(minted());
+		fs.writeFileSync(tokenFile, "Bearer token-2");
+
+		expect(await link().onAuthError?.()).toEqual({ Authorization: "Bearer token-2" });
+	});
+
 	it("refreshes once when the reload after a refresh is refused as well", async () => {
 		const first = await connect(minted());
 		refuseOn("tools/call", new Set([first]));
