@@ -3,10 +3,8 @@
 # pipeline's own checkout, which keeps the packaging scripts. Writes ./release.env (TAG, VERSION) for the later steps.
 #   tag event  the pushed v<upstream>-spare.<n> tag.
 #   manual     the TAG variable; without it there is nothing to do: release.env gets an empty TAG and the run succeeds.
-# Refuses a tag off les-sherpas (check-tag.sh). SOURCE_TOKEN (secret source_token: Contents read on
-# Les-Sherpas/oh-my-pi) authenticates the fetches through a header in this script's environment alone: the repository is
-# private and the clone step's credentials do not reach later steps. The trees build-release.ts diffs are fetched here,
-# so the build step needs no network for git.
+# Refuses a tag off les-sherpas (check-tag.sh). The fetches are anonymous, or authenticated by SOURCE_TOKEN when it is set
+# (fetch-auth.sh). The trees build-release.ts diffs are fetched here, so the build step needs no network for git.
 set -euo pipefail
 
 case ${CI_PIPELINE_EVENT:?} in
@@ -23,12 +21,7 @@ fi
 version=${BASH_REMATCH[1]}
 upstream_tag=v${BASH_REMATCH[2]}
 
-: "${SOURCE_TOKEN:?the source_token secret is empty: a PAT with Contents read on Les-Sherpas/oh-my-pi}"
-auth="$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 | tr -d '\n')"
-# git reads the header from its environment: an argument would show the token to every process list on the host.
-export GIT_CONFIG_COUNT=1
-export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
-export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+. scripts/spare/fetch-auth.sh
 
 git fetch --no-tags origin "+refs/tags/$tag:refs/tags/$tag" "+refs/tags/$upstream_tag:refs/tags/$upstream_tag"
 commit="$(git rev-parse "refs/tags/$tag^{commit}")"
