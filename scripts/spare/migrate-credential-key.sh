@@ -11,8 +11,10 @@
 #                                           previous team): saves its master key (0600) and backs up agent.db
 #   bash migrate-credential-key.sh import   with the new fork build installed: replaces the Keychain item with the saved key
 #
-# Between the two steps nothing may run omp: the old build would create a new key and seal new logins under it, the new
-# one would ask for the Keychain password.
+# A fork build after 19.4.9-spare.5 imports the saved key by itself on its first start (migrateVaultKey in
+# packages/ai/src/auth/credential-cipher.ts reads the same file), so `import` is only needed with an earlier fork build.
+# Between the two steps nothing may run omp: the old build would create a new key and seal new logins under it, an
+# earlier fork build would ask for the Keychain password.
 # Environment overrides (tests): OMP_KEY_MIGRATION_FILE, OMP_AGENT_DB.
 set -euo pipefail
 
@@ -33,7 +35,7 @@ export)
 	(umask 077 && printf '%s\n' "$key" >"$keyfile")
 	sqlite3 "$db" ".backup '$db.pre-fork-migration'"
 	echo "saved the master key to $keyfile and backed up $db to $db.pre-fork-migration"
-	echo "next: switch to the new fork build, then: bash $0 import"
+	echo "next: switch to the new fork build; a build after 19.4.9-spare.5 imports the key on its first start (check: omp auth key >/dev/null), an earlier one needs: bash $0 import"
 	;;
 import)
 	[ -f "$keyfile" ] || die "$keyfile not found: run 'export' with the build that holds the key first"
