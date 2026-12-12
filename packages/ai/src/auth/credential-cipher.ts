@@ -31,7 +31,7 @@
  * installs beside it.
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
-import { Database } from "bun:sqlite";
+import { Database, SQLiteError } from "bun:sqlite";
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -46,6 +46,7 @@ import {
 	isEexist,
 	isEnoent,
 	logger,
+	VERSION,
 } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 
@@ -71,6 +72,8 @@ const PREVIOUS_TEAM_OMP_TIMEOUT_MS = 30_000;
 const SECURITY_ITEM_NOT_FOUND = 44;
 /** `fcntl` command that flushes a file to the drive's media; macOS's `fsync` stops at the drive's volatile cache. */
 const F_FULLFSYNC = 51;
+/** `SQLITE_CANTOPEN`, the primary result code in the low byte of every extended `SQLITE_CANTOPEN_*` code. */
+const SQLITE_CANTOPEN = 14;
 
 /** A sealed `data` column and the per-row salt it was sealed with, both base64. */
 export interface SealedCredential {
@@ -194,8 +197,11 @@ function pendingKeyPath(): string {
  * The entry is deleted only once the key it holds is known and saved to the pending key file ({@link pendingKeyPath}).
  * When this build can open the entry only through a dialog, that key is the one the previous team's omp
  * ({@link PREVIOUS_TEAM_OMP}) reads from it, which opens whatever the entry sealed; a pending key that differs from it is
- * stale: set aside as `credential-key.migration.stale-<time>`, never stored. With no previous team's omp, or one that
- * fails, a pending key is used only when it opens every sealed credential in every agent.db sharing the entry
+ * stale: set aside as `credential-key.migration.stale-<time>`, never stored. A previous team's omp that fails is recorded
+ * in `credential-key.reader-failed` ({@link recordReaderFailure}), and later processes of the same omp skip it rather
+ * than wait on it again, up to {@link PREVIOUS_TEAM_OMP_TIMEOUT_MS} each; a newer omp, a reinstalled reader or
+ * `omp auth key` ({@link readCredentialMasterKey}) runs it again. With no previous team's omp, or one that fails or is
+ * skipped, a pending key is used only when it opens every sealed credential in every agent.db sharing the entry
  * ({@link vaultSealedDbs}, {@link sealedCredentialMismatch}); otherwise (a row it cannot open, a database that cannot
  * be read) it is refused once: set aside as `credential-key.migration.refused-<time>` and the entry kept, so later
  * processes do not check it again. The pending file and its directory reach the disk before the delete (`security`
@@ -210,8 +216,13 @@ async function runVaultKeyMigration(): Promise<void> {
 	const pending = pendingKeyPath();
 	const marker = path.join(root, "credential-key.team");
 	const previousOmp = path.join(path.dirname(await fs.realpath(process.execPath)), "..", "libexec", PREVIOUS_TEAM_OMP);
-	const hasPreviousOmp = await Bun.file(previousOmp).exists();
-	if ((await readKeyFile(pending)) === null && (!hasPreviousOmp || (await readTeamMarker(marker)) === ownTeam)) return;
+	const readerRun = await previousTeamReaderRun(previousOmp);
+	if (
+		(await readKeyFile(pending)) === null &&
+		(readerRun === null || (await readTeamMarker(marker)) === ownTeam || (await readerFailedBefore(readerRun)))
+	) {
+		return;
+	}
 	await fs.mkdir(root, { recursive: true, mode: 0o700 });
 	// The lock vault key creation takes, held up to 60 s: the holder may be waiting on the previous team's omp.
 	const lock = await acquireFileLock(path.join(root, "credential-key"), { retries: 600, retryDelayMs: 100 });
@@ -238,11 +249,14 @@ async function runVaultKeyMigration(): Promise<void> {
 		} else {
 			let entryKey: string | undefined;
 			let readerError: unknown;
-			if (hasPreviousOmp) {
+			// Read under the lock: another process may have recorded a failure while this one waited for it.
+			const runReader = readerRun !== null && !(await readerFailedBefore(readerRun));
+			if (runReader) {
 				try {
 					entryKey = await readPreviousTeamKey(previousOmp);
 				} catch (error) {
 					readerError = error;
+					await recordReaderFailure(readerRun, error);
 				}
 			}
 			if (entryKey !== undefined) {
@@ -250,15 +264,18 @@ async function runVaultKeyMigration(): Promise<void> {
 				if (pendingKey !== entryKey) await writeKeyFile(pending, entryKey, false);
 				key = entryKey;
 			} else if (pendingKey === null) {
-				if (hasPreviousOmp) throw readerError;
+				if (runReader) throw readerError;
 				return;
 			} else {
 				const mismatch = await sealedCredentialMismatch(pendingKey, await vaultSealedDbs());
 				if (mismatch !== undefined) {
 					const aside = await setAsideKey(pending, "refused");
-					const reader = hasPreviousOmp
-						? `, and ${readerError instanceof Error ? readerError.message : String(readerError)}`
-						: "";
+					const reader =
+						readerRun === null
+							? ""
+							: runReader
+								? `, and ${readerError instanceof Error ? readerError.message : String(readerError)}`
+								: `, and ${previousOmp} failed on an earlier start (${readerFailurePath()})`;
 					logger.warn(
 						`Kept the credential master key entry of another signing team: ${pending} ${mismatch}${reader}, so it may not be the key the entry holds. The file was moved to ${aside}; if it holds the entry's key, move it back and run migrate-credential-key.sh import`,
 					);
@@ -302,6 +319,44 @@ async function setAsideKey(file: string, reason: "stale" | "refused"): Promise<s
 	const aside = `${file}.${reason}-${Date.now()}`;
 	await fs.rename(file, aside);
 	return aside;
+}
+
+/** `credential-key.reader-failed` in the base config root: the run of the previous team's omp that last failed. */
+function readerFailurePath(): string {
+	return path.join(getBaseConfigRoot(), "credential-key.reader-failed");
+}
+
+/**
+ * What a run of the previous team's omp at `file` is recorded under when it fails: this omp's version, and the reader's
+ * size and modification time, so a newer omp or a reinstalled reader runs it again. `null` when there is no reader.
+ */
+async function previousTeamReaderRun(file: string): Promise<string | null> {
+	try {
+		const { size, mtimeMs } = await fs.stat(file);
+		return `${VERSION} ${size} ${mtimeMs}`;
+	} catch (error) {
+		if (isEnoent(error)) return null;
+		throw error;
+	}
+}
+
+/** Whether `run` of the previous team's omp is the one {@link recordReaderFailure} recorded. */
+async function readerFailedBefore(run: string): Promise<boolean> {
+	try {
+		return (await Bun.file(readerFailurePath()).text()).split("\n", 1)[0] === run;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
+}
+
+/** Record that `run` of the previous team's omp failed with `error`: the run on its first line, the error after it. */
+async function recordReaderFailure(run: string, error: unknown): Promise<void> {
+	const file = readerFailurePath();
+	await Bun.write(file, `${run}\n${error instanceof Error ? error.message : String(error)}\n`);
+	logger.warn(
+		`The previous signing team's omp failed; recorded in ${file}, so later starts of this omp skip it. A newer omp, or \`omp auth key\`, runs it again`,
+	);
 }
 
 /**
@@ -425,14 +480,14 @@ export async function sealedCredentialMismatch(key: string, dbs: Iterable<string
 
 /**
  * The sealed credentials and user secrets in the agent.db at `file`. Read-only first; a WAL database whose sidecar
- * files a read-only connection cannot recreate fails with `SQLITE_CANTOPEN`, and is then opened read-write, never
- * created (as `mnemopi/config.ts` probes its banks).
+ * files a read-only connection cannot recreate fails with `SQLITE_CANTOPEN` or one of its extended codes, and is then
+ * opened read-write, never created (as `mnemopi/config.ts` probes its banks).
  */
 async function readSealedRows(file: string): Promise<SealedCredential[]> {
 	try {
 		return querySealedRows(new Database(file, { readonly: true }));
 	} catch (error) {
-		if (!(error instanceof Error) || !("code" in error) || error.code !== "SQLITE_CANTOPEN") throw error;
+		if (!(error instanceof SQLiteError) || (error.errno & 0xff) !== SQLITE_CANTOPEN) throw error;
 		logger.warn("Opening an agent.db read-write for the credential key check: a read-only open failed", {
 			file,
 			error: error.message,
@@ -713,13 +768,15 @@ export async function credentialVaultAvailable(): Promise<boolean> {
 /**
  * The master key in the {@link credentialKeyFile key file} or the OS vault,
  * base64, for moving it to another machine (`omp auth key`); `null` when there
- * is none yet.
+ * is none yet. Asked for on purpose, so a previous signing team's omp that
+ * failed on an earlier start ({@link recordReaderFailure}) is run again.
  * @throws {Error} when the vault is unavailable, or in a test process.
  */
 export async function readCredentialMasterKey(): Promise<string | null> {
 	if (TEST_PROCESS) throw new Error("The OS credential vault is off limits to tests");
 	const keyFile = credentialKeyFile();
 	if (keyFile) return readKeyFile(keyFile);
+	if (process.platform === "darwin") await fs.rm(readerFailurePath(), { force: true });
 	await migrateVaultKey();
 	return Bun.secrets.get(VAULT_ENTRY);
 }

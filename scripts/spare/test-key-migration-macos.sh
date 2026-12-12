@@ -162,6 +162,28 @@ grep -hq "does not open the sealed credentials" "$HOME"/.omp/logs/omp.*.log ||
 	fail "omp's log does not record the refusal: the run may have ended before the takeover"
 echo "refused (exit $rc, logged); the stock entry is kept, the saved key set aside"
 
+echo "--- a previous team's omp that fails is recorded: later starts skip it, another omp version and omp auth key run it again"
+# Each start below ends waiting on the stock entry's dialog and is killed: what counts is what it did before.
+printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$work/reader-ran" >"$reader"
+chmod 0755 "$reader"
+record="$HOME/.omp/credential-key.reader-failed"
+limited 20 "${new[@]}" auth export >/dev/null 2>&1 || true
+[ -e "$work/reader-ran" ] || fail "the new build did not try the previous team's omp"
+[ -s "$record" ] || fail "the previous team's omp failed and $record does not record it"
+rm "$work/reader-ran"
+limited 20 "${new[@]}" auth export >/dev/null 2>&1 || true
+[ ! -e "$work/reader-ran" ] || fail "the next start ran the previous team's omp that failed again"
+sed -i '' '1s/^[^ ]*/0.0.0-earlier/' "$record"
+limited 20 "${new[@]}" auth export >/dev/null 2>&1 || true
+[ -e "$work/reader-ran" ] || fail "an omp of another version did not try the previous team's omp again"
+rm "$work/reader-ran"
+limited 20 "${new[@]}" auth export >/dev/null 2>&1 || true
+[ ! -e "$work/reader-ran" ] || fail "the start after the version change ran the previous team's omp again"
+limited 20 "${new[@]}" auth key >/dev/null 2>&1 || true
+[ -e "$work/reader-ran" ] || fail "omp auth key did not try the previous team's omp again"
+rm -f "$work/reader-ran" "$record"
+echo "recorded once; the next start skipped it, another version and omp auth key ran it again"
+
 echo "--- when the previous team's omp cannot read the entry, the saved key of the entry (migrate-credential-key.sh export from stock) is imported"
 printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$work/reader-ran" >"$reader"
 chmod 0755 "$reader"
