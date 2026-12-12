@@ -926,6 +926,7 @@
 
 - RPC `get_state` returns `systemPromptSources`: every part of each `systemPrompt` block is labelled by where it came from (omp's templates or your template file, each context file, skill and rule, each MCP server's instructions, the appended prompt and every file it `@`-imports, memory recall, text an extension's `before_agent_start` handler injected), and each `dumpTools` entry by its origin (built-in, extension file, MCP server, SDK).
 - `OMP_CREDENTIAL_KEY_FILE=<path>` keeps the credential master key in that file (created owner-only on first use) instead of the OS vault, so every omp that sees the file reads and encrypts credentials with the same key whatever its signature or session. `omp secrets list` and `/secrets` now say `agent.db (encrypted)` instead of `OS keychain`.
+- `omp ps daemon stop` shuts down the shared omp daemon and `omp ps daemon restart` starts it again from the omp you run; stopping never starts or upgrades a daemon.
 ### Changed
 
 - An RPC host's first `get_composer_prediction` on an idle session whose last turn completed, with no prediction journaled for it, now requests one, so opening a chat that finished earlier shows a next-message offer. This costs one extra model request per such conversation point, and again after a restart when the earlier request timed out or was cancelled before any reply (those leave no journal row).
@@ -933,6 +934,13 @@
 ### Fixed
 
 - RPC hosts can test MCP servers with `mcp_test` (each server `open` with its tool count, `needs_login`, or `failed`, with a reason code) and start an MCP login with `mcp_reauth` (the authorization URL, then one `mcp_reauth_result` frame), instead of reading `/mcp test` and `/mcp reauth` text.
+- MCP OAuth logins now request the scope the server's `WWW-Authenticate` challenge names (such as `offline_access`) instead of the protected-resource metadata's `scopes_supported`, so servers that grant refresh tokens only for `offline_access` stay logged in past their first access token. Step-up reauthorization (`insufficient_scope`) still requests the resource's baseline scopes, including for logins stored before their scope was recorded.
+- An MCP OAuth login that expired with no refresh token (or no known token endpoint), or whose refresh was refused, now reports the server as needing a new login with the reason, instead of connecting without an `Authorization` header or with the expired token. A refused login stays reported on retries and in other omp processes until the server is logged in again or logged out, and the error no longer includes the server URL. A token whose lifetime the server never stated is still sent.
+- A running session now uses an MCP login made in another omp process (Settings, `/mcp reauth`, `o2ctl mcp`) on its next connect, including servers connected in parallel, instead of connecting without an `Authorization` header until it restarts.
+- MCP OAuth logins now request the scope the server's `WWW-Authenticate` challenge names (such as `offline_access`) instead of the protected-resource metadata's `scopes_supported`, so servers that grant refresh tokens only for `offline_access` stay logged in past their first access token.
+- An MCP OAuth login that expired with no refresh token, or whose refresh was refused, now reports the server as needing a new login with the reason, instead of connecting without an `Authorization` header or with the expired token.
+- A running session now uses an MCP login made in another omp process (Settings, `/mcp reauth`, `o2ctl mcp`) on its next connect, instead of connecting without an `Authorization` header until it restarts.
+- An omp run from a source checkout no longer takes over the shared daemon of an installed omp, and an installed omp now takes the daemon back from a checkout, whatever their versions (a fork release such as `19.4.9-spare.2` used to sort below a `19.4.9` checkout and could never reclaim it).
 
 ## [19.4.9] - 2026-12-08
 
