@@ -56,6 +56,34 @@ describe("previous signing team's omp failure record", () => {
 		expect(await readPreviousTeamKey(finished, 200)).toBe(key);
 	});
 
+	it("kills what a timed-out reader started in its process group", async () => {
+		const survived = path.join(home.path(), "survived");
+		// The subshell holds stdout; were it left alive it would create the file a second later.
+		const forking = reader(home.path(), `(sleep 1; touch "${survived}") &\nwait`);
+		await expect(readPreviousTeamKey(forking, 200)).rejects.toBeInstanceOf(PreviousTeamOmpTimeoutError);
+		// A real process's clock, which fake timers cannot advance: wait past the moment it would have touched the file.
+		await Bun.sleep(1_500);
+		expect(fs.existsSync(survived)).toBe(false);
+	});
+
+	it("rejects within its timeout while a backgrounded sleep 30 in another session holds stdout", async () => {
+		const pidFile = path.join(home.path(), "escaped.pid");
+		// Like a daemon: setsid leaves the reader's process group and the exiting subshell reparents the sleep, so no
+		// group or tree kill reaches it and only no longer reading the pipe ends the wait.
+		const escaping = reader(
+			home.path(),
+			`(perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); print $f $$; close $f; sleep 30' "${pidFile}" &)\nexec sleep 30`,
+		);
+		const started = Date.now();
+		try {
+			await expect(readPreviousTeamKey(escaping, 200)).rejects.toBeInstanceOf(PreviousTeamOmpTimeoutError);
+			expect(Date.now() - started).toBeLessThan(2_000);
+		} finally {
+			const pid = Number(fs.readFileSync(pidFile, "utf8"));
+			if (pid > 1) process.kill(pid, "SIGKILL");
+		}
+	});
+
 	it("skips a reader that timed out for a day only, and writes the record owner-only", async () => {
 		const now = Date.now();
 		await recordReaderFailure(run, new PreviousTeamOmpTimeoutError("/opt/omp-previous-signing-team", 30_000));
