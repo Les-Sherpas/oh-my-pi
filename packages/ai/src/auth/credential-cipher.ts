@@ -369,7 +369,13 @@ export async function readerFailedBefore(run: string): Promise<boolean> {
  */
 export async function recordReaderFailure(run: string, error: unknown): Promise<void> {
 	const file = readerFailurePath();
-	await Bun.write(file, `${run}\n${error instanceof Error ? error.message : String(error)}\n`);
+	const timedOut = error instanceof PreviousTeamOmpTimeoutError;
+	const expiry = timedOut ? new Date(Date.now() + READER_TIMEOUT_RECORD_MS).toISOString() : "never";
+	await writeKeyFile(
+		file,
+		`${run}\nexpires ${expiry}\n${error instanceof Error ? error.message : String(error)}`,
+		false,
+	);
 	logger.warn(
 		timedOut
 			? `The previous signing team's omp timed out; recorded in ${file}, so starts of this omp skip it until ${expiry}. \`omp auth key\` runs it again`
