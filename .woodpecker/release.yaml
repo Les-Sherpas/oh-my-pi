@@ -16,10 +16,11 @@
 #            release is re-run by restarting its tag pipeline.
 #
 # Secrets (repository, never printed):
-#   source_token        events tag, manual. A fine-grained PAT with Contents read on Les-Sherpas/oh-my-pi. The repository
-#                       is private and the clone step's credentials do not outlive it on this backend: check-tag.sh and
-#                       build-release.ts fetch les-sherpas, the release tag and the upstream tag, which only the
-#                       `fetch` step does, with the token in a header that lives in that step's environment alone.
+#   source_token        events tag, manual. A fine-grained PAT with Contents read on Les-Sherpas/oh-my-pi, needed only
+#                       while the repository is private (a public one is fetched anonymously): the clone step's
+#                       credentials do not outlive it on this backend, and check-tag.sh and build-release.ts need
+#                       les-sherpas, the release tag and the upstream tag, which only the `fetch` step fetches, with the
+#                       token in a header that lives in that step's environment alone (scripts/spare/fetch-auth.sh).
 #   homebrew_tap_token  event tag. A fine-grained PAT scoped to Les-Sherpas/homebrew-tap only (Contents read-write),
 #                       exposed to the publish step alone; the build steps never see either token.
 #   macos_signing_p12, macos_signing_p12_password
@@ -86,12 +87,7 @@ steps:
       - |
         set -euo pipefail
         . "$HOME/release.env"
-        : "$${SOURCE_TOKEN:?the source_token secret is empty: a PAT with Contents read on Les-Sherpas/oh-my-pi}"
-        auth="$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 | tr -d '\n')"
-        # git reads the header from its environment: an argument would show the token to every process list on the host.
-        export GIT_CONFIG_COUNT=1
-        export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
-        export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+        . scripts/spare/fetch-auth.sh
         git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG" "+refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
         commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
         bash scripts/spare/check-tag.sh "$commit"
