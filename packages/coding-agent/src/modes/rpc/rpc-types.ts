@@ -23,7 +23,7 @@ import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
-import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
+import type { FileEntry, SessionTreeNode } from "../../session/session-entries";
 import type { UsageLimitState } from "../../session/usage-limit";
 import type { AvailableSlashCommandSource } from "../../slash-commands/available-commands";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
@@ -34,6 +34,7 @@ import type { TodoPhase } from "../../tools/details/todo";
 import type { LogoutAccount } from "../view-model/overlays/logout-account-selector";
 import type { LivePhase } from "../view-model/apps/live-visualizer";
 import type { SystemPromptSourceKind } from "../../session/context-usage";
+import type { RpcEntriesPage } from "./rpc-compat";
 import type { RpcMessagesPage } from "./rpc-messages";
 import type { GoalModeState } from "../../goals/state";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
@@ -90,7 +91,7 @@ export type RpcCommand =
 	  }
 	| { id?: string; type: "set_ask_dialog"; enabled: boolean }
 	| { id?: string; type: "get_available_commands" }
-	| { id?: string; type: "get_entries"; since?: string }
+	| { id?: string; type: "get_entries"; since?: string; before?: string; limit?: number }
 	| { id?: string; type: "get_tree" }
 	| { id?: string; type: "set_todos"; phases: TodoPhase[] }
 	| { id?: string; type: "set_host_tools"; tools: RpcHostToolDefinition[] }
@@ -586,7 +587,7 @@ export type RpcResponse =
 			type: "response";
 			command: "get_entries";
 			success: true;
-			data: { entries: SessionEntry[]; leafId: string | null };
+			data: RpcEntriesPage;
 	  }
 	| {
 			id?: string;

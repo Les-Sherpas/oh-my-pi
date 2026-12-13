@@ -17,6 +17,8 @@ gate_ts() {
   # Hermetic: a fresh HOME, no PI_*/OMP_* state, no credentials, and the PI_TEST_RUNTIME marker upstream's runner sets,
   # so tests never reach the operator's agent dir, MCP servers or daemon when the gate runs inside an omp session.
   bun scripts/hermetic-test-env.ts bun test \
+    packages/coding-agent/test/rpc-compatible-primitives.test.ts \
+    packages/browser-relay/test/panel-rpc-session.test.ts \
     packages/coding-agent/test/rpc-composer-prediction.test.ts \
     packages/coding-agent/test/rpc-composer-prediction-e2e.test.ts \
     packages/coding-agent/test/composer-prediction-controller.test.ts \

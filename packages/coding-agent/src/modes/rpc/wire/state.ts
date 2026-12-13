@@ -467,7 +467,16 @@ export const stateDefs = {
 		source: "SlashCommandSource",
 	},
 	SessionEntries: doc(
-		{ entries: `${JSON_OBJECT}[]`, leafId: "string | null" },
+		{
+			entries: `${JSON_OBJECT}[]`,
+			leafId: "string | null",
+			"hasMore?": doc("boolean", "Older entries of the selected window remain, so another `before` page follows."),
+			"totalEntries?": doc("number.integer", "Entries the `since` window holds, whatever `before` trimmed."),
+			"entryExceedsBudget?": doc(
+				"boolean",
+				"The newest entry alone exceeds the page byte budget; it is returned alone in its page.",
+			),
+		},
 		"OMP-native session entries in append order.",
 	),
 	SessionTree: doc({ tree: `${JSON_OBJECT}[]`, leafId: "string | null" }, "Raw session tree roots."),

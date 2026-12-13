@@ -231,7 +231,7 @@
 			},
 			{
 				"name": "get_entries",
-				"doc": "Read the append-history; with `since`, only entries strictly after that durable entry id.",
+				"doc": "Read the append-history; with `since`, only entries strictly after that durable entry id. `limit` or `before` pages it newest-first.",
 				"params": "GetEntriesParams",
 				"result": "SessionEntries",
 				"nullable": false,
@@ -3940,6 +3940,18 @@
 							"type": "null"
 						}
 					]
+				},
+				"hasMore": {
+					"type": "boolean",
+					"description": "Older entries of the selected window remain, so another `before` page follows."
+				},
+				"totalEntries": {
+					"type": "integer",
+					"description": "Entries the `since` window holds, whatever `before` trimmed."
+				},
+				"entryExceedsBudget": {
+					"type": "boolean",
+					"description": "The newest entry alone exceeds the page byte budget; it is returned alone in its page."
 				}
 			},
 			"required": [
@@ -7343,6 +7355,12 @@
 			"properties": {
 				"since": {
 					"type": "string"
+				},
+				"before": {
+					"type": "string"
+				},
+				"limit": {
+					"type": "integer"
 				}
 			}
 		},
