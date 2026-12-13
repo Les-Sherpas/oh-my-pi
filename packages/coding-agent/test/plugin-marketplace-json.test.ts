@@ -301,14 +301,14 @@ describe("omp plugin marketplace commands without --json", () => {
 	test("text output is unchanged", async () => {
 		const steps: [string[], string][] = [
 			[["marketplace", "list"], "No marketplaces configured\n\nAdd one with: omp plugin marketplace add <source>\n"],
-			[["marketplace", "add", sandbox.market], `✓ Added marketplace: ${sandbox.market}\n`],
+			[["marketplace", "add", sandbox.market], `✔ Added marketplace: ${sandbox.market}\n`],
 			[["marketplace", "list"], `Configured Marketplaces:\n\n  fixture-market  ${sandbox.market}\n`],
 			[["discover"], "Available Plugins:\n\n  hello@1.0.0\n    Says hello\n"],
 			[["discover", "fixture-market"], "Available Plugins (fixture-market):\n\n  hello@1.0.0\n    Says hello\n"],
-			[["marketplace", "update"], "✓ Updated 1 marketplace(s)\n"],
-			[["marketplace", "update", "fixture-market"], "✓ Updated marketplace: fixture-market\n"],
+			[["marketplace", "update"], "✔ Updated 1 marketplace(s)\n"],
+			[["marketplace", "update", "fixture-market"], "✔ Updated marketplace: fixture-market\n"],
 			[["install", "hello@fixture-market", "--dry-run"], "[dry-run] Would install hello@fixture-market\n"],
-			[["install", "hello@fixture-market"], "✓ Installed hello from fixture-market (1.0.0)\n"],
+			[["install", "hello@fixture-market"], "✔ Installed hello from fixture-market (1.0.0)\n"],
 			[
 				["upgrade", "hello@fixture-market", "--dry-run"],
 				"[dry-run] Would reinstall hello@fixture-market (user): 1.0.0 -> 1.0.0\n",
@@ -316,8 +316,8 @@ describe("omp plugin marketplace commands without --json", () => {
 			[["upgrade", "--dry-run"], "[dry-run] All marketplace plugins are up to date\n"],
 			[["upgrade", "hello@fixture-market"], "Upgraded hello@fixture-market (user) to 1.0.0\n"],
 			[["uninstall", "hello@fixture-market", "--dry-run"], "[dry-run] Would uninstall hello@fixture-market\n"],
-			[["uninstall", "hello@fixture-market"], "✓ Uninstalled hello@fixture-market\n"],
-			[["marketplace", "remove", "fixture-market"], "✓ Removed marketplace: fixture-market\n"],
+			[["uninstall", "hello@fixture-market"], "✔ Uninstalled hello@fixture-market\n"],
+			[["marketplace", "remove", "fixture-market"], "✔ Removed marketplace: fixture-market\n"],
 		];
 		for (const [args, expected] of steps) {
 			const run = await omp(sandbox, ...args);
