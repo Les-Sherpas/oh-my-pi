@@ -5,7 +5,16 @@ import { type PsCommandArgs, runPsCommand } from "../../src/cli/ps-cli";
 import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import type { DaemonClient } from "../../src/daemon/protocol";
+import { processInfo } from "@oh-my-pi/pi-natives";
 import { daemonLockHeld, IsolatedDaemon, isAlive } from "../fixtures/daemon-harness";
+
+/**
+ * Whether `pid` still runs. The daemon is reparented to pid 1, which never reaps it in an init-less container, so its
+ * exit can leave a zombie that {@link isAlive} counts; the process table skips zombies.
+ */
+function running(pid: number): boolean {
+	return isAlive(pid) && (process.platform === "win32" || processInfo([pid]).length > 0);
+}
 
 interface DaemonActionResult {
 	stopped: { pid: number; build: string } | null;
@@ -59,7 +68,7 @@ describe("omp ps daemon", () => {
 
 		const first = await psDaemon("stop");
 		expect(first).toMatchObject({ stopped: { pid, build: daemonBuildId() }, started: null });
-		expect(isAlive(pid)).toBe(false);
+		expect(running(pid)).toBe(false);
 		expect(daemonLockHeld()).toBe(false);
 
 		expect(await psDaemon("stop")).toEqual({ stopped: null, started: null });
@@ -72,7 +81,7 @@ describe("omp ps daemon", () => {
 
 		const result = await psDaemon("restart");
 		expect(result.stopped).toMatchObject({ pid, build: daemonBuildId() });
-		expect(isAlive(pid)).toBe(false);
+		expect(running(pid)).toBe(false);
 		expect(result.started?.build).toBe(daemonBuildId());
 		expect(result.started?.pid).not.toBe(pid);
 		harness.track(result.started?.pid ?? pid);
