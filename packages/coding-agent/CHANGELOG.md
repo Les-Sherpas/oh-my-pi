@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Page the RPC `get_entries` history with `limit` (1–256, default 100) and `before`, newest-first under a byte budget, instead of reading a long session in one 64 MiB frame: each page reports `hasMore` and `totalEntries`, and an entry larger than the budget comes back alone flagged rather than dropped.
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

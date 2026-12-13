@@ -1,3 +1,4 @@
+import { stringifyJsonLine } from "@oh-my-pi/pi-utils";
 import type { SessionEntry } from "../../session/session-entries";
 
 /**

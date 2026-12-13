@@ -133,8 +133,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "get_entries",
-		doc: "Read the append-history; with `since`, only entries strictly after that durable entry id.",
-		params: { "since?": "string" },
+		doc: "Read the append-history; with `since`, only entries strictly after that durable entry id. `limit` or `before` pages it newest-first.",
+		params: { "since?": "string", "before?": "string", "limit?": "number.integer" },
 		result: "SessionEntries",
 	},
 	{ name: "get_tree", doc: "Read the raw session tree.", result: "SessionTree" },
