@@ -89,7 +89,7 @@ import { isDictationAvailable } from "../../stt/stt-controller";
 import { canTurnThinkingOff } from "../../thinking/levels";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
-import { selectRpcEntries } from "./rpc-compat";
+import { pageRpcEntries, RpcEntriesPageError } from "./rpc-compat";
 import { calculateTokensPerSecond } from "../../utils/token-rate";
 import {
 	formatPersistenceDurabilityFailure,
@@ -2964,14 +2964,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return success(
 						id,
 						"get_entries",
-						selectRpcEntries(
-							session.sessionManager.getEntries(),
-							session.sessionManager.getLeafId(),
-							command.since,
-						),
+						pageRpcEntries(session.sessionManager.getEntries(), session.sessionManager.getLeafId(), {
+							since: command.since,
+							before: command.before,
+							limit: command.limit,
+						}),
 					);
 				} catch (err) {
-					return error(id, "get_entries", err instanceof Error ? err.message : String(err), "unknown_since");
+					return error(
+						id,
+						"get_entries",
+						err instanceof Error ? err.message : String(err),
+						err instanceof RpcEntriesPageError ? err.code : "unknown_since",
+					);
 				}
 			}
 

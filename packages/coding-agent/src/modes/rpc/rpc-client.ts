@@ -22,6 +22,7 @@ import type { SessionLeaseReport } from "../../session/session-storage";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
+import type { RpcEntriesPage, RpcEntriesPageOptions } from "./rpc-compat";
 import {
 	RPC_MESSAGES_PAGE_BUSY_ERROR,
 	RPC_MESSAGES_PAGE_STALE_ERROR,
@@ -1137,6 +1138,17 @@ export class RpcClient {
 	async getEntries(since?: string): Promise<{ entries: SessionEntry[]; leafId: string | null }> {
 		const response = await this.#send({ type: "get_entries", since });
 		return this.#getData<{ entries: SessionEntry[]; leafId: string | null }>(response);
+	}
+
+	/**
+	 * Get one byte-bounded page of append-history, newest entries first, still in
+	 * append order. Naming `limit` or `before` is what pages: walk backward with
+	 * `before: page.entries[0].id` while `hasMore`; `totalEntries` is the whole
+	 * window, so it stays the same on every page of the walk.
+	 */
+	async getEntriesPage(options: RpcEntriesPageOptions = {}): Promise<RpcEntriesPage> {
+		const response = await this.#send({ type: "get_entries", ...options });
+		return this.#getData<RpcEntriesPage>(response);
 	}
 
 	/**

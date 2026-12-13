@@ -1,6 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as path from "node:path";
-import { selectRpcEntries } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
+import {
+	pageRpcEntries,
+	RpcEntriesPageError,
+	type RpcEntriesPage,
+	selectRpcEntries,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
+import { encodeRpcFrame, MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { RpcWordPredictor } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import type { TextPrediction } from "@oh-my-pi/pi-coding-agent/predict/client";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -44,6 +50,115 @@ describe("RPC Pi-compatible get_entries slice", () => {
 
 	test("unknown since fails explicitly", () => {
 		expect(() => selectRpcEntries(chain(1), "e1", "missing")).toThrow("Unknown entries cursor: missing");
+	});
+});
+
+describe("RPC paged get_entries", () => {
+	/** Entries whose serialized form is roughly `bytes` long, so the byte budget is what decides a page. */
+	const sized = (count: number, bytes: number): SessionEntry[] =>
+		Array.from({ length: count }, (_, index) => ({
+			type: "custom",
+			id: `e${index + 1}`,
+			parentId: index === 0 ? null : `e${index}`,
+			timestamp: new Date().toISOString(),
+			customType: "probe",
+			data: `${index + 1}:${"x".repeat(bytes)}`,
+		}));
+	const ids = (page: RpcEntriesPage) => page.entries.map(entry => entry.id);
+
+	test("a window under the budget comes back whole, in append order", () => {
+		const entries = sized(10, 1024);
+		const page = pageRpcEntries(entries, "e10", { limit: 100 });
+		expect(ids(page)).toEqual(entries.map(entry => entry.id));
+		expect(page).toMatchObject({ leafId: "e10", hasMore: false, totalEntries: 10 });
+		expect(page.entryExceedsBudget).toBeUndefined();
+	});
+
+	test("the byte budget stops a page before `limit` does", () => {
+		// Two 400 KiB entries fit neither 768 KiB together nor the limit of 10.
+		const entries = sized(4, 400 * 1024);
+		const first = pageRpcEntries(entries, "e4", { limit: 10 });
+		expect(ids(first)).toEqual(["e4"]);
+		expect(first).toMatchObject({ hasMore: true, totalEntries: 4 });
+
+		const second = pageRpcEntries(entries, "e4", { before: "e4", limit: 10 });
+		expect(ids(second)).toEqual(["e3"]);
+		expect(second).toMatchObject({ hasMore: true, totalEntries: 4 });
+	});
+
+	test("one entry larger than the budget is returned alone and flagged, not dropped", () => {
+		const page = pageRpcEntries(sized(3, 800 * 1024), "e3", { limit: 10 });
+		expect(ids(page)).toEqual(["e3"]);
+		expect(page.entryExceedsBudget).toBe(true);
+		expect(page).toMatchObject({ hasMore: true, totalEntries: 3 });
+	});
+
+	test("walking backward with `before` visits every entry once and ends with hasMore false", () => {
+		const entries = sized(40, 32 * 1024);
+		const pages: RpcEntriesPage[] = [];
+		let before: string | undefined;
+		do {
+			const page = pageRpcEntries(entries, "e40", { before, limit: 256 });
+			const encoded = encodeRpcFrame({
+				id: `page-${pages.length}`,
+				type: "response",
+				command: "get_entries",
+				success: true,
+				data: page,
+			});
+			expect(Buffer.byteLength(encoded, "utf8")).toBeLessThanOrEqual(MAX_RPC_FRAME_BYTES);
+			expect(JSON.parse(encoded).data.entries).toEqual(page.entries);
+			pages.push(page);
+			// The total is the whole window, so every page of the walk reports the same one.
+			expect(page.totalEntries).toBe(entries.length);
+			before = page.entries[0]?.id;
+		} while (pages.at(-1)!.hasMore);
+
+		expect(pages.length).toBeGreaterThan(1);
+		// Pages arrive newest-first, so the oldest page holds the head of append order.
+		const walked = pages.toReversed().flatMap(page => page.entries);
+		expect(walked).toEqual(entries);
+	});
+
+	test("`before` at both ends: the oldest entry yields an empty page, an unknown id fails", () => {
+		const entries = sized(3, 1024);
+		const oldest = pageRpcEntries(entries, "e3", { before: "e1", limit: 10 });
+		expect(oldest).toMatchObject({ entries: [], hasMore: false, totalEntries: 3 });
+
+		const fromNewest = pageRpcEntries(entries, "e3", { before: "e3", limit: 10 });
+		expect(ids(fromNewest)).toEqual(["e1", "e2"]);
+		expect(fromNewest).toMatchObject({ hasMore: false, totalEntries: 3 });
+
+		expect(() => pageRpcEntries(entries, "e3", { before: "missing" })).toThrow("Unknown entries cursor: missing");
+		try {
+			pageRpcEntries(entries, "e3", { before: "missing" });
+			throw new Error("expected a paging failure");
+		} catch (error) {
+			expect(error).toBeInstanceOf(RpcEntriesPageError);
+			expect((error as RpcEntriesPageError).code).toBe("unknown_before");
+		}
+	});
+
+	test("`since` keeps its own contract: a since-only call still returns every later entry", () => {
+		// The browser panel walks forward with `since` alone and appends whatever it gets,
+		// so paging must never withhold the tail of that window behind a `hasMore` it ignores.
+		const page = pageRpcEntries(sized(30, 32 * 1024), "e30", { since: "e1" });
+		expect(ids(page)).toEqual(Array.from({ length: 29 }, (_, index) => `e${index + 2}`));
+		expect(page).toMatchObject({ hasMore: false, totalEntries: 29 });
+
+		expect(() => pageRpcEntries(sized(3, 16), "e3", { since: "missing" })).toThrow("Unknown entries cursor: missing");
+	});
+
+	test("`limit` outside 1..256 is refused with a machine-readable code", () => {
+		for (const limit of [0, -1, 257, 1.5]) {
+			try {
+				pageRpcEntries(chain(3), "e3", { limit });
+				throw new Error(`expected limit ${limit} to be refused`);
+			} catch (error) {
+				expect(error).toBeInstanceOf(RpcEntriesPageError);
+				expect((error as RpcEntriesPageError).code).toBe("invalid_limit");
+			}
+		}
 	});
 });
 

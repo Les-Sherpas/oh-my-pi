@@ -159,7 +159,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "goal", op: "get" | "create" | "resume" | "pause" | "drop", objective?: string, token_budget?: number }`
 - `{ id?, type: "set_ask_dialog", enabled: boolean }`
 - `{ id?, type: "get_available_commands" }`
-- `{ id?, type: "get_entries", since?: string }`
+- `{ id?, type: "get_entries", since?: string, before?: string, limit?: number }`
 - `{ id?, type: "get_tree" }`
 - `{ id?, type: "set_todos", phases: TodoPhase[] }`
 - `{ id?, type: "set_host_tools", tools: RpcHostToolDefinition[] }`
@@ -1191,6 +1191,24 @@ append order; with `since` it returns entries strictly after the matching
 durable entry id. An unknown `since` fails explicitly with
 `code: "unknown_since"`. `get_tree` returns the raw session tree as
 `{ tree, leafId }` straight from `SessionManager`, not a UI projection.
+
+A long history can be read incrementally instead of in one frame. Naming
+`limit` (1 through 256, default 100) or `before` pages the result: the page
+holds the newest entries of the selected window that fit a 768 KiB budget on
+their escaped JSON, still in append order, plus `hasMore` (older entries remain)
+and `totalEntries` (how many entries the `since` window holds, the same on every
+page of a backward walk). Walk backward with `before: <the page's
+first entry id>` while `hasMore`. An entry larger than the budget is returned
+alone in its page with `entryExceedsBudget: true` rather than failing the call or
+being dropped. `before` is a durable entry id like `since`; an unknown one fails
+with `code: "unknown_before"`, an out-of-range `limit` with
+`code: "invalid_limit"`.
+
+Paging is opt-in, and `since` keeps its unpaged meaning: a call naming neither
+`limit` nor `before` returns its whole window, so a forward walker that sends
+`since` alone never loses the tail of the history to a `hasMore` it does not
+read. `before` applies to the window `since` selected, so the two combine:
+`since` cuts the tail, `before` walks back through what remains.
 
 `get_available_thinking_levels` returns `{ levels }`: the selectable levels
 for the live model with `"off"` first (it is accepted by

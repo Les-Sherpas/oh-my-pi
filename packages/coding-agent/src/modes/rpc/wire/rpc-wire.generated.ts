@@ -920,6 +920,12 @@ export interface AvailableSlashCommand {
 export interface SessionEntries {
 	entries: Record<string, unknown>[];
 	leafId: string | null;
+	/** Older entries of the selected window remain, so another `before` page follows. */
+	hasMore?: boolean;
+	/** Entries the `since` window holds, whatever `before` trimmed. */
+	totalEntries?: number;
+	/** The newest entry alone exceeds the page byte budget; it is returned alone in its page. */
+	entryExceedsBudget?: boolean;
 }
 
 /** Raw session tree roots. */
@@ -1931,6 +1937,8 @@ export interface GetAvailableCommandsResult {
 
 export interface GetEntriesParams {
 	since?: string;
+	before?: string;
+	limit?: number;
 }
 
 export interface SetTodosParams {
