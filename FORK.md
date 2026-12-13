@@ -212,8 +212,11 @@ dialog (`migrateVaultKey` in `packages/ai/src/auth/credential-cipher.ts`):
    elsewhere). An agent.db that cannot be read counts as one the key does not open. Otherwise the key is refused once:
    moved to `credential-key.migration.refused-<time>`, the item kept, the reason logged (`Kept the credential master
    key entry of another signing team`). While a key waits in `credential-key.migration`, omp never creates a new one.
-4. `~/.omp/credential-key.team` then records the team holding the item, and later processes stop at that file. A
-   failure is logged (`Could not move the credential master key`, in `~/.omp/logs`) and retried by the next omp; the
+4. `~/.omp/credential-key.team` then records the team holding the item, and later processes stop at that file. omp
+   writes it whenever the item ends up its own: taken over, absent, or found already readable without a dialog, with or
+   without the old build beside it. It stays absent while the item is still another team's, so a missing file means the
+   key has not moved (or no signed macOS omp has started). A failure is logged (`Could not move the credential master
+   key`, in `~/.omp/logs`) and retried by the next omp; the
    item is never deleted before the key it holds is known and saved. An old build that fails is recorded in
    `~/.omp/credential-key.reader-failed` (mode 0600), with this omp's version and the old build's size and time: later
    starts of the same omp skip it instead of waiting up to 30 s each, and go on as in step 3 without it. A newer omp, a
