@@ -210,8 +210,13 @@ function pendingKeyPath(): string {
  * be read) it is refused once: set aside as `credential-key.migration.refused-<time>` and the entry kept, so later
  * processes do not check it again. The pending file and its directory reach the disk before the delete (`security`
  * deletes any team's entry without a dialog); the key is stored again by this build and the file removed once the vault
- * returns it. `credential-key.team` then records the team holding the entry, so later processes read one small file
- * and stop.
+ * returns it.
+ *
+ * `credential-key.team` records this build's Team ID whenever the entry ends up in its hands: already readable without
+ * a dialog (whatever moved it, and whether or not a previous team's omp is installed), absent (this build will create
+ * it), or just taken over. Later processes read that one small file and stop. It is never written while the entry
+ * stays another team's (no previous team's omp, one that failed, a refused pending key), so for a checker an absent
+ * marker means "still another team's entry, or no migration ran" (another OS, a build without a Team ID).
  */
 async function runVaultKeyMigration(): Promise<void> {
 	const ownTeam = processTeamId();
@@ -219,14 +224,9 @@ async function runVaultKeyMigration(): Promise<void> {
 	const root = getBaseConfigRoot();
 	const pending = pendingKeyPath();
 	const marker = path.join(root, "credential-key.team");
+	if ((await readKeyFile(pending)) === null && (await readTeamMarker(marker)) === ownTeam) return;
 	const previousOmp = path.join(path.dirname(await fs.realpath(process.execPath)), "..", "libexec", PREVIOUS_TEAM_OMP);
 	const readerRun = await previousTeamReaderRun(previousOmp);
-	if (
-		(await readKeyFile(pending)) === null &&
-		(readerRun === null || (await readTeamMarker(marker)) === ownTeam || (await readerFailedBefore(readerRun)))
-	) {
-		return;
-	}
 	await fs.mkdir(root, { recursive: true, mode: 0o700 });
 	// The lock vault key creation takes, held up to 60 s: the holder may be waiting on the previous team's omp.
 	const lock = await acquireFileLock(path.join(root, "credential-key"), { retries: 600, retryDelayMs: 100 });
