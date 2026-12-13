@@ -3635,6 +3635,12 @@ func (v *AvailableSlashCommand) decodeFrom(raw map[string]json.RawMessage) error
 type SessionEntries struct {
 	Entries []map[string]json.RawMessage `json:"entries"`
 	LeafID  *string                      `json:"leafId"`
+	// Older entries of the selected window remain, so another `before` page follows.
+	HasMore *bool `json:"hasMore,omitempty"`
+	// Entries the `since` window holds, whatever `before` trimmed.
+	TotalEntries *int64 `json:"totalEntries,omitempty"`
+	// The newest entry alone exceeds the page byte budget; it is returned alone in its page.
+	EntryExceedsBudget *bool `json:"entryExceedsBudget,omitempty"`
 }
 
 func (v *SessionEntries) UnmarshalJSON(data []byte) error {
@@ -3646,6 +3652,9 @@ func (v *SessionEntries) decodeFrom(raw map[string]json.RawMessage) error {
 	d := fieldDecoder{raw: raw, owner: "SessionEntries"}
 	d.required("entries", &out.Entries)
 	d.nullable("leafId", &out.LeafID)
+	d.optional("hasMore", &out.HasMore)
+	d.optional("totalEntries", &out.TotalEntries)
+	d.optional("entryExceedsBudget", &out.EntryExceedsBudget)
 	if d.err != nil {
 		return d.err
 	}
@@ -9040,10 +9049,12 @@ func (c Commands) GetAvailableCommands(ctx context.Context) ([]AvailableSlashCom
 
 // GetEntriesCommand holds the parameters of "get_entries".
 type GetEntriesCommand struct {
-	Since *string `json:"since,omitempty"`
+	Since  *string `json:"since,omitempty"`
+	Before *string `json:"before,omitempty"`
+	Limit  *int64  `json:"limit,omitempty"`
 }
 
-// GetEntries sends "get_entries": Read the append-history; with `since`, only entries strictly after that durable entry id.
+// GetEntries sends "get_entries": Read the append-history; with `since`, only entries strictly after that durable entry id. `limit` or `before` pages it newest-first.
 func (c Commands) GetEntries(ctx context.Context, p GetEntriesCommand) (SessionEntries, error) {
 	var out SessionEntries
 	err := c.call(ctx, "get_entries", p, 0, &out)

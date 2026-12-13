@@ -1075,6 +1075,12 @@ class SessionEntries:
     """OMP-native session entries in append order."""
     entries: tuple[JsonObject, ...]
     leaf_id: str | None
+    has_more: bool | None = None
+    """Older entries of the selected window remain, so another `before` page follows."""
+    total_entries: int | None = None
+    """Entries the `since` window holds, whatever `before` trimmed."""
+    entry_exceeds_budget: bool | None = None
+    """The newest entry alone exceeds the page byte budget; it is returned alone in its page."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2732,6 +2738,9 @@ def parse_session_entries(value: object, path: str = "SessionEntries") -> Sessio
     return SessionEntries(
         entries=required(payload, "entries", array(decode_json_object), path),
         leaf_id=required(payload, "leafId", nullable(decode_str), path),
+        has_more=optional(payload, "hasMore", decode_bool, path),
+        total_entries=optional(payload, "totalEntries", decode_int, path),
+        entry_exceeds_budget=optional(payload, "entryExceedsBudget", decode_bool, path),
     )
 
 
@@ -4022,11 +4031,15 @@ class WireClient:
         params: dict[str, object] = {}
         return required(expect_object(self._command("get_available_commands", params), "get_available_commands"), "commands", array(parse_available_slash_command), "get_available_commands")
 
-    def get_entries(self, since: str | None = None) -> SessionEntries:
-        """Read the append-history; with `since`, only entries strictly after that durable entry id."""
+    def get_entries(self, *, since: str | None = None, before: str | None = None, limit: int | None = None) -> SessionEntries:
+        """Read the append-history; with `since`, only entries strictly after that durable entry id. `limit` or `before` pages it newest-first."""
         params: dict[str, object] = {}
         if since is not None:
             params["since"] = since
+        if before is not None:
+            params["before"] = before
+        if limit is not None:
+            params["limit"] = limit
         return parse_session_entries(self._command("get_entries", params), "get_entries")
 
     def get_tree(self) -> SessionTree:
