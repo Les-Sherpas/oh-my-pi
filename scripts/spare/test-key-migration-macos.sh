@@ -125,6 +125,14 @@ limited 60 "${new[@]}" auth export >"$work/again.json" || fail "the new build fa
 grep -q "$secret" "$work/again.json" || fail "the new build does not read the login on its second start"
 [ ! -e "$work/reader-ran" ] || fail "the second start ran the previous team's omp again"
 
+echo "--- with no previous team's omp, a start that finds the entry already its own records credential-key.team"
+rm -f "$reader" "$HOME/.omp/credential-key.team"
+limited 60 "${new[@]}" auth export >"$work/unmarked.json" ||
+	fail "the new build failed or hung (a dialog) on its own entry with no credential-key.team"
+grep -q "$secret" "$work/unmarked.json" || fail "the new build does not read the login with no credential-key.team"
+[ "$(cat "$HOME/.omp/credential-key.team" 2>/dev/null)" = "$new_team" ] ||
+	fail "credential-key.team does not record $new_team for an entry the new build already holds"
+
 echo "--- the key migrate-credential-key.sh export saves is imported on the next start, reader or not"
 rm -f "$reader" "$HOME/.omp/credential-key.team"
 (umask 077 && printf '%s\n' "$old_key" >"$HOME/.omp/credential-key.migration")
