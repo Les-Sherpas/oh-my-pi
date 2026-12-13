@@ -23,6 +23,7 @@ import {
 import { PsTop, PsTopModel } from "../ui/apps/ps-top";
 import { runStandalone } from "../ui/apps/fullscreen";
 import { type PsTopHost } from "../modes/view-model/apps/ps-top";
+import { processInfo } from "@oh-my-pi/pi-natives";
 import { formatDuration, isPidAlive } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { daemonBuildId } from "../daemon/build";
@@ -229,7 +230,7 @@ async function stopDaemon(): Promise<DaemonWelcome["daemon"] | undefined> {
 		probe.close();
 	}
 	const deadline = Date.now() + DAEMON_EXIT_TIMEOUT_MS;
-	while (isPidAlive(daemon.pid)) {
+	while (daemonRunning(daemon.pid)) {
 		if (Date.now() >= deadline) {
 			throw new Error(
 				`The omp daemon (pid ${daemon.pid}) accepted the shutdown but is still running after ${DAEMON_EXIT_TIMEOUT_MS / 1000}s`,
@@ -238,6 +239,16 @@ async function stopDaemon(): Promise<DaemonWelcome["daemon"] | undefined> {
 		await Bun.sleep(25);
 	}
 	return daemon;
+}
+
+/**
+ * Whether the daemon process still runs. Its double-fork start reparents it to pid 1, and where pid 1 never reaps
+ * (a container without an init) the exited daemon stays a zombie that signal 0 still finds; the process table skips
+ * zombies. Windows has no zombies and no process table here, so signal 0 decides.
+ */
+function daemonRunning(pid: number): boolean {
+	if (!isPidAlive(pid)) return false;
+	return process.platform === "win32" || processInfo([pid]).length > 0;
 }
 
 async function runList(cmd: PsCommandArgs): Promise<void> {
