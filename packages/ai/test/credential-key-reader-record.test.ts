@@ -69,18 +69,22 @@ describe("previous signing team's omp failure record", () => {
 	it("rejects within its timeout while a backgrounded sleep 30 in another session holds stdout", async () => {
 		const pidFile = path.join(home.path(), "escaped.pid");
 		// Like a daemon: setsid leaves the reader's process group and the exiting subshell reparents the sleep, so no
-		// group or tree kill reaches it and only no longer reading the pipe ends the wait.
+		// group or tree kill reaches it and only no longer reading the pipe ends the wait. The reader holds stdout until
+		// perl has escaped (its pid file is renamed into place after setsid), so the timeout never lands before the escape.
 		const escaping = reader(
 			home.path(),
-			`(perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); print $f $$; close $f; sleep 30' "${pidFile}" &)\nexec sleep 30`,
+			`(perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", "$ARGV[0].tmp"); print $f $$; close $f; rename("$ARGV[0].tmp", $ARGV[0]); sleep 30' "${pidFile}" &)\nuntil [ -f "${pidFile}" ]; do sleep 0.01; done\nexec sleep 30`,
 		);
 		const started = Date.now();
 		try {
-			await expect(readPreviousTeamKey(escaping, 200)).rejects.toBeInstanceOf(PreviousTeamOmpTimeoutError);
-			expect(Date.now() - started).toBeLessThan(2_000);
+			await expect(readPreviousTeamKey(escaping, 1_500)).rejects.toBeInstanceOf(PreviousTeamOmpTimeoutError);
+			expect(Date.now() - started).toBeLessThan(3_500);
 		} finally {
-			const pid = Number(fs.readFileSync(pidFile, "utf8"));
-			if (pid > 1) process.kill(pid, "SIGKILL");
+			// Absent only when perl started too slowly to escape and died with the reader's group.
+			if (fs.existsSync(pidFile)) {
+				const pid = Number(fs.readFileSync(pidFile, "utf8"));
+				if (pid > 1) process.kill(pid, "SIGKILL");
+			}
 		}
 	});
 
