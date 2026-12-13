@@ -11,10 +11,10 @@ every fork build names the fork (`homepage`, `desc`) in its formula.
 | Thing | Value |
 | --- | --- |
 | `main` | Mirror of can1357 `main`, fast-forwarded by `scripts/spare/rebase-onto.sh` (or GitHub's fork sync on `main` only; never sync `les-sherpas`). Upstream pull requests branch from it. Never commit to it. |
-| `les-sherpas` | Default branch: the upstream release tag the installed omp runs (`v19.4.9`) plus the patch stack, one commit per merged pull request. Pull requests target it. |
+| `les-sherpas` | Default branch: the upstream release tag the installed omp runs (`v19.6.0`) plus the patch stack, one commit per merged pull request. Pull requests target it. |
 | Version | `<upstream>-spare.<n>`, e.g. `19.4.9-spare.1`; `<n>` restarts at 1 on each upstream release. The branch keeps upstream's `version` fields: a release stamps the fork version at build time (`scripts/spare/version.ts`). |
 | Release tag | `v<upstream>-spare.<n>` on a `les-sherpas` commit. Pushing it builds and publishes the release. |
-| Patches | `git log v19.4.9..origin/les-sherpas` (the upstream tag the stack sits on). |
+| Patches | `git log v19.6.0..origin/les-sherpas` (the upstream tag the stack sits on). |
 
 A fork build (`PI_FORK=les-sherpas`, defined at compile time) never updates itself to a stock release: `omp update`
 refuses and names the tap, and the startup check and auto-updater stand down (`packages/coding-agent/src/fork.ts`).
