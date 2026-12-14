@@ -84,6 +84,7 @@ import {
 	cfgTaskSteps,
 	cfgTaskStructured,
 	perCallModelEnabled,
+	resolveSpawnMaxRuntimeMs,
 } from "./settings";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { TASK_EFFORTS, type TaskEffort } from "../thinking/levels";
@@ -422,6 +423,7 @@ function resolveSpawnItems(params: TaskParams): TaskItem[] {
 	if ("effort" in params) item.effort = params.effort;
 	if ("isolated" in params) item.isolated = params.isolated;
 	if ("model" in params) item.model = params.model;
+	if (params.maxRuntimeMs !== undefined) item.maxRuntimeMs = params.maxRuntimeMs;
 	return [item];
 }
 
@@ -446,6 +448,7 @@ function spawnParamsFor(params: TaskParams, item: TaskItem, defaultAgent: string
 	if ("tools" in item) spawn.tools = item.tools;
 	if ("effort" in item) spawn.effort = item.effort;
 	if ("model" in item) spawn.model = item.model;
+	if (item.maxRuntimeMs !== undefined) spawn.maxRuntimeMs = item.maxRuntimeMs;
 	if (item.isolated !== undefined) {
 		spawn.isolated = item.isolated;
 	} else if ("isolated" in params) {
@@ -997,7 +1000,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			blockedAgent: this.#blockedAgent,
 			enableLsp: this.session.enableLsp ?? true,
 			enableIrc: isSessionIrcEnabled(this.session),
-			maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
+			maxRuntimeMs: resolveSpawnMaxRuntimeMs(cfgTaskMaxRuntimeMs.get(this.session.settings), params.maxRuntimeMs),
 		};
 	}
 

@@ -144,14 +144,15 @@ describe("runSubprocess request guards", () => {
 		{ "task.softRequestBudgetNotice": true },
 		{
 			"task.softRequestBudget": 2,
-			"task.agentSoftRequestBudget": { task: 4 },
+			"task.agentSoftRequestBudget": { task: 6 },
 		},
-	])("steers once at the effective budget with settings %j", async overrides => {
+	])("steers once at 80%% of the effective budget with settings %j", async overrides => {
+		// Budget 6: the notice goes out at request 4, the stop would come at 6.
 		const { result, steerCalls } = await runGuard(
 			"guard-steer",
 			{ events: [...assistantTurns(5), report()] },
 			{
-				"task.softRequestBudget": 4,
+				"task.softRequestBudget": 6,
 				...overrides,
 			},
 		);
@@ -164,7 +165,7 @@ describe("runSubprocess request guards", () => {
 		]);
 	});
 
-	it.each([true, false])("force-stops at 1.5x the soft budget with notices=%s", async notice => {
+	it.each([true, false])("force-stops at the soft budget with notices=%s", async notice => {
 		const { result, steerCalls, abortCalls } = await runGuard(
 			"guard-stop",
 			{ hang: true, events: assistantTurns(3) },
@@ -189,7 +190,7 @@ describe("runSubprocess request guards", () => {
 			const { result, steerCalls, abortCalls } = await runGuard(
 				"guard-stream",
 				{ hang: true, events },
-				{ "task.softRequestBudget": 2 },
+				{ "task.softRequestBudget": 3 },
 			);
 			expect(steerCalls).toHaveLength(1);
 			expect(steerCalls[0].content).toContain("used 2 requests");
@@ -200,7 +201,7 @@ describe("runSubprocess request guards", () => {
 
 	it("lets a pending yield land before a sibling step's budget check can abort the run", async () => {
 		// Parallel calls in one Cursor step: the yield is still validating while
-		// siblings finish and push the count past 1.5x. The yield is the run's
+		// siblings finish and push the count past the budget. The yield is the run's
 		// terminal report; a budget abort in between would discard it.
 		const { result } = await runGuard(
 			"subagent-pending-yield",

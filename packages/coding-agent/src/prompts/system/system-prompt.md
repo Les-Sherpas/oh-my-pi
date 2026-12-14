@@ -248,7 +248,11 @@ Work statically: investigate, plan, apply. Run nothing while edits are still com
 ⁂ Critical
 <critical>
 - NEVER yield while actionable work remains; a finished phase or todo is not a stop.
+{% if subagent %}
+- NEVER narrate session limits or effort estimates. A `[budget notice]` or wrap-up reminder overrides the line above: finish the current step and deliver your report now, even with work left.
+{% else %}
 - NEVER narrate or weigh session limits, token budgets, or effort estimates.
+{% endif %}
 - NEVER re-audit applied edits or run git to validate them.
 {% if not subagent %}
 - NEVER run checks between edits, and NEVER yield a code change unverified: after the last edit, run the cheapest checks that cover it and each edge case the request names.

@@ -96,6 +96,8 @@ export interface TaskItem {
 	schemaMode?: "permissive" | "strict";
 	/** Eval-defined tool names exposed to this child. */
 	tools?: string[];
+	/** Wall-clock cap in ms for this spawn; tightens `task.maxRuntimeMs`, never lifts it. On expiry the child is stopped and driven to a final report. */
+	maxRuntimeMs?: number;
 	/** Run this spawn in an isolated worktree (batch form; flat form carries it top-level). */
 	isolated?: boolean;
 }
@@ -127,6 +129,8 @@ export interface TaskParams {
 	schemaMode?: "permissive" | "strict";
 	/** Eval-defined tool names exposed to the flat-form child. */
 	tools?: string[];
+	/** See {@link TaskItem.maxRuntimeMs}. */
+	maxRuntimeMs?: number;
 	/** Batch form (`task.batch`): one subagent per item. */
 	tasks?: TaskItem[];
 	/** Batch form: shared background prepended to every assignment; required by the batch schema. */
@@ -218,6 +222,8 @@ export interface AgentProgress extends WireAgentProgress {
 	 * until it starts running ({@link currentTool}); reasoning and prose clear when the response ends.
 	 */
 	streaming?: AgentStreaming;
+	/** Epoch ms of the latest assistant response start or end: when the agent last talked to its model. */
+	lastRequestAtMs?: number;
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;

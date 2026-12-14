@@ -148,7 +148,7 @@ import {
 	resolvePromptInput,
 	resolvePromptInputSource,
 } from "./system-prompt";
-import type { RestoreOutcome } from "./task/restore";
+import type { RestoreOutcome, SubagentRecovery } from "./task/restore";
 import { createTelemetryExportConfig, initTelemetryExport, isTelemetryExportEnabled } from "./telemetry-export";
 import { cfgTelemetryOtlpExportEnabled } from "./telemetry-settings";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
@@ -731,6 +731,7 @@ async function runInteractiveMode(
 	startupLease?: ComposerLease,
 	startupGoal?: string,
 	startupRestore?: () => Promise<RestoreOutcome>,
+	startupRecovery?: () => Promise<SubagentRecovery>,
 	modelFallbackMessage?: string,
 	initialAudios?: AudioContent[],
 ): Promise<void> {
@@ -905,9 +906,14 @@ async function runInteractiveMode(
 		}
 	};
 	if (startupGoal !== undefined) await reportErrors(() => mode.startGoalAtStartup(startupGoal));
+	const reportLost = (lost: readonly string[]): void => {
+		if (lost.length > 0) {
+			mode.showWarning(`Could not go on with ${lost.join(", ")}: reported to their parents as failed.`);
+		}
+	};
 	if (startupRestore) {
 		await reportErrors(async () => {
-			const { turn, subagents } = await startupRestore();
+			const { turn, subagents, lost } = await startupRestore();
 			const agents = subagents.length === 1 ? "1 subagent" : `${subagents.length} subagents`;
 			mode.showStatus(
 				turn && subagents.length > 0
@@ -916,8 +922,20 @@ async function runInteractiveMode(
 						? "Restored: going on with the interrupted turn."
 						: subagents.length > 0
 							? `Restored: ${agents} going on with their interrupted turns.`
-							: "Restored: nothing was left unfinished.",
+							: lost.length > 0
+								? "Restored: no interrupted turn could go on."
+								: "Restored: nothing was left unfinished.",
 			);
+			reportLost(lost);
+		});
+	} else if (startupRecovery) {
+		await reportErrors(async () => {
+			const { subagents, lost } = await startupRecovery();
+			if (subagents.length > 0) {
+				const agents = subagents.length === 1 ? "1 subagent" : `${subagents.length} subagents`;
+				mode.showStatus(`Resumed: ${agents} going on with their interrupted turns.`);
+			}
+			reportLost(lost);
 		});
 	}
 	// `steer` queues a CLI message into a turn the user may have already started instead of AgentBusyError.
@@ -2700,6 +2718,16 @@ export async function runRootCommand(
 			postmortem.register("settings-file-watcher", () => settingsInstance.stopWatching(), { exitOnly: true });
 		}
 
+		// A resumed session goes on with the subagents its last process left mid-turn, or reports
+		// them lost: the activation recorded above puts them behind the boundary for good.
+		const resumedSession = Boolean(parsedArgs.continue || parsedArgs.resume) && !parsedArgs.fork;
+		const recoverResumedSubagents = resumedSession
+			? async () => {
+					// Lazy like `--restore` below: the task executor graph stays out of a plain launch.
+					const { recoverSubagents } = await import("./task/restore");
+					return recoverSubagents(session, { eventBus, subagentEventBus });
+				}
+			: undefined;
 		if (isRpcMode(mode)) {
 			const { runRpcMode } = await import("./modes/rpc/rpc-mode");
 			stopStartupWatchdog();
@@ -2710,6 +2738,7 @@ export async function runRootCommand(
 				subagentEventBus,
 				mcpManager,
 				input: rpcInput,
+				recoverSubagents: recoverResumedSubagents,
 			});
 		} else if (isInteractive) {
 			const versionCheckPromise = checkForNewVersion(VERSION).catch(() => undefined);
@@ -2759,6 +2788,7 @@ export async function runRootCommand(
 								return restoreSession(session, { eventBus, subagentEventBus });
 							}
 						: undefined,
+					recoverResumedSubagents,
 					modelFallbackMessage,
 					initialAudios,
 				);

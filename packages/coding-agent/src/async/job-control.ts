@@ -5,6 +5,7 @@
  */
 
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { agentProgress } from "./agent-progress";
 import { type ElapsedJobTail, unseenTerminalOutput } from "./wait-output";
 
 import {
@@ -12,7 +13,6 @@ import {
 	type AsyncJobDetails,
 	type AsyncJobManagerApi,
 	type AsyncJobType,
-	agentProgress,
 	type EvictedJob,
 } from "./job-manager";
 
@@ -28,6 +28,7 @@ import type { AgentActivitySnapshot, CancelOutcome, CoordinationDetails, JobSnap
 
 import { isWaitingPollDetails } from "../tools/details/wait";
 import { shellStep } from "../tools/shell-commands";
+import { truncateToWidth } from "../utils/text-width";
 
 /**
  * Resolve a list of job ids to job records visible to the calling agent.
@@ -181,6 +182,9 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 		let completionPercent: number | undefined;
 		let stage: string | undefined;
 		let requests: number | undefined;
+		let lastRequestAgeMs: number | undefined;
+		let activity: string | undefined;
+		let yieldedSections = 0;
 		let cost: number | undefined;
 		let contextTokens: number | undefined;
 		let contextWindow: number | undefined;
@@ -214,6 +218,12 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 					if (trimmed) stage = trimmed;
 				}
 				requests = finiteNumber(progressRecord?.requests);
+				const lastRequestAtMs = finiteNumber(progressRecord.lastRequestAtMs);
+				if (lastRequestAtMs !== undefined) lastRequestAgeMs = Math.max(0, now - lastRequestAtMs);
+				activity = taskActivity(progressRecord);
+				const extracted = progressRecord.extractedToolData;
+				const yields = isRecord(extracted) && Array.isArray(extracted.yield) ? extracted.yield : [];
+				for (const item of yields) if (isRecord(item) && item.status !== "aborted") yieldedSections++;
 				cost = finiteNumber(progressRecord?.cost);
 				contextTokens = finiteNumber(progressRecord?.contextTokens);
 				contextWindow = finiteNumber(progressRecord?.contextWindow);
@@ -243,6 +253,9 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 			...(completionPercent !== undefined && running ? { completionPercent } : {}),
 			...(stage ? { stage } : {}),
 			...(requests !== undefined && running ? { requests } : {}),
+			...(lastRequestAgeMs !== undefined && running ? { lastRequestAgeMs } : {}),
+			...(activity && running ? { activity } : {}),
+			...(yieldedSections > 0 && running ? { yieldedSections } : {}),
 			...(cost !== undefined && running ? { cost } : {}),
 			...(contextTokens !== undefined && running ? { contextTokens } : {}),
 			...(contextWindow !== undefined && running ? { contextWindow } : {}),
@@ -262,6 +275,26 @@ function finiteNumber(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
+function toolLabel(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const name = value.replace(/\s+/g, " ").trim();
+	return name ? truncateToWidth(name, 60) : undefined;
+}
+
+/** What a running task agent does now, from its progress record: a running tool, the stream it writes, or the wait between. */
+function taskActivity(record: Record<string, unknown>): string {
+	const tool = toolLabel(record.currentTool);
+	if (tool) return `running ${tool}`;
+	const streaming = record.streaming;
+	if (isRecord(streaming)) {
+		if (streaming.kind === "thinking") return "thinking";
+		if (streaming.kind === "text") return "writing";
+		const call = toolLabel(streaming.tool);
+		if (streaming.kind === "call" && call) return `writing ${call} call`;
+	}
+	return "waiting for model";
+}
+
 /** Snapshot the retry countdown without reporting a failure while recovery is in progress. */
 function retrySnapshot(state: unknown, now: number): JobSnapshot["retry"] {
 	if (!isRecord(state)) return undefined;
@@ -279,9 +312,9 @@ function retrySnapshot(state: unknown, now: number): JobSnapshot["retry"] {
 
 /**
  * Progress suffix for a running task row, e.g.
- * ` — 5h7m · 90 req · $18.40 · ctx 160K/1M · stage: implementing`, from the
- * fields {@link snapshotJobs} copies out of the task's latest progress record.
- * A task in an automatic retry leads with it, so a row that is only
+ * ` — 5h7m · running bash · last request 40s ago · 90 req · $18.40 · ctx 160K/1M · stage: implementing`,
+ * from the fields {@link snapshotJobs} copies out of the task's latest progress record.
+ * A task in an automatic retry leads with it in place of its activity, so a row that is only
  * re-sending a failed request does not read as work. Once the delay elapses,
  * the row says the retry is due, not that the request has gone out.
  * Returns `""` for any other row and for a running task without progress
@@ -298,7 +331,8 @@ export function runningTaskProgressSuffix(job: JobSnapshot, options: { duration:
 				? `retrying ${attempt}/${maxAttempts} in ${formatDuration(remainingMs)}`
 				: `retry ${attempt}/${maxAttempts} due`,
 		);
-	}
+	} else if (job.activity) parts.push(job.activity);
+	if (job.lastRequestAgeMs !== undefined) parts.push(`last request ${formatDuration(job.lastRequestAgeMs)} ago`);
 	if (job.requests !== undefined && job.requests > 0) parts.push(`${job.requests} req`);
 	if (job.cost !== undefined && job.cost > 0) parts.push(job.cost < 0.005 ? "<$0.01" : `$${job.cost.toFixed(2)}`);
 	if (job.contextTokens !== undefined && job.contextTokens > 0) {
@@ -310,6 +344,10 @@ export function runningTaskProgressSuffix(job: JobSnapshot, options: { duration:
 	}
 	if (job.completionPercent !== undefined) parts.push(`~${job.completionPercent}%`);
 	if (job.stage) parts.push(`stage: ${job.stage.replace(/\s+/g, " ")}`);
+	if (job.yieldedSections) {
+		const noun = job.yieldedSections === 1 ? "section" : "sections";
+		parts.push(`${job.yieldedSections} ${noun} yielded (agent://${job.agentUrlId ?? job.id})`);
+	}
 	if (parts.length === 0) return "";
 	if (options.duration) parts.unshift(formatDuration(job.durationMs));
 	return ` — ${parts.join(" · ")}`;

@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { buildJobResult } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { type AsyncJob, AsyncJobManager, type AsyncJobRunResult } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { collectElapsedTails, type ElapsedJobTail, tailCursors } from "@oh-my-pi/pi-coding-agent/async/wait-output";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { StructuredSubagentOutput } from "@oh-my-pi/pi-coding-agent/task/task-details";
@@ -38,6 +39,19 @@ function render(jobs: Array<string | AsyncJob>): string {
 	} as unknown as ToolSession;
 	const resolved = jobs.map(job => (typeof job === "string" ? manager.getJob(job)! : job));
 	const result = buildJobResult(session, manager, "wait", resolved, []);
+	return result.content[0]?.type === "text" ? result.content[0].text : "";
+}
+
+/** The wait text for running `jobs` with the elapsed rows a timed-out wait collected for them. */
+function renderWait(jobs: AsyncJob[], elapsedTails: ReadonlyMap<string, ElapsedJobTail>): string {
+	const session = {
+		cwd: process.cwd(),
+		settings: { get: (key: string) => (key === "launch.enabled" ? false : undefined) },
+		agentRegistry: AgentRegistry.global(),
+		asyncJobManager: manager,
+		getAgentId: () => SELF_ID,
+	} as unknown as ToolSession;
+	const result = buildJobResult(session, manager, "wait", jobs, [], [], { elapsedTails });
 	return result.content[0]?.type === "text" ? result.content[0].text : "";
 }
 
@@ -225,7 +239,7 @@ describe("running task progress in wait and jobs rows", () => {
 		]);
 		expect(rowOf(jobId)).toMatch(
 			new RegExp(
-				`^- \`${jobId}\` \\[task\\] — AcpSurface — \\S+ · 90 req · \\$18\\.40 · ctx 160K/1M · stage: implementing acp surface$`,
+				`^- \`${jobId}\` \\[task\\] — AcpSurface — \\S+ · waiting for model · 90 req · \\$18\\.40 · ctx 160K/1M · stage: implementing acp surface$`,
 			),
 		);
 	});
@@ -259,12 +273,94 @@ describe("running task progress in wait and jobs rows", () => {
 			{ id: "Beta", agentId: "Beta" },
 		);
 		expect(jobId).toBe("Beta-2");
-		expect(rowOf(jobId)).toMatch(/ — \S+ · 42 req · stage: beta stage$/);
+		expect(rowOf(jobId)).toMatch(/ — \S+ · waiting for model · 42 req · stage: beta stage$/);
+	});
+
+	test("a running task row names its current activity and the age of its last request", async () => {
+		const toolId = await running("task", "Busy", [
+			{ requests: 12, lastRequestAtMs: Date.now() - 40_000, currentTool: "bash\nrm" },
+		]);
+		expect(rowOf(toolId)).toMatch(/ — \S+ · running bash rm · last request 4\d(\.\d)?s ago · 12 req$/);
+		const thinkingId = await running("task", "Pondering", [
+			{ requests: 3, lastRequestAtMs: Date.now(), streaming: { kind: "thinking" } },
+		]);
+		expect(rowOf(thinkingId)).toMatch(/ — \S+ · thinking · last request \S+ ago · 3 req$/);
+		const writingId = await running("task", "Typing", [{ requests: 3, streaming: { kind: "text" } }]);
+		expect(rowOf(writingId)).toMatch(/ — \S+ · writing · 3 req$/);
+	});
+
+	test("an elapsed wait reports a task's requests since the same reader's previous wait", async () => {
+		const pending = Promise.withResolvers<AsyncJobRunResult>();
+		pendingRuns.push(pending);
+		const reported = Promise.withResolvers<(requests: number) => Promise<void>>();
+		const taskId = manager.register(
+			"task",
+			"Reviewer",
+			async ({ jobId, reportProgress }) => {
+				reported.resolve(requests =>
+					reportProgress("running", {
+						progress: [{ id: jobId, requests, lastRequestAtMs: Date.now(), currentTool: "read" }],
+					}),
+				);
+				return pending.promise;
+			},
+			{ ownerId: SELF_ID },
+		);
+		const report = await reported.promise;
+		await report(12);
+		const bashId = await running("bash", "bun test");
+		const store = tailCursors(manager);
+		const elapsedWait = async (readerId: string) => {
+			const jobs = [manager.getJob(taskId)!, manager.getJob(bashId)!];
+			const tails = await collectElapsedTails(store, readerId, jobs, Date.now());
+			const text = renderWait(jobs, new Map(tails.jobs.map(row => [row.jobId, row])));
+			tails.session.commit(tails.picks);
+			return text;
+		};
+
+		const first = await elapsedWait(SELF_ID);
+		expect(first).toMatch(/ — \S+ · running read · last request \S+ ago · 12 req\n\+12 req since launch\n/);
+		expect(first.match(/no output since launch/g)).toHaveLength(1);
+		expect(first).toMatch(
+			new RegExp(
+				`- \`${RegExp.escape(bashId)}\` \\[bash\\] — bun test — up \\S+; no deadline\nno output since launch`,
+			),
+		);
+
+		await report(20);
+		expect(await elapsedWait(SELF_ID)).toContain("20 req\n+8 req since last wait\n");
+		expect(await elapsedWait(SELF_ID)).toContain("20 req\nno new request since last wait\n");
+		expect(await elapsedWait("Other")).toContain("20 req\n+20 req since launch\n");
+	});
+
+	test("a running task row counts its accepted yield sections and points at agent:// to read them", async () => {
+		const jobId = await running(
+			"task",
+			"Reviewer",
+			[
+				{
+					requests: 4,
+					extractedToolData: {
+						yield: [
+							{ type: ["findings"], data: {} },
+							{ status: "aborted", error: "gave up" },
+							{ type: ["summary"], data: {} },
+						],
+					},
+				},
+			],
+			{ agentId: "Reviewer" },
+		);
+		expect(rowOf(jobId)).toMatch(/ · 4 req · 2 sections yielded \(agent:\/\/Reviewer\)$/);
+		const oneId = await running("task", "Scout", [{ requests: 1, extractedToolData: { yield: [{ data: {} }] } }], {
+			agentId: "Scout",
+		});
+		expect(rowOf(oneId)).toMatch(/ · 1 req · 1 section yielded \(agent:\/\/Scout\)$/);
 	});
 
 	test("a cost below one cent reads <$0.01, not $0.00", async () => {
 		const jobId = await running("task", "Cheap", [{ requests: 2, cost: 0.0031 }]);
-		expect(rowOf(jobId)).toMatch(/ — \S+ · 2 req · <\$0\.01$/);
+		expect(rowOf(jobId)).toMatch(/ — \S+ · waiting for model · 2 req · <\$0\.01$/);
 	});
 
 	test("a task waiting on an automatic retry reports the countdown without the provider error", async () => {
