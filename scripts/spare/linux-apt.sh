@@ -22,7 +22,8 @@
 # deb of that name already in the pool with other content fails the run (a packaging change needs a new version). Only
 # /dists is invalidated: no pool object changes under a cached index, and the pruned debs are removed only after it.
 #   tag event  the pushed v<upstream>-spare.<n> tag; publishes. The tag starts this pipeline and fork-release.yml at once,
-#              so it waits (up to DEB_WAIT_MINUTES, 40) until the release holds both debs, fully uploaded.
+#              so it waits (up to DEB_WAIT_MINUTES, 40, at most 45 so the tap token minted before the wait still
+#              serves the download) until the release holds both debs, fully uploaded and with their sha256 computed.
 #   manual     the TAG variable; publishes unless DRY_RUN is set (1): the debs are downloaded, the pool read, and the
 #              indexes built, signed and printed; nothing is uploaded. It does not wait: the release must hold the debs
 #              (backfill them first with fork-release.yml, DRY_RUN=false). Without TAG there is nothing to publish and the
@@ -72,19 +73,24 @@ trap 'rm -rf "$work"' EXIT
 # the token's hour.
 app_token=$("$sesame" mint "$repo")
 gh() { GH_TOKEN=$app_token command gh "$@"; }
-# Each deb as "<name> <sha256>" once the release holds it fully uploaded; the release may not exist yet.
+# Each asset as "<name> <sha256>" once the release holds it fully uploaded and GitHub has computed its digest (which it
+# does asynchronously); the release may not exist yet.
 uploaded() {
   gh release view "$release" --repo "$repo" --json assets \
-    --jq '.assets[] | select(.state == "uploaded") | "\(.name) \((.digest // "") | sub("^sha256:"; ""))"' 2>/dev/null || true
+    --jq '.assets[] | select(.state == "uploaded" and .digest != null) | "\(.name) \(.digest | sub("^sha256:"; ""))"' \
+    2>/dev/null || true
 }
 wanted=""
 for arch in $arches; do wanted+="${package}_${version}_${arch}.deb"$'\n'; done
 have_all() { [ -z "$(comm -23 <(printf '%s' "$wanted" | sort) <(printf '%s\n' "$1" | awk 'NF { print $1 }' | sort))" ]; }
 assets="$(uploaded)"
 if [ "$CI_PIPELINE_EVENT" = tag ]; then
-  deadline=$((SECONDS + 60 * ${DEB_WAIT_MINUTES:-40}))
+  wait_minutes=${DEB_WAIT_MINUTES:-40}
+  [[ $wait_minutes =~ ^[0-9]+$ ]] && [ "$wait_minutes" -le 45 ] \
+    || { echo "FATAL: DEB_WAIT_MINUTES=$wait_minutes: at most 45, the tap token minted before the wait lasts 1 h" >&2; exit 1; }
+  deadline=$((SECONDS + 60 * wait_minutes))
   until have_all "$assets"; do
-    [ "$SECONDS" -lt "$deadline" ] || { echo "FATAL: $release of $repo still lacks the debs after ${DEB_WAIT_MINUTES:-40} min: fork-release.yml's linux job did not attach them; once it has, re-run this as a manual run with TAG=$tag" >&2; exit 1; }
+    [ "$SECONDS" -lt "$deadline" ] || { echo "FATAL: $release of $repo still lacks the debs after $wait_minutes min: fork-release.yml's linux job did not attach them; once it has, re-run this as a manual run with TAG=$tag" >&2; exit 1; }
     echo "waiting for fork-release.yml to attach the debs to $release"
     sleep 60
     assets="$(uploaded)"
