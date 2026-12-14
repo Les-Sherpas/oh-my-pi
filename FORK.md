@@ -68,11 +68,9 @@ The repository is public, so GitHub's standard hosted runners cost nothing; the 
   `Les-Sherpas/homebrew-tap` only, contents read-write), `MACOS_SIGNING_P12` and `MACOS_SIGNING_P12_PASSWORD`,
   `APPLE_ID`, `APPLE_APP_PASSWORD` and `APPLE_TEAM_ID` (see "Signing and credentials"), `APT_SIGNING_KEY`,
   `APT_AWS_ACCESS_KEY_ID`, `APT_AWS_SECRET_ACCESS_KEY`, `APT_CLOUDFRONT_DISTRIBUTION_ID`.
-- **Woodpecker** (`.woodpecker/`, repository 40 on ci.sherpas.com) built everything before. `check.yaml` still runs on
-  pull requests, duplicating `fork-check.yml`; `linux-deb.yaml` runs on manual runs only, the Linux fallback should a
-  GitHub release fail. The darwin build is GitHub's alone: Woodpecker holds neither the Developer ID identity nor the
-  notarization credentials. `.woodpecker/`, `scripts/spare/gh-app-token.sh` and linux-deb.sh's GitHub App branch go once
-  a release published by GitHub Actions has succeeded.
+- **Woodpecker** (`.woodpecker/`, repository 40 on ci.sherpas.com) built everything before. Since the first release
+  GitHub Actions published, it runs `check.yaml` alone, duplicating `fork-check.yml`, which reads no secret; the
+  repository holds no Woodpecker secret. A release, its dry run and a backfill are GitHub's alone.
 
 ## Release
 
