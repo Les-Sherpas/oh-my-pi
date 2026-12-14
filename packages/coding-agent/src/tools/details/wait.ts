@@ -61,6 +61,12 @@ export interface JobSnapshot {
 	stage?: string;
 	/** Running task only: assistant requests so far; see `AgentProgress.requests`. */
 	requests?: number;
+	/** Running task only: ms since the latest request started or ended, at snapshot time; see `AgentProgress.lastRequestAtMs`. */
+	lastRequestAgeMs?: number;
+	/** Running task only: what the agent does now — `running <tool>`, `thinking`, `writing`, or `waiting for model`. */
+	activity?: string;
+	/** Running task only: accepted, non-aborted `yield` items so far; readable now at `agent://<agentUrlId>`. */
+	yieldedSections?: number;
 	/** Running task only: cumulative cost in USD; see `AgentProgress.cost`. */
 	cost?: number;
 	/** Running task only: latest per-turn context size; see `AgentProgress.contextTokens`. */

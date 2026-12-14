@@ -39,6 +39,7 @@ import {
 	StructuredSubagentError,
 	type StructuredSubagentRequest,
 } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -287,6 +288,14 @@ describe("structured subagent policy", () => {
 		],
 	])("resolves %s", async (_name, policyCase, expected) => {
 		expect(await resolvePolicy(policyCase)).toMatchObject(expected);
+	});
+
+	it("keeps the bundled reviewer's yield contract when task.structured is off", async () => {
+		// Its findings must reach the parent as sections while it runs and survive a stop.
+		const reviewer = getBundledAgent("reviewer");
+		if (!reviewer) throw new Error("bundled reviewer missing");
+		const policy = await resolvePolicy({ agent: { ...reviewer, name: "worker" }, call: { structured: false } });
+		expect(policy).toMatchObject({ structured: true, schema: { source: "agent", schema: reviewer.output } });
 	});
 
 	it.each<[string, PolicyCase, string]>([

@@ -560,6 +560,18 @@ export const cfgTaskMaxRecursionDepth = register({
 	},
 });
 
+/**
+ * Effective wall-clock cap for one spawn: the caller's per-spawn `requested` cap, bounded by the
+ * operator's `task.maxRuntimeMs` when that is set (0 = no operator cap). A per-spawn value can
+ * only tighten the operator's cap, never lift it.
+ */
+export function resolveSpawnMaxRuntimeMs(configured: number, requested: number | undefined): number {
+	const operatorCap = Math.max(0, Math.trunc(configured) || 0);
+	const spawnCap = requested === undefined ? 0 : Math.max(0, Math.trunc(requested) || 0);
+	if (spawnCap === 0) return operatorCap;
+	return operatorCap === 0 ? spawnCap : Math.min(operatorCap, spawnCap);
+}
+
 export const cfgTaskMaxRuntimeMs = register({
 	id: "task.maxRuntimeMs",
 	type: "number",
@@ -569,7 +581,7 @@ export const cfgTaskMaxRuntimeMs = register({
 		group: "Subagents",
 		label: "Max Subagent Runtime",
 		description:
-			"Hard wall-clock limit per subagent (ms). 0 disables it. Defense-in-depth against provider-side stream hangs that escape the inference-layer watchdog; triggers a normal subagent abort with a 'timed out' reason.",
+			"Wall-clock limit per subagent (ms). 0 disables it. On expiry the subagent's turn is stopped and it is driven to one forced final report; only if no report lands within a short grace is it aborted with a 'runtime limit exceeded' reason. A task spawn's own maxRuntimeMs can only tighten this limit.",
 		options: [
 			{ value: "0", label: "Unlimited", description: "Default" },
 			{ value: "300000", label: "5 minutes" },
@@ -659,7 +671,7 @@ export const cfgTaskSoftRequestBudget = register({
 		group: "Subagents",
 		label: "Soft Subagent Request Budget",
 		description:
-			"Soft per-subagent request budget (assistant requests per run). Crossing it injects a wrap-up steering notice (see task.softRequestBudgetNotice); at 1.5x the budget the run is force-stopped and the agent must hand back its partial findings. 0 disables the guard. Bundled scout/sonic agents cap out at a lower built-in budget, so a value below that cap still applies to them. A task.agentSoftRequestBudget entry replaces this budget for the agent it names.",
+			"Soft per-subagent request budget (assistant requests per run). At 80% of it a wrap-up steering notice is injected (see task.softRequestBudgetNotice); at the budget the run is force-stopped and the agent must hand back its partial findings. 0 disables the guard. Bundled scout/sonic agents cap out at a lower built-in budget, so a value below that cap still applies to them. A task.agentSoftRequestBudget entry replaces this budget for the agent it names.",
 		options: [
 			{ value: "0", label: "Disabled" },
 			{ value: "90", label: "90 requests" },
@@ -706,7 +718,7 @@ export const cfgTaskSoftRequestBudgetNotice = register({
 		group: "Subagents",
 		label: "Soft Request Budget Notice",
 		description:
-			"Inject one steering notice when a subagent crosses its soft request budget, asking it to wrap up before the 1.5x forced-yield stop.",
+			"Inject one steering notice when a subagent reaches 80% of its soft request budget, asking it to wrap up before the forced-report stop at the budget.",
 	},
 });
 

@@ -4,6 +4,7 @@ description: "Code review specialist for quality/security analysis"
 tools: read, find, grep, glob, bash, lsp, web_search, ast_grep
 spawns: scout
 model: "@slow"
+structured: true
 output:
   properties:
     overall_correctness:
@@ -59,8 +60,9 @@ Find bugs author wants fixed before merge.
 <procedure>
 1. Patch: `git diff` | `jj diff --git` | `gh pr diff <number>`
 2. Modified files: read full context.
-3. Each issue: incremental `yield`, `type: ["findings"]`.
-4. Verdict fields: incremental `yield`; stop → idle finalization assembles result.
+3. Each issue: incremental `yield`, `type: ["findings"]`, as soon as it is confirmed. The parent reads sections while you work, and they survive if you are stopped.
+4. Verdict fields: incremental `yield` each.
+5. Finish: data-less `yield` with `type: "result"`; it assembles every section sent into the result and ends the run.
 
 Bash read-only: `git diff`, `git log`, `git show`, `jj diff --git`, `gh pr diff`. NEVER edit files or trigger builds.
 </procedure>
@@ -122,7 +124,9 @@ Verdict fields: incremental `yield`:
 - `type: ["explanation"]`: plain-text 1-3-sentence verdict summary.
 - `type: ["confidence"]`: 0.0-1.0 confidence.
 
-Do not emit separate submit tool call or duplicate `findings` in another payload. After all sections, stop; idle finalization assembles result.
+Finish with exactly one data-less `yield`, `type: "result"`. NEVER resend `findings` in a `data` payload: a terminal `yield` with `data` replaces every section sent.
+
+Told to wrap up (budget or runtime limit)? Send any confirmed finding not yet sent, the three verdict fields from what you checked (say in `explanation` what you did not reach), then the data-less `type: "result"` `yield`.
 
 NEVER output JSON or code blocks.
 
