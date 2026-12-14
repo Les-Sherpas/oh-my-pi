@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Packages the Linux omp binaries of one fork release as omp_<version>_{amd64,arm64}.deb and attaches binaries and debs
 # to the release `omp-<tag>` of Les-Sherpas/homebrew-tap, creating it when missing (.github/workflows/fork-release.yml,
-# job linux; .woodpecker/linux-deb.yaml). The
+# job linux). The
 # binaries are the ones linux-build.sh built from the tag's tree into release-tree/dist/spare/<version>/, checked against
 # that build's SHA256SUMS; a binary the release already holds (an earlier run) is packaged instead, so the debs always
 # carry what the release serves (a rebuild is not byte-identical). Nothing here waits for the darwin build: fork-release.yml's
@@ -16,10 +16,9 @@
 #              debs, leaves them in dist/ for the apt step, and attaches nothing.
 # Binaries and debs are immutable per version: a re-run attaches only what is missing, and a deb of the same name with
 # other content fails the run.
-# The tap token reaches gh alone (never the environment nfpm runs in); it reads and creates the release, and uploads the
-# missing assets. On GitHub Actions it is HOMEBREW_TAP_TOKEN, a PAT scoped to the tap. On Woodpecker, GH_APP_ID and
-# GH_APP_PEM (gh_app_id, gh_app_pem) mint a 1 h installation token of the GitHub App les-sherpas-woodpecker-ci right
-# before the first gh call, and the key is unset once it is minted.
+# The tap token, HOMEBREW_TAP_TOKEN (a PAT scoped to the tap, secret of the `release` environment), reaches gh alone
+# (never the environment nfpm runs in) and leaves the environment once read; it reads and creates the release, and
+# uploads the missing assets.
 set -euo pipefail
 
 publish=1
@@ -41,15 +40,12 @@ top=$PWD
 
 . scripts/spare/linux-gh.sh
 # Taken right before the gh calls; gh gets it per call, nothing else sees it.
-if [ -n "${HOMEBREW_TAP_TOKEN:-}" ]; then
-  tap_token=$HOMEBREW_TAP_TOKEN
-elif [ -n "${GH_APP_ID:-}" ]; then
-  tap_token=$(bash scripts/spare/gh-app-token.sh "$repo")
-else
-  echo "FATAL: no tap token: HOMEBREW_TAP_TOKEN (GitHub Actions) and GH_APP_ID (Woodpecker) are both empty" >&2
+if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+  echo "FATAL: no tap token: HOMEBREW_TAP_TOKEN (secret of the release environment) is empty" >&2
   exit 1
 fi
-unset HOMEBREW_TAP_TOKEN GH_APP_ID GH_APP_PEM
+tap_token=$HOMEBREW_TAP_TOKEN
+unset HOMEBREW_TAP_TOKEN
 gh() { GH_TOKEN=$tap_token command gh "$@"; }
 
 # The release may not exist yet: this workflow creates it (at the end, unless DRY_RUN).
