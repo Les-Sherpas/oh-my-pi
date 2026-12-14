@@ -5,6 +5,18 @@
 ### Added
 
 - Page the RPC `get_entries` history with `limit` (1–256, default 100) and `before`, newest-first under a byte budget, instead of reading a long session in one 64 MiB frame: each page reports `hasMore` and `totalEntries`, and an entry larger than the budget comes back alone flagged rather than dropped.
+- Give one `task` spawn its own wall-clock limit with `maxRuntimeMs`; it can only tighten `task.maxRuntimeMs`, never lift it.
+
+### Changed
+
+- When a subagent's runtime limit (`task.maxRuntimeMs`) expires, it is stopped and asked for one final report of what it has, as at its request budget, instead of failing with nothing; it fails only if no report comes within a short grace.
+- A subagent is now stopped for its final report when it reaches its soft request budget (`task.softRequestBudget`) instead of at 1.5× it, and the wrap-up notice comes at 80% of the budget.
+- The bundled `reviewer` agent always returns its findings through `yield`, even with `task.structured` off, so the parent can read them while it works and keeps them if it is stopped.
+
+### Fixed
+
+- A running subagent in `wait`, the job list and `proc://` now shows what it does (`running bash`, `thinking`, `writing`, `waiting for model`), how long ago its last model request was, and in a `wait` that ran out how many requests it made since your previous wait, instead of "no output since launch". Once it has yielded sections, the row counts them and names the `agent://` handle to read them before it finishes.
+- A session resumed with `--resume` or `--continue` (RPC hosts included) now goes on with the subagents its previous process left mid-turn, as `--restore` does, even when the parent itself was idle; before, they were silently dropped. A subagent that cannot go on (an isolated worktree run, a mismatched transcript, or a revival that fails) is reported to its parent as a failed `task` result for the same job id, carrying its yielded sections, latest assistant text and request count.
 
 ## [19.6.0] - 2026-12-12
 

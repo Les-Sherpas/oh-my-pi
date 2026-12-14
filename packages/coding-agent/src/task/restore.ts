@@ -18,11 +18,21 @@
  * restored turn was cut off in the `task` call that spawned such subagents does not
  * replay that call ({@link ContinuingSubagents}): it would spawn them a second time.
  *
+ * A subagent cut off mid-turn that cannot be revived (isolated, no `session_init`,
+ * a registry entry that does not match its transcript, or a revival that fails) is
+ * not dropped: its parent receives a failed `async-result` for the job id it knew,
+ * carrying the subagent's recorded yields, latest assistant text and request count.
+ *
+ * Every resume of a session runs this subagent recovery ({@link recoverSubagents}):
+ * an RPC host's `--resume` and an interactive `--resume`/`--continue` too, since the
+ * activation they record moves the boundary past the cut-off subagents for good.
+ * `--restore` also goes on with the session's own interrupted turn.
+ *
  * `/restart` relaunches with `--restore` after a teardown that cuts every running
  * turn off as a process exit does, so a restart and a crash go on the same way.
  */
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { errorMessage, logger, prompt } from "@oh-my-pi/pi-utils";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
@@ -36,13 +46,16 @@ import {
 import type { PersistedSessionInit, SessionEntry } from "../session/session-entries";
 import { extractSessionInit } from "../session/session-manager";
 import { customSessionStorage } from "../session/session-storage";
-import { collectSubSessions } from "../session/sub-sessions";
+import { collectSubSessions, type SubSession } from "../session/sub-sessions";
+import lostInRestartTemplate from "../prompts/tools/task-lost-in-restart.md" with { type: "text" };
 import type { EventBus } from "../utils/event-bus";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
 import { persistedAgentDefinition, persistedAgentName } from "./persisted-revive";
 import { readStepProgress } from "./steps";
 import { formatTaskResultSummary } from "./result-summary";
 import { cfgTaskMaxRuntimeMs } from "./settings";
+import type { SingleResult } from "./task-details";
+import { lastAssistantText, yieldSections } from "./transcript-progress";
 import { buildWorkPoolOutputSchema } from "./workpool-yield";
 
 const SUBAGENT_REACTIVATION_CUSTOM_TYPE = "subagent_reactivation";
@@ -84,12 +97,18 @@ export interface RestoreOptions {
 	subagentEventBus?: EventBus;
 }
 
+/** What resuming a session did with the subagents its last process left mid-turn. */
+export interface SubagentRecovery {
+	/** Ids of the subagents that go on with their turns, parents before their children. */
+	subagents: string[];
+	/** Ids of the subagents that cannot go on, reported to their parents as failed `task` jobs. */
+	lost: string[];
+}
+
 /** What `omp --restore` went on with. */
-export interface RestoreOutcome {
+export interface RestoreOutcome extends SubagentRecovery {
 	/** The session's own interrupted turn goes on. */
 	turn: boolean;
-	/** Ids of the subagents that go on with theirs, parents before their children. */
-	subagents: string[];
 }
 
 /**
@@ -98,15 +117,92 @@ export interface RestoreOutcome {
  * a resumed turn waiting on such a job finds it), then its own interrupted turn.
  */
 export async function restoreSession(session: AgentSession, options: RestoreOptions = {}): Promise<RestoreOutcome> {
+	const { revivals, lost } = await recoverInterrupted(session, options);
+	const turn = await session.restoreInterruptedTurn(continuingOf(MAIN_AGENT_ID, revivals));
+	return { turn, subagents: revivals.map(revival => revival.id), lost };
+}
+
+/**
+ * Recover the subagents `session`'s last process left mid-turn, without touching the
+ * session's own turn: each revivable one goes on as a background job of its parent,
+ * each other one is reported to its parent as a failed `task` job.
+ */
+export async function recoverSubagents(session: AgentSession, options: RestoreOptions = {}): Promise<SubagentRecovery> {
+	const { revivals, lost } = await recoverInterrupted(session, options);
+	return { subagents: revivals.map(revival => revival.id), lost };
+}
+
+async function recoverInterrupted(
+	session: AgentSession,
+	options: RestoreOptions,
+): Promise<{ revivals: Revival[]; lost: string[] }> {
 	const manager = session.asyncJobManager;
-	let revivals: Revival[] = [];
-	if (manager) {
-		revivals = await findRevivals(session);
-		for (const revival of revivals) await startRevival(session, manager, revival, revivals, options);
+	if (!manager) return { revivals: [], lost: [] };
+	const { revivals, lost } = await findInterrupted(session);
+	for (const revival of revivals) await startRevival(session, manager, revival, revivals, options);
+	for (const subagent of lost) {
+		manager.publishFailed("task", subagent.id, lostReport(subagent), {
+			id: subagent.id,
+			agentId: subagent.id,
+			ownerId: subagent.ownerId,
+		});
 	}
 	if (revivals.length > 0) logger.info("Restored interrupted subagents", { ids: revivals.map(r => r.id) });
-	const turn = await session.restoreInterruptedTurn(continuingOf(MAIN_AGENT_ID, revivals));
-	return { turn, subagents: revivals.map(revival => revival.id) };
+	if (lost.length > 0) logger.warn("Interrupted subagents cannot be revived; reported as failed", { lost });
+	return { revivals, lost: lost.map(subagent => subagent.id) };
+}
+
+/** A subagent its last process left mid-turn that cannot go on, and why. */
+interface LostSubagent {
+	id: string;
+	/** The agent its result goes to. */
+	ownerId: string;
+	agentName: string;
+	task: string;
+	entries: readonly SessionEntry[];
+	reason: string;
+}
+
+/**
+ * The failed `<task-result>` a parent receives for `subagent`: the reason, its request
+ * count, and what its transcript shows it produced (accepted yields, latest text).
+ */
+function lostReport(subagent: LostSubagent): string {
+	const { id, entries, reason } = subagent;
+	const messages = entries.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+	const sections = yieldSections(messages);
+	const lastText = lastAssistantText(messages);
+	const requests = messages.filter(message => message.role === "assistant").length;
+	const first = entries.find(entry => entry.type === "message");
+	const start = first ? Date.parse(first.timestamp) : Number.NaN;
+	const end = lastMessageTime(entries);
+	const durationMs = Number.isFinite(start) && end !== undefined ? Math.max(0, end - start) : 0;
+	const output = prompt.render(lostInRestartTemplate, {
+		id,
+		reason,
+		requests,
+		sections,
+		lastText,
+		empty: sections.length === 0 && !lastText,
+	});
+	return formatTaskResultSummary(
+		{
+			index: 0,
+			id,
+			agent: subagent.agentName,
+			agentSource: "user",
+			task: subagent.task,
+			exitCode: 1,
+			output,
+			stderr: "",
+			truncated: false,
+			durationMs,
+			tokens: 0,
+			requests,
+			error: `lost when its parent's process ended: ${reason}`,
+		},
+		{ totalDurationMs: durationMs },
+	);
 }
 
 /** A subagent its last process left mid-turn that can go on. */
@@ -128,17 +224,24 @@ function continuingOf(ownerId: string, revivals: readonly Revival[]): Continuing
 	return calls;
 }
 
+/** The agent `sub` reports to: its registry parent, else the transcript it nests under. */
+function ownerOf(sub: SubSession, ref: AgentRef | undefined, subSessions: Record<string, SubSession>): string {
+	if (ref?.parentId) return ref.parentId;
+	return sub.parent === null ? MAIN_AGENT_ID : (subSessions[sub.parent]?.agentId ?? MAIN_AGENT_ID);
+}
+
 /**
- * Every subagent of `session` that its last process left mid-turn and that can go on
- * (see the module docs), parents before their children. None for a session without a file.
+ * Every subagent of `session` that its last process left mid-turn (see the module
+ * docs), parents before their children: those that can go on, and those that cannot.
+ * None for a session without a file.
  */
-async function findRevivals(session: AgentSession): Promise<Revival[]> {
+async function findInterrupted(session: AgentSession): Promise<{ revivals: Revival[]; lost: LostSubagent[] }> {
 	const sessionFile = session.sessionManager.getSessionFile();
-	if (!sessionFile) return [];
+	if (!sessionFile) return { revivals: [], lost: [] };
 	const previous = previousActivation(session.sessionManager.getEntries());
 	if (previous === undefined) {
 		logger.debug("Previous session activation unknown; subagents not restored");
-		return [];
+		return { revivals: [], lost: [] };
 	}
 	const registry = AgentRegistry.global();
 	const storage = customSessionStorage(session.sessionManager.getStorage?.());
@@ -150,6 +253,7 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 	// Parents first: a child's result is delivered to its parent's session.
 	const keys = Object.keys(subSessions).sort((a, b) => a.split("/").length - b.split("/").length);
 	const revivals: Revival[] = [];
+	const lost: LostSubagent[] = [];
 	for (const key of keys) {
 		const sub = subSessions[key]!;
 		if (sub.aborted || !hasRestorableTurn(sub.entries)) continue;
@@ -161,20 +265,30 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 		const ref = registry.get(id);
 		const init = extractSessionInit(sub.entries);
 		const expectedFile = path.resolve(sessionFile.slice(0, -6), `${key}.jsonl`);
-		if (
-			!ref?.sessionFile ||
-			ref.kind !== "sub" ||
-			agentTranscriptStorage(ref) !== storage ||
-			path.resolve(ref.sessionFile) !== expectedFile ||
-			!init ||
-			init.isolated
-		) {
-			logger.debug("Interrupted subagent cannot be revived; not restored", { id });
+		const reason = !init
+			? "its transcript has no spawn record to rebuild it from"
+			: init.isolated
+				? "it ran in an isolated worktree, which does not outlive its process"
+				: !ref?.sessionFile ||
+					  ref.kind !== "sub" ||
+					  agentTranscriptStorage(ref) !== storage ||
+					  path.resolve(ref.sessionFile) !== expectedFile
+					? "its registry entry does not match its transcript"
+					: undefined;
+		if (reason !== undefined || !ref?.sessionFile || !init) {
+			lost.push({
+				id,
+				ownerId: ownerOf(sub, ref, subSessions),
+				agentName: ref && init ? persistedAgentName(ref.displayName, init) : (init?.agent ?? id),
+				task: init?.task ?? "",
+				entries: sub.entries,
+				reason: reason ?? "its registry entry does not match its transcript",
+			});
 			continue;
 		}
 		revivals.push({ id, ref, sessionFile: ref.sessionFile, init, entries: sub.entries });
 	}
-	return revivals;
+	return { revivals, lost };
 }
 
 /**
@@ -200,27 +314,42 @@ async function startRevival(
 		"task",
 		id,
 		async ({ signal }) => {
-			const result = await runSubagentFollowUpTurn({
-				id,
-				agent: persistedAgentDefinition(ref.displayName, init),
-				message: init.task,
-				restore: true,
-				continuing,
-				steps,
-				workPoolYieldItems: init.workPoolYieldItems,
-				// A workpool worker's `session_init` keeps its first batch's keyed schema; the batch
-				// it was cut off in is the one its items name, and its yields are keyed to those.
-				outputSchema: init.workPoolYieldItems
-					? buildWorkPoolOutputSchema(init.workPoolYieldItems)
-					: init.outputSchema,
-				outputSchemaMode: init.outputSchemaMode,
-				signal,
-				eventBus: options.eventBus,
-				subagentEventBus: options.subagentEventBus,
-				artifactsDir: path.dirname(sessionFile),
-				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
-				...softRequestBudgetFor(agentName, session.settings),
-			});
+			let result: SingleResult;
+			try {
+				result = await runSubagentFollowUpTurn({
+					id,
+					agent: persistedAgentDefinition(ref.displayName, init),
+					message: init.task,
+					restore: true,
+					continuing,
+					steps,
+					workPoolYieldItems: init.workPoolYieldItems,
+					// A workpool worker's `session_init` keeps its first batch's keyed schema; the batch
+					// it was cut off in is the one its items name, and its yields are keyed to those.
+					outputSchema: init.workPoolYieldItems
+						? buildWorkPoolOutputSchema(init.workPoolYieldItems)
+						: init.outputSchema,
+					outputSchemaMode: init.outputSchemaMode,
+					signal,
+					eventBus: options.eventBus,
+					subagentEventBus: options.subagentEventBus,
+					artifactsDir: path.dirname(sessionFile),
+					maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
+					...softRequestBudgetFor(agentName, session.settings),
+				});
+			} catch (error) {
+				if (signal.aborted) throw error;
+				throw new AsyncJobError(
+					lostReport({
+						id,
+						ownerId: ref.parentId ?? MAIN_AGENT_ID,
+						agentName,
+						task: init.task,
+						entries: revival.entries,
+						reason: `its revival failed: ${errorMessage(error)}`,
+					}),
+				);
+			}
 			const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 			const structuredOutput = result.structuredOutput;
 			if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {

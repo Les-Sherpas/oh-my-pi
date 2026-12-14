@@ -1,24 +1,24 @@
-{% if budgetStop %}
+{% if wrapUpStop %}
 {% if structured %}
 {% if workPool %}
 <system-reminder>
-Request budget crossed; in-flight turn stopped → forced wrap-up. MUST call `yield` NOW; only one more `yield` is accepted and it ends the run.
+{% if runtimeStop %}Runtime limit reached{% else %}Request budget reached{% endif %}; in-flight turn stopped → forced wrap-up. MUST call `yield` NOW; only one more `yield` is accepted and it ends the run.
 
 - Send the item you can complete: `yield` its numbered `key` with the report in `data`, `type` omitted. If blocked on that item, `yield` its `key` with `error`.
 - Do NOT call another tool or resume assignment; do not investigate further.
 </system-reminder>
 {% else %}
 <system-reminder>
-Request budget crossed; in-flight turn stopped → forced wrap-up. MUST call `yield` NOW with best final report from completed work.
+{% if runtimeStop %}Runtime limit reached{% else %}Request budget reached{% endif %}; in-flight turn stopped → forced wrap-up. MUST call `yield` NOW with best final report from completed work.
 
 - Consolidate all gathered value; mark remaining gaps incomplete, do not investigate further.
 - Do NOT call another tool or resume assignment.
-- Terminal `yield` only: report in `data`, `type` omitted.
+- Terminal `yield` only: report in `data`, `type` omitted. It replaces sections already sent, so include their content; or, when the sections already sent are the report, finalize them with a data-less `yield`, `type: "result"`.
 </system-reminder>
 {% endif %}
 {% else %}
 <system-reminder>
-Request budget crossed; in-flight turn stopped → forced wrap-up. Tools disabled. Reply NOW with best final report from completed work; this message is your result.
+{% if runtimeStop %}Runtime limit reached{% else %}Request budget reached{% endif %}; in-flight turn stopped → forced wrap-up. Tools disabled. Reply NOW with best final report from completed work; this message is your result.
 
 - Consolidate all gathered value; mark remaining gaps incomplete, do not investigate further.
 </system-reminder>

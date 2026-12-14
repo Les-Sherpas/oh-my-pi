@@ -65,6 +65,7 @@ export const taskItemSchema = type({
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
+	"maxRuntimeMs?": "number.integer > 0",
 	"+": "delete",
 });
 const taskItemSchemaIsolated = type({
@@ -75,6 +76,7 @@ const taskItemSchemaIsolated = type({
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
+	"maxRuntimeMs?": "number.integer > 0",
 	"isolated?": "boolean",
 	"+": "delete",
 });
@@ -87,6 +89,7 @@ export const taskSchema = type({
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
+	"maxRuntimeMs?": "number.integer > 0",
 	"isolated?": "boolean",
 	"+": "delete",
 });
@@ -98,6 +101,7 @@ const taskSchemaNoIsolation = type({
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
+	"maxRuntimeMs?": "number.integer > 0",
 	"+": "delete",
 });
 function guardBatchAgent(schema: BaseType): BaseType {
@@ -177,6 +181,7 @@ function createTaskSchema(options: {
 				...schemaFields,
 				...toolsField,
 				...gatedFields,
+				"maxRuntimeMs?": "number.integer > 0",
 				"isolated?": "boolean",
 				"+": "delete",
 			});
@@ -197,6 +202,7 @@ function createTaskSchema(options: {
 			...schemaFields,
 			...toolsField,
 			...gatedFields,
+			"maxRuntimeMs?": "number.integer > 0",
 			"+": "delete",
 		});
 		return guardBatchAgent(
@@ -217,6 +223,7 @@ function createTaskSchema(options: {
 			...schemaFields,
 			...toolsField,
 			...gatedFields,
+			"maxRuntimeMs?": "number.integer > 0",
 			"isolated?": "boolean",
 			"+": "delete",
 		});
@@ -230,6 +237,7 @@ function createTaskSchema(options: {
 		...schemaFields,
 		...toolsField,
 		...gatedFields,
+		"maxRuntimeMs?": "number.integer > 0",
 		"+": "delete",
 	});
 }
