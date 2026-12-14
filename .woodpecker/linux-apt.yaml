@@ -1,0 +1,49 @@
+# Publishes the omp debs of a fork release to the apt repository (https://apt.sherpas.com, suite `omp`) once
+# .github/workflows/fork-release.yml (job linux) attached them to the tap release omp-<tag>. See
+# scripts/spare/linux-apt.sh for the wait, the indexes it builds, the signature and what it uploads; the repository and
+# its bucket are described in that script's header. It runs here, not on GitHub Actions, because the credential broker
+# (sesame) serves the tailnet alone and no GitHub-hosted runner holds a tailnet key.
+#
+# Triggers (never pull_request: a pull request, from a fork or not, never reaches the handle):
+#   tag     v<upstream>-spare.<n> (a tag ruleset lets only repository admins push one): waits for the debs, publishes.
+#   manual  Run pipeline with TAG=v<upstream>-spare.<n> to publish a release that missed it; the release must hold the
+#           debs. DRY_RUN=1 beside it downloads the debs, builds, signs and prints the indexes, and uploads nothing.
+#           Without TAG it does nothing and succeeds.
+# Secrets, events tag and manual: `sesame_client`, the credential broker's handle for client oh-my-pi (a 1 h GitHub App
+# installation token with Contents read on Les-Sherpas/homebrew-tap, minted right before the wait and handed to gh
+# alone, reads the debs; <= 1 h credentials of the AWS role apt-publisher: list, get, put and delete on the bucket,
+# CloudFront invalidation on the apt distribution only; the broker's signing oracle signs Release with the ed25519 apt
+# key, which never leaves the broker, and the signatures are checked against the pinned .woodpecker/sherpas-apt.asc; the
+# handle is dropped from the environment once the AWS credentials are fetched and handed to the oracle call alone), and
+# `apt_cloudfront_distribution_id`. APT_BUCKET is a plain variable. apt_cloudfront_distribution_id holds the placeholder
+# UNSET until the real value is stored; a publish with the placeholder stops before it uploads.
+when:
+  - event: tag
+    ref: refs/tags/v*-spare.*
+  - event: manual
+
+variables:
+  - &secrets
+    SESAME_URL: http://172.17.0.1:1055
+    SESAME_HANDLE:
+      from_secret: sesame_client
+    APT_DISTRIBUTION_ID:
+      from_secret: apt_cloudfront_distribution_id
+    APT_BUCKET: sherpas-apt
+
+steps:
+  - name: sesame
+    image: ghcr.io/les-sherpas/sesame@sha256:079106a3c0a67341c0f320b150f67b3090f470ff0231f0321cc2e94d54afed2c
+    commands:
+      - mkdir -p .sesame && cp /usr/local/bin/sesame .sesame/sesame
+
+  - name: publish to the apt repository
+    image: debian:bookworm-slim
+    environment: *secrets
+    commands:
+      - |
+        set -eu
+        # The broker handle stays out of the environment of the package scripts.
+        env -u SESAME_HANDLE apt-get update -qq
+        env -u SESAME_HANDLE apt-get install -y -qq --no-install-recommends apt-utils awscli ca-certificates curl gnupg gzip >/dev/null
+      - bash scripts/spare/linux-apt.sh
