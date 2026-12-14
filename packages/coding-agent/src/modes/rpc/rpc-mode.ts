@@ -1724,6 +1724,12 @@ export interface RpcModeOptions {
 	createDictationController?: RpcDictationControllerFactory;
 	/** The session's MCP manager, so `/mcp` builtins resolve and reconnect live servers. */
 	mcpManager?: MCPManager;
+	/**
+	 * Recovers the subagents a resumed session's last process left mid-turn. Runs once the
+	 * session's events reach the client and before the first command, so a command waiting on
+	 * such a subagent's job finds it.
+	 */
+	recoverSubagents?: () => Promise<unknown>;
 }
 
 /**
@@ -3526,6 +3532,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// remains background-dispatched so abort_bash can overtake it. readRpcInputFrames reads line-by-line so a
 	// single malformed line is reported as an error frame and the loop keeps running instead of throwing out of
 	// the reader and killing the whole process (issue #5194).
+	if (options.recoverSubagents) {
+		try {
+			await options.recoverSubagents();
+		} catch (recoveryError) {
+			logger.warn("Interrupted subagents not recovered", { error: String(recoveryError) });
+		}
+	}
 	const held = heldFrames;
 	heldFrames = undefined;
 	for (const parsed of held) inputDispatcher.dispatch(parsed);

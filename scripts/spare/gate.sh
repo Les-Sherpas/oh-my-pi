@@ -31,6 +31,15 @@ gate_ts() {
     packages/coding-agent/test/system-prompt-sources.test.ts \
     packages/coding-agent/test/system-prompt-at-imports.test.ts \
     packages/coding-agent/test/plugin-marketplace-json.test.ts \
+    packages/coding-agent/test/task/executor-wall-clock.test.ts \
+    packages/coding-agent/test/task/executor-soft-budget.test.ts \
+    packages/coding-agent/test/task/executor-yield-loop.test.ts \
+    packages/coding-agent/test/task/task-guards.test.ts \
+    packages/coding-agent/test/task/spawn-max-runtime.test.ts \
+    packages/coding-agent/test/task/structured-subagent.test.ts \
+    packages/coding-agent/test/task/restore.test.ts \
+    packages/coding-agent/test/tools/wait-structured.test.ts \
+    packages/coding-agent/test/tools/proc-service.test.ts \
     packages/ai/test/credential-key-file.test.ts \
     packages/ai/test/credential-key-takeover.test.ts \
     packages/ai/test/credential-key-reader-record.test.ts \

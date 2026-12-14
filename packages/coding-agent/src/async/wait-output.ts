@@ -1,6 +1,7 @@
 import { escapeXmlAttribute, escapeXmlText, formatDuration, prompt } from "@oh-my-pi/pi-utils";
 import waitTailTemplate from "../prompts/tools/wait-tail.md" with { type: "text" };
 import { truncateToWidth } from "../utils/text-width";
+import { agentProgress } from "./agent-progress";
 import type { AsyncJob, AsyncJobManagerApi } from "./job-manager";
 import { jobOutputSources, primaryOutputSource } from "./job-output";
 
@@ -25,12 +26,16 @@ export interface TailReservation {
 }
 export interface TailSession {
 	readonly readerId: string;
+	/** Stage a task job's request count; it becomes this reader's baseline when the session commits. */
+	markRequests(jobId: string, generation: number, requests: number): void;
 	commit(picks: readonly TailPick[]): void;
 	release(): void;
 }
 interface JobCursor {
 	generation: number;
 	streams: Map<number, number>;
+	/** Task request count this reader saw at its last committed wait. */
+	requests?: number;
 }
 export class TailCursorStore {
 	readonly #readers = new Map<string, Map<string, JobCursor>>();
@@ -41,6 +46,12 @@ export class TailCursorStore {
 	consumed({ readerId, jobId, generation, streamId }: TailCursorKey): number {
 		const cursor = this.#readers.get(readerId)?.get(jobId);
 		return cursor?.generation === generation ? (cursor.streams.get(streamId) ?? 0) : 0;
+	}
+
+	/** Requests this reader saw at its last committed wait on the job, or `undefined` before its first. */
+	requestsSeen(readerId: string, jobId: string, generation: number): number | undefined {
+		const cursor = this.#readers.get(readerId)?.get(jobId);
+		return cursor?.generation === generation ? cursor.requests : undefined;
 	}
 
 	async reserve(readerId: string): Promise<TailSession> {
@@ -64,18 +75,29 @@ export class TailCursorStore {
 			}
 			let state = this.#readers.get(readerId);
 			if (!state) this.#readers.set(readerId, (state = new Map()));
+			const cursorFor = (jobId: string, generation: number): JobCursor => {
+				let job = state.get(jobId);
+				if (job?.generation !== generation) state.set(jobId, (job = { generation, streams: new Map() }));
+				return job;
+			};
+			const requestMarks: { jobId: string; generation: number; requests: number }[] = [];
 			return {
 				readerId,
 				release,
+				markRequests: (jobId, generation, requests) => {
+					requestMarks.push({ jobId, generation, requests });
+				},
 				commit: picks => {
 					if (!active) return;
 					try {
 						for (const { key, endLine } of picks) {
 							if (key.readerId !== readerId) continue;
-							let job = state.get(key.jobId);
-							if (job?.generation !== key.generation)
-								state.set(key.jobId, (job = { generation: key.generation, streams: new Map() }));
+							const job = cursorFor(key.jobId, key.generation);
 							job.streams.set(key.streamId, Math.max(job.streams.get(key.streamId) ?? 0, endLine));
+						}
+						for (const { jobId, generation, requests } of requestMarks) {
+							if (this.manager && this.manager.getJob(jobId)?.generation !== generation) continue;
+							cursorFor(jobId, generation).requests = requests;
 						}
 					} finally {
 						release();
@@ -134,6 +156,22 @@ export async function collectElapsedTails(
 			const jobId = job.id;
 			const key = (streamId: number) => ({ readerId, jobId, generation: job.generation, streamId });
 			const after = (id: number) => store.consumed(key(id));
+			if (job.type === "task") {
+				const record = agentProgress(job.latestDetails, job.agentId ?? jobId);
+				const requests = typeof record?.requests === "number" ? record.requests : 0;
+				const seen = store.requestsSeen(readerId, jobId, job.generation);
+				session.markRequests(jobId, job.generation, requests);
+				const quietText =
+					seen === undefined
+						? requests > 0
+							? `+${requests} req since launch`
+							: "no model request since launch"
+						: requests > seen
+							? `+${requests - seen} req since last wait`
+							: "no new request since last wait";
+				rows.push({ jobId, quietText });
+				continue;
+			}
 			const sources = job.type === "bash" || job.type === "eval" ? await jobOutputSources(job) : [];
 			signal?.throwIfAborted();
 			const source = primaryOutputSource(sources, after);
