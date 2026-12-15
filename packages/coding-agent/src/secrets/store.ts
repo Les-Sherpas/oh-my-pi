@@ -74,15 +74,11 @@ export class UserSecretStore {
 
 	static async open(agentDir = getAgentDir(), options: { cipher?: CredentialCipher } = {}): Promise<UserSecretStore> {
 		const dbPath = getAgentDbPath(agentDir);
-		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: agentDirMode() });
 		return openSqliteDatabase(
 			dbPath,
 			async db => {
-				try {
-					fs.chmodSync(dbPath, 0o600);
-				} catch {
-					// Ignore chmod failures (e.g., Windows)
-				}
+				hardenModeSync(dbPath, agentFileMode());
 				db.run(SCHEMA);
 				const cipher = await resolveCipher(db, options.cipher);
 				return new UserSecretStore(db, cipher);
