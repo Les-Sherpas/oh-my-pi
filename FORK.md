@@ -66,11 +66,12 @@ The repository is public, so GitHub's standard hosted runners cost nothing; the 
   admins create, move or delete `v*-spare.*` tags) or by a manual run, which needs write access. Each secret reaches only
   the step that needs it: `HOMEBREW_TAP_TOKEN` (fine-grained PAT,
   `Les-Sherpas/homebrew-tap` only, contents read-write), `MACOS_SIGNING_P12` and `MACOS_SIGNING_P12_PASSWORD`,
-  `APPLE_ID`, `APPLE_APP_PASSWORD` and `APPLE_TEAM_ID` (see "Signing and credentials"), `APT_SIGNING_KEY`,
-  `APT_AWS_ACCESS_KEY_ID`, `APT_AWS_SECRET_ACCESS_KEY`, `APT_CLOUDFRONT_DISTRIBUTION_ID`.
-- **Woodpecker** (`.woodpecker/`, repository 40 on ci.sherpas.com) built everything before. Since the first release
-  GitHub Actions published, it runs `check.yaml` alone, duplicating `fork-check.yml`, which reads no secret; the
-  repository holds no Woodpecker secret. A release, its dry run and a backfill are GitHub's alone.
+  `APPLE_ID`, `APPLE_APP_PASSWORD` and `APPLE_TEAM_ID` (see "Signing and credentials"). No apt credential is on
+  GitHub: the apt publish runs on Woodpecker (below).
+- **Woodpecker** (`.woodpecker/`, repository 40 on ci.sherpas.com) runs `check.yaml`, duplicating `fork-check.yml`,
+  which reads no secret, and `linux-apt.yaml`, the apt publish (see "apt"), on `v*-spare.*` tags only, never on manual
+  runs, pushes or pull requests. Its secrets (event tag) are `sesame_client_publish`, the credential broker's handle for
+  client `oh-my-pi:publish`, and `apt_cloudfront_distribution_id`. The build, the tap release, its dry run and a backfill of the debs are GitHub's.
 
 ## Release
 
@@ -124,17 +125,23 @@ version as is (`19.4.9-spare.2`): `dpkg` orders it after `19.4.9-spare.1` and be
 On a release tag, `fork-release.yml`'s `linux` job builds the Linux binaries itself (see "Release") and `linux-deb.sh`
 packages them as `omp_<version>_{amd64,arm64}.deb` with pinned nfpm (`scripts/spare/nfpm.yaml`).
 A binary already attached to the release by an earlier run is packaged instead of the fresh build. Binaries and debs go
-to the tap release `omp-v<version>`. The job's next step, `publish to the apt repository`
-(`scripts/spare/linux-apt.sh`, twin of Mimic's and Overlord's), takes those debs from the workspace's `dist/`, adds them to
-the bucket's `pool/omp/`, rebuilds and signs the indexes, and invalidates CloudFront. Being a step of the same job, a dry
-run, which attaches nothing, still builds and signs the apt indexes from the very debs a tag would publish. Debs are
-immutable: a re-run skips an identical deb and fails on different content. `linux-deb.sh` uses `HOMEBREW_TAP_TOKEN`; the
-apt step alone `APT_SIGNING_KEY`, `APT_AWS_ACCESS_KEY_ID`, `APT_AWS_SECRET_ACCESS_KEY` and
-`APT_CLOUDFRONT_DISTRIBUTION_ID`.
+to the tap release `omp-v<version>`; `linux-deb.sh` uses `HOMEBREW_TAP_TOKEN`. Debs are immutable: a re-run skips an
+identical deb and fails on different content.
+
+The same tag starts the Woodpecker pipeline `.woodpecker/linux-apt.yaml` (`scripts/spare/linux-apt.sh`, twin of Mimic's
+and Overlord's). It runs there because GitHub-hosted runners cannot reach the credential broker (sesame), which serves
+the tailnet alone. It waits (up to 40 min) until the tap release holds both debs, downloads them and checks them against
+the release's sha256, adds them to the bucket's `pool/omp/`, rebuilds the indexes, has the broker's signing oracle sign
+them (`sesame apt-sign`: the apt key never leaves the broker), verifies InRelease and Release.gpg against the pinned
+public key `.woodpecker/sherpas-apt.asc` (fingerprint `A6D2F762384B4A56BE2A6CD5AE031DE1B9198EFD`), uploads and invalidates
+CloudFront. The broker handle `sesame_client_publish` mints a 1 h token reading the tap, the ≤ 1 h credentials of the
+AWS role `apt-publisher`, and the signatures. A signed Release is root on every server that trusts apt.sherpas.com, so
+the broker signs only for a tag pipeline, and only once GitHub shows the `v*-spare.*` tag pointing at the pipeline's
+commit on `les-sherpas`, whose ruleset must require a pull request (sesame README, "Trust chain").
 
 Backfill of a tag released before this existed (or a failed publish): the manual run above with `-f DRY_RUN=false`
-builds (or reuses the attached binaries), attaches what is missing and publishes to apt; the formula is still only
-printed.
+builds (or reuses the attached binaries) and attaches what is missing; the formula is still only printed. Then publish
+to apt by restarting the tag's Woodpecker pipeline in repository 40 (a manual run holds no handle that signs).
 
 ## Signing and credentials
 
