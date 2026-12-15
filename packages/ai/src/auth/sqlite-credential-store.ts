@@ -12,8 +12,11 @@ import { parseAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/aliba
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { parseOtariCredential } from "@oh-my-pi/pi-catalog/wire/otari";
 import {
+	agentDirMode,
+	agentFileMode,
 	getAgentDbPath,
 	getDbBusyTimeoutMs,
+	hardenModeSync,
 	initializeSqliteSchema,
 	isSqliteBusyError,
 	isSqliteCorruptionError,
@@ -707,18 +710,14 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			.then(s => s.isDirectory())
 			.catch(() => false);
 		if (!dirExists) {
-			await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+			await fs.mkdir(dir, { recursive: true, mode: agentDirMode() });
 		}
 
 		let preservedPath: string | undefined;
 		const store = await openSqliteDatabase(
 			dbPath,
 			async db => {
-				try {
-					await fs.chmod(dbPath, 0o600);
-				} catch {
-					// Ignore chmod failures (e.g., Windows)
-				}
+				hardenModeSync(dbPath, agentFileMode());
 				SqliteAuthCredentialStore.#ensureAuthCredentialRefreshLeasesTable(db);
 				return new SqliteAuthCredentialStore(db);
 			},

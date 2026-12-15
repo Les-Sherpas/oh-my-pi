@@ -39,6 +39,7 @@ import type { ExtensionRows } from "./extensions/render-types";
 import type { Keybinding } from "../config/keybindings/app-keybindings";
 import { getKeybindings } from "../config/keybindings/keybindings";
 import {
+	agentDirMode,
 	escapeXmlText,
 	getAgentDbPath,
 	getAgentDir,
@@ -1494,7 +1495,7 @@ export async function createAgentSession(
  */
 export class AuthStorage {
 	constructor() {
-		fs.mkdirSync(path.dirname(getAgentDbPath()), { recursive: true, mode: 0o700 });
+		fs.mkdirSync(path.dirname(getAgentDbPath()), { recursive: true, mode: agentDirMode() });
 	}
 
 	static create(): AuthStorage {
