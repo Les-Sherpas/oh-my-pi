@@ -21,14 +21,14 @@
 # Debs are immutable: a deb's name carries its package, version and architecture, so a publish never replaces one, and a
 # deb of that name already in the pool with other content fails the run (a packaging change needs a new version). Only
 # /dists is invalidated: no pool object changes under a cached index, and the pruned debs are removed only after it.
-#   tag event  the pushed v<upstream>-spare.<n> tag; publishes. The tag starts this pipeline and fork-release.yml at once,
-#              so it waits (up to DEB_WAIT_MINUTES, 40, at most 45 so the tap token minted before the wait still
-#              serves the download) until the release holds both debs, fully uploaded and with their sha256 computed.
-#   manual     the TAG variable; publishes unless DRY_RUN is set (1): the debs are downloaded, the pool read, and the
-#              indexes built, signed and printed; nothing is uploaded. It does not wait: the release must hold the debs
-#              (backfill them first with fork-release.yml, DRY_RUN=false). Without TAG there is nothing to publish and the
-#              run succeeds (a manual run also runs check.yaml).
-# The credential broker (SESAME_URL, SESAME_HANDLE: the sesame_client secret, client oh-my-pi) mints a 1 h installation
+# It runs on the pushed v<upstream>-spare.<n> tag alone: the broker signs only for a tag pipeline, and only a tag that
+# points at a commit of les-sherpas (CI_COMMIT_TAG and CI_COMMIT_SHA, which `sesame apt-sign` sends). The tag starts this
+# pipeline and fork-release.yml at once, so it waits (up to DEB_WAIT_MINUTES, 40, at most 45 so the tap token minted
+# before the wait still serves the download) until the release holds both debs, fully uploaded and with their sha256
+# computed. A release that missed its publish is published by restarting its tag pipeline (backfill the debs first with
+# fork-release.yml, DRY_RUN=false).
+# The credential broker (SESAME_URL, SESAME_HANDLE: the sesame_client_publish secret, client oh-my-pi:publish, exposed on
+# tag events only) mints a 1 h installation
 # token with Contents read on Les-Sherpas/homebrew-tap right before the wait and the download, which reaches gh alone;
 # then <= 1 h credentials of the AWS role apt-publisher; and its signing oracle (`sesame apt-sign`) signs Release with the
 # apt key (fingerprint below), which never leaves the broker. The handle leaves the environment once the AWS credentials
@@ -36,19 +36,12 @@
 # pinned public key .woodpecker/sherpas-apt.asc (the one the servers trust) before anything is uploaded, and InRelease
 # must carry exactly the Release built here.
 # APT_DISTRIBUTION_ID (apt_cloudfront_distribution_id) is the CloudFront distribution in front of the bucket; held at the
-# placeholder UNSET it stops a publish before it uploads. A dry run still reads the pool, so it needs the AWS role.
+# placeholder UNSET it stops a publish before it uploads.
 set -euo pipefail
 
-publish=1
-case ${CI_PIPELINE_EVENT:?} in
-  tag) tag=${CI_COMMIT_TAG:?} ;;
-  manual)
-    tag=${TAG:-}
-    case ${DRY_RUN:-} in '' | 0 | false) ;; *) publish=0 ;; esac
-    [ -n "$tag" ] || { echo "no TAG: nothing to do (a manual run publishes the release named by TAG=v<upstream>-spare.<n>)"; exit 0; }
-    ;;
-  *) echo "FATAL: $CI_PIPELINE_EVENT is no event this ships on" >&2; exit 1 ;;
-esac
+[ "${CI_PIPELINE_EVENT:?}" = tag ] || { echo "FATAL: $CI_PIPELINE_EVENT is no event this ships on: only a tag pipeline publishes (restart the tag's pipeline)" >&2; exit 1; }
+tag=${CI_COMMIT_TAG:?}
+: "${CI_COMMIT_SHA:?}"
 [[ $tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+-spare\.[0-9]+)$ ]] || { echo "FATAL: $tag is not a v<upstream>-spare.<n> tag" >&2; exit 1; }
 version=${BASH_REMATCH[1]}
 
@@ -59,12 +52,10 @@ signing_fpr=A6D2F762384B4A56BE2A6CD5AE031DE1B9198EFD
 repo=Les-Sherpas/homebrew-tap
 release="omp-$tag"
 sesame=${CI_WORKSPACE:?}/.sesame/sesame
-: "${SESAME_HANDLE:?the sesame_client secret is empty}"
+: "${SESAME_HANDLE:?the sesame_client_publish secret is empty}"
 : "${APT_DISTRIBUTION_ID:?the apt_cloudfront_distribution_id secret is empty}"
 : "${APT_BUCKET:?APT_BUCKET is empty}"
-if [ "$publish" = 1 ]; then
-  [ "$APT_DISTRIBUTION_ID" != UNSET ] || { echo "FATAL: the apt_cloudfront_distribution_id secret is the placeholder UNSET: nothing was published" >&2; exit 1; }
-fi
+[ "$APT_DISTRIBUTION_ID" != UNSET ] || { echo "FATAL: the apt_cloudfront_distribution_id secret is the placeholder UNSET: nothing was published" >&2; exit 1; }
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -84,18 +75,16 @@ wanted=""
 for arch in $arches; do wanted+="${package}_${version}_${arch}.deb"$'\n'; done
 have_all() { [ -z "$(comm -23 <(printf '%s' "$wanted" | sort) <(printf '%s\n' "$1" | awk 'NF { print $1 }' | sort))" ]; }
 assets="$(uploaded)"
-if [ "$CI_PIPELINE_EVENT" = tag ]; then
-  wait_minutes=${DEB_WAIT_MINUTES:-40}
-  [[ $wait_minutes =~ ^[0-9]+$ ]] && [ "$wait_minutes" -le 45 ] \
-    || { echo "FATAL: DEB_WAIT_MINUTES=$wait_minutes: at most 45, the tap token minted before the wait lasts 1 h" >&2; exit 1; }
-  deadline=$((SECONDS + 60 * wait_minutes))
-  until have_all "$assets"; do
-    [ "$SECONDS" -lt "$deadline" ] || { echo "FATAL: $release of $repo still lacks the debs after $wait_minutes min: fork-release.yml's linux job did not attach them; once it has, re-run this as a manual run with TAG=$tag" >&2; exit 1; }
-    echo "waiting for fork-release.yml to attach the debs to $release"
-    sleep 60
-    assets="$(uploaded)"
-  done
-fi
+wait_minutes=${DEB_WAIT_MINUTES:-40}
+[[ $wait_minutes =~ ^[0-9]+$ ]] && [ "$wait_minutes" -le 45 ] \
+  || { echo "FATAL: DEB_WAIT_MINUTES=$wait_minutes: at most 45, the tap token minted before the wait lasts 1 h" >&2; exit 1; }
+deadline=$((SECONDS + 60 * wait_minutes))
+until have_all "$assets"; do
+  [ "$SECONDS" -lt "$deadline" ] || { echo "FATAL: $release of $repo still lacks the debs after $wait_minutes min: fork-release.yml's linux job did not attach them; once it has, restart this tag pipeline" >&2; exit 1; }
+  echo "waiting for fork-release.yml to attach the debs to $release"
+  sleep 60
+  assets="$(uploaded)"
+done
 have_all "$assets" || { echo "FATAL: $release of $repo lacks ${package}_${version}_*.deb: run fork-release.yml with TAG=$tag DRY_RUN=false first" >&2; exit 1; }
 debs="$work/debs"
 mkdir -p "$debs"
@@ -197,7 +186,8 @@ done
     release . > "$work/Release"
 )
 mv "$work/Release" "dists/$suite/Release"
-# The broker signs; the private key never reaches this step. A dry run signs too, so it proves the grant.
+# The broker signs, only once it has checked on GitHub that the tag points at CI_COMMIT_SHA on les-sherpas; the private
+# key never reaches this step.
 SESAME_HANDLE=$handle "$sesame" apt-sign apt-signing-key --release "dists/$suite/Release" \
   --inrelease "dists/$suite/InRelease" --release-gpg "dists/$suite/Release.gpg"
 unset handle
@@ -212,10 +202,6 @@ cat "dists/$suite/Release"
 echo "== pool/$suite"
 ls -l "pool/$suite"
 
-if [ "$publish" = 0 ]; then
-  echo "dry run: the indexes of $tag are built and signed, nothing uploaded"
-  exit 0
-fi
 # The pool first, without --delete: a client that reads the new indexes finds their debs already there, and the old
 # indexes still cached by CloudFront keep finding theirs.
 aws s3 sync --no-progress "pool/$suite/" "s3://$APT_BUCKET/pool/$suite/"

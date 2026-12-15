@@ -4,12 +4,12 @@
 # its bucket are described in that script's header. It runs here, not on GitHub Actions, because the credential broker
 # (sesame) serves the tailnet alone and no GitHub-hosted runner holds a tailnet key.
 #
-# Triggers (never pull_request: a pull request, from a fork or not, never reaches the handle):
-#   tag     v<upstream>-spare.<n> (a tag ruleset lets only repository admins push one): waits for the debs, publishes.
-#   manual  Run pipeline with TAG=v<upstream>-spare.<n> to publish a release that missed it; the release must hold the
-#           debs. DRY_RUN=1 beside it downloads the debs, builds, signs and prints the indexes, and uploads nothing.
-#           Without TAG it does nothing and succeeds.
-# Secrets, events tag and manual: `sesame_client`, the credential broker's handle for client oh-my-pi (a 1 h GitHub App
+# Trigger: the v<upstream>-spare.<n> tag alone (a tag ruleset lets only repository admins push one; never manual, push
+# or a pull request): waits for the debs, publishes. A signed Release is root on every server that trusts
+# apt.sherpas.com, so the broker signs only for a tag pipeline, and only once GitHub shows the tag pointing at the
+# pipeline's commit on les-sherpas, whose ruleset must require a pull request (sesame README, "Trust chain"). A release
+# that missed its publish: restart its tag pipeline.
+# Secrets, event tag: `sesame_client_publish`, the credential broker's handle for client oh-my-pi:publish (a 1 h GitHub App
 # installation token with Contents read on Les-Sherpas/homebrew-tap, minted right before the wait and handed to gh
 # alone, reads the debs; <= 1 h credentials of the AWS role apt-publisher: list, get, put and delete on the bucket,
 # CloudFront invalidation on the apt distribution only; the broker's signing oracle signs Release with the ed25519 apt
@@ -20,20 +20,19 @@
 when:
   - event: tag
     ref: refs/tags/v*-spare.*
-  - event: manual
 
 variables:
   - &secrets
     SESAME_URL: http://172.17.0.1:1055
     SESAME_HANDLE:
-      from_secret: sesame_client
+      from_secret: sesame_client_publish
     APT_DISTRIBUTION_ID:
       from_secret: apt_cloudfront_distribution_id
     APT_BUCKET: sherpas-apt
 
 steps:
   - name: sesame
-    image: ghcr.io/les-sherpas/sesame@sha256:079106a3c0a67341c0f320b150f67b3090f470ff0231f0321cc2e94d54afed2c
+    image: public.ecr.aws/q8n4g4f2/sesame@sha256:8198a9c9c8f80b6a8626c1238c414483cc072fd2b6e72cb44bd2782513973c48
     commands:
       - mkdir -p .sesame && cp /usr/local/bin/sesame .sesame/sesame
 

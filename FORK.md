@@ -69,9 +69,9 @@ The repository is public, so GitHub's standard hosted runners cost nothing; the 
   `APPLE_ID`, `APPLE_APP_PASSWORD` and `APPLE_TEAM_ID` (see "Signing and credentials"). No apt credential is on
   GitHub: the apt publish runs on Woodpecker (below).
 - **Woodpecker** (`.woodpecker/`, repository 40 on ci.sherpas.com) runs `check.yaml`, duplicating `fork-check.yml`,
-  which reads no secret, and `linux-apt.yaml`, the apt publish (see "apt"), on `v*-spare.*` tags and manual runs only,
-  never on pull requests. Its secrets are `sesame_client`, the credential broker's handle for client `oh-my-pi`, and
-  `apt_cloudfront_distribution_id`. The build, the tap release, its dry run and a backfill of the debs are GitHub's.
+  which reads no secret, and `linux-apt.yaml`, the apt publish (see "apt"), on `v*-spare.*` tags only, never on manual
+  runs, pushes or pull requests. Its secrets (event tag) are `sesame_client_publish`, the credential broker's handle for
+  client `oh-my-pi:publish`, and `apt_cloudfront_distribution_id`. The build, the tap release, its dry run and a backfill of the debs are GitHub's.
 
 ## Release
 
@@ -134,13 +134,14 @@ the tailnet alone. It waits (up to 40 min) until the tap release holds both debs
 the release's sha256, adds them to the bucket's `pool/omp/`, rebuilds the indexes, has the broker's signing oracle sign
 them (`sesame apt-sign`: the apt key never leaves the broker), verifies InRelease and Release.gpg against the pinned
 public key `.woodpecker/sherpas-apt.asc` (fingerprint `A6D2F762384B4A56BE2A6CD5AE031DE1B9198EFD`), uploads and invalidates
-CloudFront. The broker handle `sesame_client` mints a 1 h token reading the tap, the ≤ 1 h credentials of the AWS role
-`apt-publisher`, and the signatures.
+CloudFront. The broker handle `sesame_client_publish` mints a 1 h token reading the tap, the ≤ 1 h credentials of the
+AWS role `apt-publisher`, and the signatures. A signed Release is root on every server that trusts apt.sherpas.com, so
+the broker signs only for a tag pipeline, and only once GitHub shows the `v*-spare.*` tag pointing at the pipeline's
+commit on `les-sherpas`, whose ruleset must require a pull request (sesame README, "Trust chain").
 
 Backfill of a tag released before this existed (or a failed publish): the manual run above with `-f DRY_RUN=false`
 builds (or reuses the attached binaries) and attaches what is missing; the formula is still only printed. Then publish
-to apt with a manual Woodpecker run of repository 40 with `TAG=v<upstream>-spare.<n>` (`DRY_RUN=1` beside it builds and
-signs the indexes and uploads nothing).
+to apt by restarting the tag's Woodpecker pipeline in repository 40 (a manual run holds no handle that signs).
 
 ## Signing and credentials
 
