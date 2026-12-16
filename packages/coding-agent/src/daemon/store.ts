@@ -7,7 +7,7 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { agentDirMode, agentFileMode, logger } from "@oh-my-pi/pi-utils";
 import {
 	type DaemonCompletionEvent,
 	type ProcSpec,
@@ -176,7 +176,7 @@ export class DaemonStore {
 	}
 
 	static #openDatabase(dbPath: string): Database {
-		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: agentDirMode() });
 		const db = new Database(dbPath, { create: true });
 		db.run("PRAGMA journal_mode = WAL");
 		db.run("PRAGMA synchronous = NORMAL");
@@ -184,9 +184,9 @@ export class DaemonStore {
 		db.run("PRAGMA foreign_keys = ON");
 		migrate(db);
 		try {
-			fs.chmodSync(dbPath, 0o600);
+			fs.chmodSync(dbPath, agentFileMode());
 		} catch {
-			// Best effort: the daemon dir is already 0700.
+			// Best effort: the daemon dir already keeps others out.
 		}
 		return db;
 	}

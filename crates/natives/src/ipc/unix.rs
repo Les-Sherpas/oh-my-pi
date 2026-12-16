@@ -91,11 +91,13 @@ pub fn release(bound: Bound) {
 	}
 }
 
-/// Accepting side of a bound socket.
-pub struct Listener(UnixListener);
+/// Accepting side of a bound socket; with `shared_group` it accepts every peer
+/// the socket's group mode lets connect.
+pub struct Listener(UnixListener, bool);
 
 impl Listener {
-	/// Next connection whose peer runs as our effective uid.
+	/// Next connection whose peer runs as our effective uid (any peer under
+	/// `shared_group`).
 	#[allow(
 		clippy::needless_pass_by_ref_mut,
 		reason = "shared shape: Windows swaps in its next pending pipe instance"
@@ -105,28 +107,36 @@ impl Listener {
 		loop {
 			let (stream, _) = self.0.accept().await?;
 			// Foreign peers are dropped silently; the 0600 socket already keeps
-			// them out on any filesystem honoring permissions.
-			if stream.peer_cred().is_ok_and(|cred| cred.uid() == euid) {
+			// them out on any filesystem honoring permissions. Under shared_group
+			// the 0660 socket's group decides who connects; the caller
+			// authenticates in-band.
+			if self.1 || stream.peer_cred().is_ok_and(|cred| cred.uid() == euid) {
 				return Ok(Stream(stream));
 			}
 		}
 	}
 }
 
-/// Bind `endpoint` (see `IpcServer.listen`).
-pub async fn listen(endpoint: &str) -> Result<(Listener, Bound), IpcError> {
+/// Bind `endpoint` (see `IpcServer.listen`). `shared_group`: socket and bind
+/// lock `0660`, a parent made here setgid `2770`, every peer accepted.
+pub async fn listen(endpoint: &str, shared_group: bool) -> Result<(Listener, Bound), IpcError> {
 	let path = PathBuf::from(endpoint);
-	let (std_listener, bound) = napi::bindgen_prelude::spawn_blocking(move || bind_locked(path))
-		.await
-		.map_err(|error| IpcError::new("EIO", format!("bind task failed: {error}")))??;
+	let (std_listener, bound) =
+		napi::bindgen_prelude::spawn_blocking(move || bind_locked(path, shared_group))
+			.await
+			.map_err(|error| IpcError::new("EIO", format!("bind task failed: {error}")))??;
 	let listener = UnixListener::from_std(std_listener)
 		.map_err(|error| IpcError::io(&error, "register listener"))?;
-	Ok((Listener(listener), bound))
+	Ok((Listener(listener, shared_group), bound))
 }
 
-fn bind_locked(path: PathBuf) -> Result<(std::os::unix::net::UnixListener, Bound), IpcError> {
+fn bind_locked(
+	path: PathBuf,
+	shared_group: bool,
+) -> Result<(std::os::unix::net::UnixListener, Bound), IpcError> {
 	let display = path.display().to_string();
-	prepare_parent(&path)?;
+	prepare_parent(&path, shared_group)?;
+	let mode = if shared_group { 0o660 } else { 0o600 };
 
 	let mut lock_path = path.clone().into_os_string();
 	lock_path.push(".bind.lock");
@@ -135,11 +145,15 @@ fn bind_locked(path: PathBuf) -> Result<(std::os::unix::net::UnixListener, Bound
 		.write(true)
 		.create(true)
 		.truncate(false)
-		.mode(0o600)
+		.mode(mode)
 		.open(&lock_path)
 		.map_err(|error| {
 			IpcError::io(&error, &format!("open {}", Path::new(&lock_path).display()))
 		})?;
+	if shared_group {
+		// The open mode went through the umask; the group needs the lock too.
+		let _ = lock.set_permissions(Permissions::from_mode(mode));
+	}
 	loop {
 		match lock.lock() {
 			Ok(()) => break,
@@ -177,8 +191,8 @@ fn bind_locked(path: PathBuf) -> Result<(std::os::unix::net::UnixListener, Bound
 		Err(error) => return Err(IpcError::io(&error, &format!("stat {display}"))),
 	}
 
-	let socket =
-		bind_private(&path).map_err(|error| IpcError::io(&error, &format!("bind {display}")))?;
+	let socket = bind_private(&path, mode)
+		.map_err(|error| IpcError::io(&error, &format!("bind {display}")))?;
 	let meta = fs::symlink_metadata(&path)
 		.map_err(|error| IpcError::io(&error, &format!("stat {display}")))?;
 	let bound = Bound { path, dev: meta.dev(), ino: meta.ino() };
@@ -197,11 +211,12 @@ fn bind_locked(path: PathBuf) -> Result<(std::os::unix::net::UnixListener, Bound
 	Ok((listener, bound))
 }
 
-/// Create an `AF_UNIX` stream socket bound at `path` with mode 0600.
+/// Create an `AF_UNIX` stream socket bound at `path` with `mode` (0600, or
+/// 0660 for a shared group).
 ///
 /// The mode is applied between `bind()` and `listen()`: until `listen()` every
 /// connect is refused, so there is no window in which a wider mode is usable.
-fn bind_private(path: &Path) -> io::Result<OwnedFd> {
+fn bind_private(path: &Path, mode: u32) -> io::Result<OwnedFd> {
 	let address = socket_address(path.as_os_str())?;
 	// SAFETY: plain socket(2) call; the result is checked before use.
 	let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
@@ -222,7 +237,7 @@ fn bind_private(path: &Path) -> io::Result<OwnedFd> {
 	if status != 0 {
 		return Err(io::Error::last_os_error());
 	}
-	if let Err(error) = fs::set_permissions(path, Permissions::from_mode(0o600)) {
+	if let Err(error) = fs::set_permissions(path, Permissions::from_mode(mode)) {
 		let _ = fs::remove_file(path);
 		return Err(error);
 	}
@@ -258,10 +273,10 @@ fn socket_address(path: &OsStr) -> io::Result<(libc::sockaddr_un, libc::socklen_
 	Ok((address, len as libc::socklen_t))
 }
 
-/// Make sure the socket's parent directory exists (0700 when created). The
-/// shared relocation directory must additionally be a real directory owned by
-/// us with no group/other access.
-fn prepare_parent(path: &Path) -> Result<(), IpcError> {
+/// Make sure the socket's parent directory exists (0700 when created, setgid
+/// 2770 for a shared group). The shared relocation directory must additionally
+/// be a real directory owned by us with no group/other access.
+fn prepare_parent(path: &Path, shared_group: bool) -> Result<(), IpcError> {
 	let Some(parent) = path.parent().filter(|parent| !parent.is_empty()) else {
 		return Ok(());
 	};
@@ -269,11 +284,24 @@ fn prepare_parent(path: &Path) -> Result<(), IpcError> {
 	if parent == Path::new(&endpoint::relocation_dir(euid)) {
 		return ensure_private_dir(parent, euid);
 	}
-	DirBuilder::new()
-		.recursive(true)
-		.mode(0o700)
-		.create(parent)
-		.map_err(|error| IpcError::io(&error, &format!("create {}", parent.display())))
+	if !shared_group {
+		return DirBuilder::new()
+			.recursive(true)
+			.mode(0o700)
+			.create(parent)
+			.map_err(|error| IpcError::io(&error, &format!("create {}", parent.display())));
+	}
+	if !parent.exists() {
+		DirBuilder::new()
+			.recursive(true)
+			.mode(0o2770)
+			.create(parent)
+			.map_err(|error| IpcError::io(&error, &format!("create {}", parent.display())))?;
+		// The mode went through the umask: give the group back what it took.
+		fs::set_permissions(parent, Permissions::from_mode(0o2770))
+			.map_err(|error| IpcError::io(&error, &format!("chmod {}", parent.display())))?;
+	}
+	Ok(())
 }
 
 fn ensure_private_dir(dir: &Path, euid: u32) -> Result<(), IpcError> {
@@ -297,8 +325,14 @@ fn ensure_private_dir(dir: &Path, euid: u32) -> Result<(), IpcError> {
 	Ok(())
 }
 
-/// Dial `endpoint` and verify the server runs as our effective uid.
-pub async fn connect(endpoint: &str, _timeout: Duration) -> Result<Stream, IpcError> {
+/// Dial `endpoint` and verify the server runs as our effective uid; under
+/// `shared_group` any server the socket's group lets us reach (the caller
+/// authenticates in-band).
+pub async fn connect(
+	endpoint: &str,
+	_timeout: Duration,
+	shared_group: bool,
+) -> Result<Stream, IpcError> {
 	let stream = UnixStream::connect(endpoint)
 		.await
 		.map_err(|error| IpcError::io(&error, &format!("connect {endpoint}")))?;
@@ -306,7 +340,7 @@ pub async fn connect(endpoint: &str, _timeout: Duration) -> Result<Stream, IpcEr
 		.peer_cred()
 		.map_err(|error| IpcError::io(&error, "read peer credentials"))?;
 	let euid = euid();
-	if cred.uid() != euid {
+	if !shared_group && cred.uid() != euid {
 		return Err(IpcError::new(
 			"EACCES",
 			format!("{endpoint} is served by uid {}, expected {euid}", cred.uid()),
@@ -357,5 +391,37 @@ impl Stream {
 			return Err(io::Error::last_os_error());
 		}
 		Ok(WriteFinish::HalfClosed)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn mode_of(path: &Path) -> u32 {
+		fs::symlink_metadata(path).unwrap().mode() & 0o7777
+	}
+
+	#[test]
+	fn a_shared_group_socket_its_lock_and_its_new_dir_are_open_to_the_group() {
+		let temp = tempfile::tempdir().unwrap();
+		let path = temp.path().join("run").join("d.sock");
+		let (listener, bound) = bind_locked(path.clone(), true).ok().expect("bind");
+		assert_eq!(mode_of(&path), 0o660);
+		assert_eq!(mode_of(&temp.path().join("run").join("d.sock.bind.lock")), 0o660);
+		assert_eq!(mode_of(&temp.path().join("run")) & 0o2770, 0o2770);
+		drop(listener);
+		release(bound);
+	}
+
+	#[test]
+	fn a_default_socket_stays_owner_only() {
+		let temp = tempfile::tempdir().unwrap();
+		let path = temp.path().join("run").join("d.sock");
+		let (listener, bound) = bind_locked(path.clone(), false).ok().expect("bind");
+		assert_eq!(mode_of(&path), 0o600);
+		assert_eq!(mode_of(&temp.path().join("run")), 0o700);
+		drop(listener);
+		release(bound);
 	}
 }

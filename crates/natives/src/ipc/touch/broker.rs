@@ -226,13 +226,15 @@ impl TouchBroker {
 		endpoint: String,
 		token: String,
 		#[napi(ts_arg_type = "() => void")] on_liveness_change: Liveness,
+		shared_group: Option<bool>,
 	) -> Result<PromiseRaw<'_, Self>> {
 		if token.is_empty() || token.len() > MAX_CONTROL_TEXT {
 			return Err(Error::from_reason("touch broker token must be 1..4096 UTF-8 bytes"));
 		}
 		env.spawn_future_with_callback(
 			async move {
-				Ok(platform::listen(&endpoint).await.map(|(listener, bound)| {
+				let shared_group = shared_group.unwrap_or(false);
+				Ok(platform::listen(&endpoint, shared_group).await.map(|(listener, bound)| {
 					let shared = Arc::new(Shared {
 						token,
 						registry: Mutex::new(Registry {
