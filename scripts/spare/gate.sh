@@ -5,8 +5,10 @@
 #           hand-written struct literal that misses a new wire field breaks it (E0063).
 #   go      `go build` + `go vet` of the Go RPC SDK (sdk/go/omp-rpc).
 #   python  import (every module) of the Python RPC SDK (sdk/python/omp-rpc).
+#   natives the tests of what the stack changes in crates/natives, on the host addon built from this tree (cargo, the
+#           nightly of rust-toolchain.toml, cmake): upstream's published addon, which `ts` runs on, lacks those changes.
 # No argument runs every section; arguments run only those (CI runs each in an image that has its toolchain).
-# The rest of Rust is untouched by the stack (build-release.ts refuses a stack that changes it): check:rs stays upstream's.
+# check:rs stays upstream's; a release whose stack changes crates/ builds its addons from source (build-release.ts).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -31,6 +33,7 @@ gate_ts() {
     packages/coding-agent/test/system-prompt-sources.test.ts \
     packages/coding-agent/test/system-prompt-at-imports.test.ts \
     packages/coding-agent/test/plugin-marketplace-json.test.ts \
+    packages/coding-agent/test/plugin-uninstall-dry-run.test.ts \
     packages/coding-agent/test/task/executor-wall-clock.test.ts \
     packages/coding-agent/test/task/executor-soft-budget.test.ts \
     packages/coding-agent/test/task/executor-yield-loop.test.ts \
@@ -69,13 +72,18 @@ gate_python() {
   (cd sdk/python/omp-rpc && PYTHONPATH=src python3 -c 'import omp_rpc')
 }
 
+gate_natives() {
+  bun --cwd=packages/natives run build
+  bun scripts/hermetic-test-env.ts bun test packages/coding-agent/test/daemon/shared-group-sockets.test.ts
+}
+
 sections=("$@")
-[ ${#sections[@]} -gt 0 ] || sections=(ts rust go python)
+[ ${#sections[@]} -gt 0 ] || sections=(ts rust go python natives)
 for section in "${sections[@]}"; do
   case "$section" in
-    ts | rust | go | python) "gate_$section" ;;
+    ts | rust | go | python | natives) "gate_$section" ;;
     *)
-      echo "gate.sh: unknown section '$section'; expected ts, rust, go or python" >&2
+      echo "gate.sh: unknown section '$section'; expected ts, rust, go, python or natives" >&2
       exit 2
       ;;
   esac

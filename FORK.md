@@ -38,7 +38,7 @@ Back to stock: `brew uninstall les-sherpas/tap/omp && brew install can1357/tap/o
 
 ## Gate
 
-`bash scripts/spare/gate.sh`: `bun run check:ts` plus the tests of what the stack changes, then `cargo check`, `go build`/`go vet` and an import of the Rust, Go and Python RPC SDKs (`gate.sh ts|rust|go|python` runs one section). Its tests, like every `bun run test` chunk, run through `scripts/hermetic-test-env.ts` (a fresh HOME, no `PI_*`/`OMP_*` variable, no credential), so a gate run inside an omp session never reaches that session's agent dir, MCP servers or daemon; run a single test file the same way: `bun scripts/hermetic-test-env.ts bun test <file>`.
+`bash scripts/spare/gate.sh`: `bun run check:ts` plus the tests of what the stack changes, then `cargo check`, `go build`/`go vet` and an import of the Rust, Go and Python RPC SDKs, then the tests of the stack's `crates/natives` changes on a host addon built from the tree (`bun --cwd=packages/natives run build`: cargo, the `rust-toolchain.toml` nightly, cmake and ninja); `gate.sh ts|rust|go|python|natives` runs one section. Its tests, like every `bun run test` chunk, run through `scripts/hermetic-test-env.ts` (a fresh HOME, no `PI_*`/`OMP_*` variable, no credential), so a gate run inside an omp session never reaches that session's agent dir, MCP servers or daemon; run a single test file the same way: `bun scripts/hermetic-test-env.ts bun test <file>`.
 `.github/workflows/fork-check.yml` runs it on every pull request into `les-sherpas` and every push to it, one job per
 section, each in an image carrying its toolchain (see "GitHub Actions").
 
@@ -104,6 +104,18 @@ publishes nothing), prints the formula, and attaches, uploads and publishes noth
 ```sh
 gh workflow run fork-release.yml --repo Les-Sherpas/oh-my-pi --ref les-sherpas -f TAG=v19.4.9-spare.5 -f DRY_RUN=true
 ```
+
+Before tagging, the same dry run takes a commit on `les-sherpas` and the version its tag will carry, so a release is
+proven on both platforms before anything ships:
+
+```sh
+gh workflow run fork-release.yml --repo Les-Sherpas/oh-my-pi --ref les-sherpas \
+  -f COMMIT=<full sha on les-sherpas> -f VERSION=19.7.0-spare.1 -f DRY_RUN=true
+```
+
+`check-release-commit.sh` refuses it with `DRY_RUN=false`, with `TAG` beside it, or for a `VERSION` already tagged. It
+builds, gates, signs and notarizes exactly as the tag would, never reads the tap release (the debs are what this run
+built), and prints the formula with placeholders for the Linux sha256. Then tag that commit as above.
 
 By hand on a Mac that holds the Developer ID identity (all four targets, no Linux workflow):
 `APPLE_TEAM_ID=2A799699M5 bun scripts/spare/build-release.ts 19.4.9-spare.2`, then `APPLE_ID=… APPLE_APP_PASSWORD=…

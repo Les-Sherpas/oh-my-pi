@@ -19,6 +19,11 @@
 #                              changes no file and publishes nothing), and attaches, uploads and publishes nothing.
 #                              DRY_RUN off backfills the debs of a released tag (then a manual Woodpecker run of
 #                              linux-apt.yaml publishes them to apt); the formula is still only printed.
+#                              COMMIT (a full sha on les-sherpas) with VERSION (<upstream>-spare.<n>, not yet tagged)
+#                              instead of TAG dry-runs that commit as release v$VERSION would build, sign and notarize
+#                              it, before any tag exists: DRY_RUN must stay on (check-release-commit.sh refuses
+#                              otherwise, or a TAG beside it, or a VERSION already tagged), the debs are built against
+#                              no tap release, and the formula prints placeholders for the Linux sha256.
 #
 # Secrets live in the `release` environment, whose deployment policy admits only v*-spare.* tags and the les-sherpas
 # branch, so neither a pull request (which never triggers this workflow) nor a run from another branch can read them.
@@ -44,8 +49,16 @@ on:
   workflow_dispatch:
     inputs:
       TAG:
-        description: The release tag to build, v<upstream>-spare.<n>
-        required: true
+        description: The release tag to build, v<upstream>-spare.<n> (or leave empty and give COMMIT and VERSION)
+        required: false
+        type: string
+      COMMIT:
+        description: Instead of TAG, the full sha of a les-sherpas commit to dry-run as release VERSION
+        required: false
+        type: string
+      VERSION:
+        description: With COMMIT, the unreleased version it builds as, <upstream>-spare.<n>
+        required: false
         type: string
       DRY_RUN:
         description: Build, package and sign; attach, upload and publish nothing
@@ -55,7 +68,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: fork-release-${{ github.event_name == 'push' && github.ref_name || inputs.TAG }}
+  group: fork-release-${{ github.event_name == 'push' && github.ref_name || inputs.TAG || inputs.VERSION }}
   cancel-in-progress: false
 
 env:
@@ -83,12 +96,17 @@ jobs:
         with:
           bun-version: 1.4.4
       - name: release tree
+        env:
+          COMMIT: ${{ inputs.COMMIT }}
+          VERSION: ${{ inputs.VERSION }}
         run: bash scripts/spare/linux-release-tree.sh
       - name: build
         run: bash scripts/spare/linux-build.sh
       - name: package the debs
         env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ (github.event_name == 'push' || !inputs.COMMIT) && secrets.HOMEBREW_TAP_TOKEN || '' }}
+          COMMIT: ${{ inputs.COMMIT }}
+          VERSION: ${{ inputs.VERSION }}
         run: bash scripts/spare/linux-deb.sh
 
   darwin:
@@ -107,14 +125,23 @@ jobs:
         with:
           persist-credentials: false
 
+      # A COMMIT build names its unreleased version v$VERSION and adds COMMIT to release.env, which `fetch` checks out.
       - name: read the tag
+        env:
+          COMMIT: ${{ inputs.COMMIT }}
+          VERSION: ${{ inputs.VERSION }}
         run: |
           case "$CI_PIPELINE_EVENT" in
             tag) tag="$CI_COMMIT_TAG"; publish=1 ;;
             manual) tag="$TAG"; publish=0 ;;
           esac
+          if [ "$CI_PIPELINE_EVENT" = manual ] && [ -n "$COMMIT" ]; then
+            bash scripts/spare/check-release-commit.sh
+            tag="v$VERSION"
+          fi
           [[ $tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-spare\.[0-9]+$ ]] || { echo "FATAL: '$tag' is not v<upstream>-spare.<n>" >&2; exit 1; }
           { printf 'TAG=%q\n' "$tag"; printf 'UPSTREAM_TAG=%q\n' "v${BASH_REMATCH[1]}"; printf 'PUBLISH=%q\n' "$publish"; } >"$RUNNER_TEMP/release.env"
+          if [ "$CI_PIPELINE_EVENT" = manual ] && [ -n "$COMMIT" ]; then printf 'COMMIT=%q\n' "$COMMIT" >>"$RUNNER_TEMP/release.env"; fi
           cat "$RUNNER_TEMP/release.env"
 
       # Runs before `fetch` checks the tag's tree out, so it uses this run's own checkout.
@@ -126,12 +153,18 @@ jobs:
         run: bash scripts/spare/import-signing-identity.sh
 
       # Refuses a tag off les-sherpas with this run's check-tag.sh (a manual run tests the branch's check, not the one frozen
-      # in an older tag), keeps this run's scripts/spare for the steps after the gate, then checks the tag's tree out.
+      # in an older tag), keeps this run's scripts/spare for the steps after the gate, then checks the tag's tree out (a
+      # COMMIT build's commit).
       - name: fetch
         run: |
           . "$RUNNER_TEMP/release.env"
-          git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG" "+refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
-          commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          if [ -n "${COMMIT:-}" ]; then
+            git fetch --no-tags origin "$COMMIT" "+refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
+            commit="$COMMIT"
+          else
+            git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG" "+refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
+            commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          fi
           bash scripts/spare/check-tag.sh "$commit"
           rm -rf "$RUNNER_TEMP/pipeline-spare" && cp -R scripts/spare "$RUNNER_TEMP/pipeline-spare"
           git checkout --quiet --detach "$commit"
@@ -166,10 +199,11 @@ jobs:
           . "$RUNNER_TEMP/release.env"
           bash scripts/spare-pipeline/notarize-darwin.sh "dist/spare/${TAG#v}"
 
+      # A COMMIT build gets no tap token: its version is unreleased, so the formula's Linux sha256 are placeholders.
       - name: formula
         if: github.event_name == 'workflow_dispatch'
         env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ (github.event_name == 'push' || !inputs.COMMIT) && secrets.HOMEBREW_TAP_TOKEN || '' }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           . "$RUNNER_TEMP/release.env"
