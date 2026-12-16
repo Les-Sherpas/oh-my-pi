@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /** Transcript blocks the `/mcp` command controller mounts (OAuth prompt, connection spinner, test hint). */
-import { type Accessor, type JSXNode, onCleanup, signal } from "@oh-my-pi/pi-tui";
+import { type Accessor, effect, type JSXNode, onCleanup, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { sanitizeMcpStatusText } from "../../mcp/startup-events";
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
@@ -50,16 +50,16 @@ export function mcpNoteBlock(color: string, text: string): JSXNode {
 
 /**
  * "Connecting to …" with a spinner until `status` holds the outcome line (already styled). The
- * spinner's timer lives as long as the block's root.
+ * spinner's timer runs only while `status` is undefined: setting it clears the timer synchronously.
  */
 export function mcpConnectingBlock(name: string, status: Accessor<string | undefined>): JSXNode {
 	const frame = signal(0);
-	const timer = setInterval(() => {
-		if (status() === undefined) frame.set(frame() + 1);
-		else clearInterval(timer);
-	}, 80);
-	timer.unref?.();
-	onCleanup(() => clearInterval(timer));
+	effect(() => {
+		if (status() !== undefined) return;
+		const timer = setInterval(() => frame.update(n => n + 1), 80);
+		timer.unref?.();
+		onCleanup(() => clearInterval(timer));
+	});
 	const text = (): string => {
 		const done = status();
 		if (done !== undefined) return done;
