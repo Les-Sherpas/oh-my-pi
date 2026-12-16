@@ -12,6 +12,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, spawnBreakaway } from "@oh-my-pi/pi-natives";
 import {
+	agentDirMode,
+	agentDirSharedGroup,
 	filterChildShellEnv,
 	hasFsCode,
 	isEacces,
@@ -174,14 +176,14 @@ async function readToken(): Promise<string | undefined> {
  */
 async function readOrCreateToken(): Promise<string> {
 	const tokenPath = daemonTokenPath();
-	await fs.mkdir(path.dirname(tokenPath), { recursive: true, mode: 0o700 });
+	await fs.mkdir(path.dirname(tokenPath), { recursive: true, mode: agentDirMode() });
 	for (let attempt = 0; attempt < 100; attempt++) {
 		const existing = await readToken();
 		if (existing) return existing;
 		if (existing === undefined) {
 			const token = crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", "");
 			const temp = `${tokenPath}.${process.pid}.${crypto.randomUUID()}`;
-			await fs.writeFile(temp, token, { mode: 0o600, flag: "wx" });
+			await fs.writeFile(temp, token, { mode: agentDirSharedGroup() ? 0o640 : 0o600, flag: "wx" });
 			try {
 				await fs.link(temp, tokenPath);
 				return token;
@@ -199,7 +201,7 @@ async function readOrCreateToken(): Promise<string> {
 }
 
 function dial(): Promise<IpcConnection> {
-	const options = { framing: "lines", timeoutMs: DIAL_TIMEOUT_MS } as const;
+	const options = { framing: "lines", timeoutMs: DIAL_TIMEOUT_MS, sharedGroup: agentDirSharedGroup() } as const;
 	const tcp = daemonTcpAddress();
 	return tcp
 		? IpcConnection.connectTcp(tcp.host, tcp.port, options)

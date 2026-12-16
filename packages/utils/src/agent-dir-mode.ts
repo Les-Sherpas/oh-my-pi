@@ -9,6 +9,15 @@ import * as logger from "./logger";
  */
 export const AGENT_DIR_SHARED_GROUP_ENV = "OMP_AGENT_DIR_SHARED_GROUP";
 
+/**
+ * Whether the accounts of one group share this omp's dirs ({@link AGENT_DIR_SHARED_GROUP_ENV}). The shared daemon
+ * then also opens its dir (setgid `2770`), token and database (`0660`/`0640`) and its sockets (`0660`, any peer of the
+ * group, authenticated by the token) to the group.
+ */
+export function agentDirSharedGroup(): boolean {
+	return $flag(AGENT_DIR_SHARED_GROUP_ENV);
+}
+
 /** Mode omp keeps on the agent dir: `0700`, or setgid `2770` under {@link AGENT_DIR_SHARED_GROUP_ENV}. */
 export function agentDirMode(): number {
 	return $flag(AGENT_DIR_SHARED_GROUP_ENV) ? 0o2770 : 0o700;

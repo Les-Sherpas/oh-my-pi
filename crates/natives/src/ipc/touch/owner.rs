@@ -31,13 +31,18 @@ impl TouchOwner {
 	/// Connect to a local broker and complete the versioned hello before
 	/// exposing the session.
 	#[napi(ts_return_type = "Promise<TouchOwner>")]
-	pub fn connect(env: &Env, endpoint: String, token: String) -> Result<PromiseRaw<'_, Self>> {
+	pub fn connect(
+		env: &Env,
+		endpoint: String,
+		token: String,
+		shared_group: Option<bool>,
+	) -> Result<PromiseRaw<'_, Self>> {
 		env.spawn_future(async move {
 			if token.is_empty() || token.len() > MAX_CONTROL_TEXT {
 				return Err(Error::from_reason("Invalid touch owner token"));
 			}
 			let stream = timeout(REQUEST_TIMEOUT, async {
-				let stream = platform::connect(&endpoint, REQUEST_TIMEOUT)
+				let stream = platform::connect(&endpoint, REQUEST_TIMEOUT, shared_group.unwrap_or(false))
 					.await
 					.map_err(|err| Error::from_reason(err.reason()))?;
 				write_frame(&stream, HELLO, "", &[], token.as_bytes()).await?;

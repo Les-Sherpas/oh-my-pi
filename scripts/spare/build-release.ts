@@ -31,14 +31,19 @@ const upstreamTag = `v${fork.upstream}`;
 if ((await $`git rev-parse -q --verify refs/tags/${upstreamTag}`.cwd(REPO_ROOT).quiet().nothrow()).exitCode !== 0) {
 	await $`git fetch --no-tags origin refs/tags/${upstreamTag}:refs/tags/${upstreamTag}`.cwd(REPO_ROOT);
 }
+// Upstream's published addon is what a source build of this tree produces only while the stack leaves Rust alone;
+// once it changes crates/, Cargo.toml or Cargo.lock, every addon is built from this tree with bazel instead.
 const rustDrift = (
 	await $`git diff --name-only ${upstreamTag} HEAD -- crates Cargo.toml Cargo.lock`.cwd(REPO_ROOT).text()
 ).trim();
-if (rustDrift) {
-	throw new Error(
-		`the stack changes Rust sources since ${upstreamTag}, so upstream's npm natives no longer match it:\n${rustDrift}\n` +
-			"build the natives from source (bun run build:native per target) before shipping this stack",
-	);
+if (rustDrift)
+	console.log(`the stack changes Rust since ${upstreamTag}: building the natives from source:\n${rustDrift}`);
+
+/** Builds `target`'s addon from this tree (bazel, scripts/bazel-natives.ts) into packages/natives/native/. */
+async function buildNativeFromSource(target: string): Promise<string> {
+	const nativeDir = path.join(REPO_ROOT, "packages", "natives", "native");
+	await $`bun scripts/bazel-natives.ts ${target} --dest ${nativeDir}`.cwd(REPO_ROOT);
+	return path.join(nativeDir, `pi_natives.${target}.node`);
 }
 
 const outDir = path.join(REPO_ROOT, "dist", "spare", fork.version);
@@ -47,7 +52,7 @@ const restoreVersions = await stampWorkspaceVersions(fork);
 const fetchedAddons: string[] = [];
 try {
 	for (const target of targets) {
-		const addon = await fetchUpstreamNative(target, fork.upstream);
+		const addon = rustDrift ? await buildNativeFromSource(target) : await fetchUpstreamNative(target, fork.upstream);
 		fetchedAddons.push(addon);
 		await $`bun scripts/stamp-native-version.ts ${addon} --version ${fork.version}`.cwd(REPO_ROOT);
 	}
