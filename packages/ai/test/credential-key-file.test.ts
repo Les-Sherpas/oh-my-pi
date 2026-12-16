@@ -87,15 +87,17 @@ describe("credential master key file", () => {
 	});
 
 	it("warns when other users can read the key file, and stays quiet for an owner-only one", async () => {
+		// The logger is process-wide: work an earlier test left running (a usage fetch) can warn inside this window.
 		const warn = vi.spyOn(logger, "warn");
+		const keyFileWarnings = () => warn.mock.calls.filter(([message]) => message.includes(keyFile));
 		try {
 			await loadCredentialKeyFile(keyFile, { create: true });
-			expect(warn).not.toHaveBeenCalled();
+			expect(keyFileWarnings()).toEqual([]);
 
 			fs.chmodSync(keyFile, 0o644);
 			expect(await loadCredentialKeyFile(keyFile)).toBeDefined();
-			expect(warn).toHaveBeenCalledTimes(1);
-			expect(String(warn.mock.calls[0]?.[0])).toContain("mode 644");
+			expect(keyFileWarnings()).toHaveLength(1);
+			expect(keyFileWarnings()[0]?.[0]).toContain("mode 644");
 		} finally {
 			warn.mockRestore();
 		}
