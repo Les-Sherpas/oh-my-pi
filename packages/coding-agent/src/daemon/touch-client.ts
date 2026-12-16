@@ -1,5 +1,5 @@
 import { TouchOwner } from "@oh-my-pi/pi-natives";
-import { errorMessage, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { agentDirSharedGroup, errorMessage, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { daemonClient } from "./client";
 import { daemonTokenPath, daemonTouchEndpoint } from "./paths";
 import type { DaemonClient } from "./protocol";
@@ -51,7 +51,7 @@ function getLink(sock: string): OwnerLink {
 			if (shared !== link) throw new Error("Touch endpoint changed during startup");
 			link.startup = startup;
 			const token = (await Bun.file(tokenPath).text()).trim();
-			const owner = await TouchOwner.connect(sock, token);
+			const owner = await TouchOwner.connect(sock, token, agentDirSharedGroup());
 			if (shared !== link) {
 				owner.close();
 				throw new Error("Touch endpoint changed during authentication");

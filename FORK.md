@@ -111,10 +111,11 @@ APPLE_TEAM_ID=2A799699M5 bash scripts/spare/notarize-darwin.sh dist/spare/19.4.9
 the Linux binaries already on the tap release: `APPLE_TEAM_ID=2A799699M5 HOMEBREW_TAP_TOKEN=$(gh auth token -u <account
 with tap write>) bun scripts/spare/publish-tap.ts 19.4.9-spare.2` (`--dry-run` prints the formula only).
 
-Natives: the stack changes no Rust, so a release embeds upstream's published addons
+Natives: while the stack changes no Rust, a release embeds upstream's published addons
 (`@oh-my-pi/pi-natives-<platform>@<upstream>` from npm, integrity-checked, re-stamped with the fork version).
-`build-release.ts` refuses a stack that changes `crates/`, `Cargo.toml` or `Cargo.lock`; such a patch must first
-teach it to build the natives from source.
+Once it changes `crates/`, `Cargo.toml` or `Cargo.lock`, `build-release.ts` builds every addon from the tree with
+bazel (`scripts/bazel-natives.ts <target>`, so the runner needs `bazelisk`) and stamps it the same way. The patch that
+does so today: the shared-group daemon sockets (`OMP_AGENT_DIR_SHARED_GROUP`).
 
 ## apt (Linux servers)
 
