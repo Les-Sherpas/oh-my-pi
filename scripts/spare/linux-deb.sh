@@ -12,7 +12,8 @@
 #   tag event  the pushed v<upstream>-spare.<n> tag.
 #   manual     the TAG variable selects the release built, packaged and attached to; the checkout is the branch the run
 #              started on. Without TAG there is nothing to do and the run succeeds. DRY_RUN=1 builds and checks the
-#              debs in dist/, and attaches nothing.
+#              debs in dist/, and attaches nothing. COMMIT with VERSION (linux-release-tree.sh) packages the unreleased
+#              v$VERSION that commit built, always as a dry run, without reading the tap release.
 # Binaries and debs are immutable per version: a re-run attaches only what is missing, and a deb of the same name with
 # other content fails the run.
 # The tap token, HOMEBREW_TAP_TOKEN (a PAT scoped to the tap, secret of the `release` environment), reaches gh alone
@@ -21,11 +22,17 @@
 set -euo pipefail
 
 publish=1
+commit_build=0
 case ${CI_PIPELINE_EVENT:?} in
   tag) tag=${CI_COMMIT_TAG:?} ;;
   manual)
     tag=${TAG:-}
     case ${DRY_RUN:-} in '' | 0 | false) ;; *) publish=0 ;; esac
+    if [ -n "${COMMIT:-}" ]; then
+      tag=v${VERSION:?}
+      publish=0
+      commit_build=1
+    fi
     [ -n "$tag" ] || { echo "no TAG: nothing to do (a manual run packages the release named by TAG=v<upstream>-spare.<n>)"; exit 0; }
     ;;
   *) echo "FATAL: $CI_PIPELINE_EVENT is no event this ships on" >&2; exit 1 ;;
@@ -37,24 +44,30 @@ release="omp-$tag"
 
 top=$PWD
 
-. scripts/spare/linux-gh.sh
-# Taken right before the gh calls; gh gets it per call, nothing else sees it.
-if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
-  echo "FATAL: no tap token: HOMEBREW_TAP_TOKEN (secret of the release environment) is empty" >&2
-  exit 1
-fi
-tap_token=$HOMEBREW_TAP_TOKEN
-unset HOMEBREW_TAP_TOKEN
-gh() { GH_TOKEN=$tap_token command gh "$@"; }
-
-# The release may not exist yet: this workflow creates it (at the end, unless DRY_RUN).
-if gh release view "$release" --repo "$repo" >/dev/null 2>&1; then
-  release_exists=1
-  # `gh release download --pattern` fails when nothing matches, so the assets are listed first and downloaded by name.
-  assets="$(gh release view "$release" --repo "$repo" --json assets --jq '.assets[].name')"
-else
+# A COMMIT build's version is unreleased: it packages what this run built, reads no tap release and gets no tap token.
+if [ "$commit_build" = 1 ]; then
   release_exists=0
   assets=""
+else
+  . scripts/spare/linux-gh.sh
+  # Taken right before the gh calls; gh gets it per call, nothing else sees it.
+  if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+    echo "FATAL: no tap token: HOMEBREW_TAP_TOKEN (secret of the release environment) is empty" >&2
+    exit 1
+  fi
+  tap_token=$HOMEBREW_TAP_TOKEN
+  unset HOMEBREW_TAP_TOKEN
+  gh() { GH_TOKEN=$tap_token command gh "$@"; }
+
+  # The release may not exist yet: this workflow creates it (at the end, unless DRY_RUN).
+  if gh release view "$release" --repo "$repo" >/dev/null 2>&1; then
+    release_exists=1
+    # `gh release download --pattern` fails when nothing matches, so the assets are listed first and downloaded by name.
+    assets="$(gh release view "$release" --repo "$repo" --json assets --jq '.assets[].name')"
+  else
+    release_exists=0
+    assets=""
+  fi
 fi
 has_asset() { printf '%s\n' "$assets" | grep -qxF -- "$1"; }
 
