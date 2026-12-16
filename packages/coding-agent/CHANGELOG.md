@@ -593,6 +593,7 @@
 - Page the RPC `get_entries` history with `limit` (1–256, default 100) and `before`, newest-first under a byte budget, instead of reading a long session in one 64 MiB frame: each page reports `hasMore` and `totalEntries`, and an entry larger than the budget comes back alone flagged rather than dropped.
 - Give one `task` spawn its own wall-clock limit with `maxRuntimeMs`; it can only tighten `task.maxRuntimeMs`, never lift it.
 - Share one agent dir between accounts of a group with `OMP_AGENT_DIR_SHARED_GROUP=1`: omp keeps the dir setgid `2770` and `agent.db` `0660` instead of resetting them to owner-only `0700`/`0600` on every start, so one account's run no longer locks the others out.
+- Under `OMP_AGENT_DIR_SHARED_GROUP=1` the shared daemon also opens to the group: its dir is setgid `2770`, its token `0640`, its database `0660`, and its IPC and touch sockets `0660` accepting any peer of the group (the token authenticates), so accounts of one group join one daemon. Needs natives built from this tree (`IpcListenOptions`/`IpcConnectOptions.sharedGroup`, `TouchBroker.listen`/`TouchOwner.connect` `sharedGroup`).
 
 ### Changed
 

@@ -6,7 +6,17 @@
  */
 import * as fs from "node:fs/promises";
 import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
-import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName, withTimeout } from "@oh-my-pi/pi-utils";
+import {
+	agentDirMode,
+	agentDirSharedGroup,
+	errorMessage,
+	isEnoent,
+	isRecord,
+	logger,
+	postmortem,
+	setProcessName,
+	withTimeout,
+} from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
 import { processStartTime } from "./children";
 import { liveHandover } from "./launch";
@@ -166,7 +176,7 @@ async function readOrCreateToken(): Promise<string> {
 	}
 	const token = crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", "");
 	try {
-		await fs.writeFile(tokenPath, token, { mode: 0o600, flag: "wx" });
+		await fs.writeFile(tokenPath, token, { mode: agentDirSharedGroup() ? 0o640 : 0o600, flag: "wx" });
 		return token;
 	} catch (error) {
 		// A client wrote it concurrently: theirs wins.
@@ -228,11 +238,17 @@ class Daemon {
 	async #listen(): Promise<void> {
 		const tcp = daemonTcpAddress();
 		// A successful control handshake also signals that the local touch endpoint is ready.
-		this.#touch = await TouchBroker.listen(daemonTouchEndpoint(), this.#token, () => this.#scheduleIdleExit());
+		const sharedGroup = agentDirSharedGroup();
+		this.#touch = await TouchBroker.listen(
+			daemonTouchEndpoint(),
+			this.#token,
+			() => this.#scheduleIdleExit(),
+			sharedGroup,
+		);
 		const accept = (connection: IpcConnection): void => this.#accept(connection);
 		this.#server = tcp
 			? await IpcServer.listenTcp(tcp.host, tcp.port, LISTEN_OPTIONS, accept)
-			: await IpcServer.listen(daemonEndpoint(), LISTEN_OPTIONS, accept);
+			: await IpcServer.listen(daemonEndpoint(), { ...LISTEN_OPTIONS, sharedGroup }, accept);
 		logger.debug("omp daemon listening", { pid: process.pid, build: daemonBuildId(), tcp });
 	}
 
@@ -568,7 +584,7 @@ async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined>
 export async function startDaemonFromEnvironment(): Promise<void> {
 	const resumed = process.env[DAEMON_RESUME_ENV] !== undefined;
 	delete process.env[DAEMON_RESUME_ENV];
-	await fs.mkdir(daemonDir(), { recursive: true, mode: 0o700 });
+	await fs.mkdir(daemonDir(), { recursive: true, mode: agentDirMode() });
 	// Native lock: the OS releases it however this process ends. A re-exec'd image waits out a daemon stepping aside.
 	const lock = await acquireDaemonLock(resumed ? LOCK_HANDOVER_TIMEOUT_MS : 0);
 	if (!lock) {
