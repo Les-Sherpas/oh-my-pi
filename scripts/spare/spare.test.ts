@@ -9,6 +9,7 @@ import { linuxFormulaSha, type TapRelease } from "./tap-release";
 
 const checkTag = path.join(import.meta.dir, "check-tag.sh");
 const linuxReleaseTree = path.join(import.meta.dir, "linux-release-tree.sh");
+const checkReleaseCommit = path.join(import.meta.dir, "check-release-commit.sh");
 
 describe("tapGithub", () => {
 	const answering = (status: number): typeof fetch =>
@@ -161,6 +162,77 @@ describe("linux-release-tree.sh", () => {
 			"TAG=v1.0.0-spare.1\nVERSION=1.0.0-spare.1\n",
 		);
 		expect((await git(path.join(clone, "release-tree"), "rev-parse", "HEAD").text()).trim()).toBe(tagged);
+	});
+
+	// les-sherpas: v1.0.0 (upstream), the commit to dry-run (untagged), a later one; v1.0.0-spare.1 is released on another
+	// commit, so a COMMIT build may name 1.0.0-spare.2 but never 1.0.0-spare.1.
+	async function cloneWithUntaggedCommit(): Promise<{ clone: string; commit: string }> {
+		dir = await fs.mkdtemp(path.join(os.tmpdir(), "release-commit-"));
+		const source = path.join(dir, "source");
+		const clone = path.join(dir, "clone");
+		const git = (cwd: string, ...args: string[]) => $`git -c user.name=t -c user.email=t@t ${args}`.cwd(cwd).quiet();
+		await fs.mkdir(path.join(source, "scripts/spare"), { recursive: true });
+		await fs.copyFile(checkTag, path.join(source, "scripts/spare/check-tag.sh"));
+		await fs.copyFile(checkReleaseCommit, path.join(source, "scripts/spare/check-release-commit.sh"));
+		await git(source, "init", "-q", "-b", "les-sherpas");
+		await git(source, "add", ".");
+		await git(source, "commit", "-q", "-m", "upstream release");
+		await git(source, "tag", "v1.0.0");
+		await git(source, "commit", "-q", "--allow-empty", "-m", "released");
+		await git(source, "tag", "v1.0.0-spare.1");
+		await git(source, "commit", "-q", "--allow-empty", "-m", "to dry-run");
+		const commit = (await git(source, "rev-parse", "HEAD").text()).trim();
+		await git(source, "commit", "-q", "--allow-empty", "-m", "later");
+		await git(dir, "clone", "-q", "--depth", "1", "--no-tags", "--branch", "les-sherpas", `file://${source}`, clone);
+		return { clone, commit };
+	}
+
+	test("checks out an untagged les-sherpas commit as the unreleased release its VERSION names", async () => {
+		const { clone, commit } = await cloneWithUntaggedCommit();
+		const result = await $`bash ${linuxReleaseTree}`
+			.cwd(clone)
+			.env({
+				...process.env,
+				CI_PIPELINE_EVENT: "manual",
+				TAG: "",
+				COMMIT: commit,
+				VERSION: "1.0.0-spare.2",
+				DRY_RUN: "true",
+			})
+			.quiet()
+			.nothrow();
+		expect(result.stderr.toString()).not.toContain("FATAL");
+		expect(result.exitCode).toBe(0);
+		expect(await Bun.file(path.join(clone, "release.env")).text()).toBe(
+			"TAG=v1.0.0-spare.2\nVERSION=1.0.0-spare.2\n",
+		);
+		const tree = path.join(clone, "release-tree");
+		expect((await $`git rev-parse HEAD`.cwd(tree).quiet().text()).trim()).toBe(commit);
+		expect((await $`git tag --list v1.0.0-spare.2`.cwd(clone).quiet().text()).trim()).toBe("");
+	});
+
+	test.each([
+		["a run that would not be a dry run", { DRY_RUN: "false" }, "a dry run only"],
+		["a TAG beside the commit", { TAG: "v1.0.0-spare.1" }, "not both"],
+		["a version already tagged", { VERSION: "1.0.0-spare.1" }, "already released"],
+	])("refuses a COMMIT build with %s, before checking anything out", async (_, override, diagnostic) => {
+		const { clone, commit } = await cloneWithUntaggedCommit();
+		const result = await $`bash ${linuxReleaseTree}`
+			.cwd(clone)
+			.env({
+				...process.env,
+				CI_PIPELINE_EVENT: "manual",
+				TAG: "",
+				COMMIT: commit,
+				VERSION: "1.0.0-spare.2",
+				DRY_RUN: "true",
+				...override,
+			})
+			.quiet()
+			.nothrow();
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr.toString()).toContain(diagnostic);
+		expect(fs.stat(path.join(clone, "release-tree"))).rejects.toThrow("ENOENT");
 	});
 });
 
