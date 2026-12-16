@@ -22,8 +22,10 @@ type Env = Record<string, string | undefined>;
 // environment, GitHub Actions injects `GITHUB_TOKEN`,
 // and a host may carry provider API keys. Any of these make env-sensitive code
 // non-deterministic in tests — e.g. leaked AWS creds make `amazon-bedrock` look
-// authenticated and win the provider startup fallback over `anthropic`.
-const CREDENTIAL_ENV_PREFIXES = ["AWS_", "GOOGLE_CLOUD_"];
+// authenticated and win the provider startup fallback over `anthropic`. A run
+// from a Tern pane inherits `TERN_*`, so code under test would talk to the live
+// Tern daemon (e.g. ask it for a Stencil token mid-test).
+const CREDENTIAL_ENV_PREFIXES = ["AWS_", "GOOGLE_CLOUD_", "TERN_"];
 const CREDENTIAL_ENV_NAMES: Record<string, true> = {
 	GITHUB_TOKEN: true,
 	GH_TOKEN: true,
