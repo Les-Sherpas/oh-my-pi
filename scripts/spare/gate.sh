@@ -11,16 +11,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 gate_ts() {
-  if [ ! -f "packages/natives/native/pi_natives.$(bun -e 'console.log(`${process.platform}-${process.arch}`)').node" ]; then
-    # Upstream's addon is the one this tree builds only while the stack leaves Rust alone (FORK.md, "Natives").
-    upstream="v$(bun -e 'console.log(require("./packages/natives/package.json").version)')"
-    git fetch --no-tags origin "refs/tags/$upstream:refs/tags/$upstream" 2>/dev/null || true
-    if git diff --quiet "$upstream" HEAD -- crates Cargo.toml Cargo.lock; then
-      bun scripts/spare/fetch-natives.ts
-    else
-      bun --cwd=packages/natives run build
-    fi
-  fi
+  [ -f "packages/natives/native/pi_natives.$(bun -e 'console.log(`${process.platform}-${process.arch}`)').node" ] \
+    || bun scripts/spare/fetch-natives.ts
   bun run check:ts
   # Hermetic: a fresh HOME, no PI_*/OMP_* state, no credentials, and the PI_TEST_RUNTIME marker upstream's runner sets,
   # so tests never reach the operator's agent dir, MCP servers or daemon when the gate runs inside an omp session.
@@ -58,7 +50,6 @@ gate_ts() {
     packages/coding-agent/test/oauth-flow.test.ts \
     packages/ai/test/credential-external-reload.test.ts \
     packages/coding-agent/test/daemon/build.test.ts \
-    packages/coding-agent/test/daemon/shared-group-sockets.test.ts \
     packages/coding-agent/test/daemon/ps-daemon.test.ts \
     scripts/hermetic-test-env.test.ts \
     packages/ai/test/auth-broker-disabled-credentials.test.ts \
