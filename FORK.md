@@ -10,11 +10,11 @@ every fork build names the fork (`homepage`, `desc`) in its formula.
 
 | Thing | Value |
 | --- | --- |
-| `main` | Mirror of can1357 `main`, fast-forwarded by `scripts/spare/rebase-onto.sh` (or GitHub's fork sync on `main` only; never sync `les-sherpas`). Upstream pull requests branch from it. Never commit to it. |
-| `les-sherpas` | Default branch: the upstream release tag the installed omp runs (`v19.6.0`) plus the patch stack, one commit per merged pull request. Pull requests target it. |
-| Version | `<upstream>-spare.<n>`, e.g. `19.4.9-spare.1`; `<n>` restarts at 1 on each upstream release. The branch keeps upstream's `version` fields: a release stamps the fork version at build time (`scripts/spare/version.ts`). |
+| `main` | Mirror of can1357 `main`, fast-forwarded by GitHub's fork sync (on `main` only; never sync `les-sherpas`). Upstream pull requests branch from it. Never commit to it. |
+| `les-sherpas` | Default branch: upstream merged in (last sync: `main` at c94a106bd2, past `v19.7.0`) plus the fork's commits, one per merged pull request. Pull requests target it. Its history is never rewritten: no rebase, no force push. |
+| Version | `<upstream>-spare.<n>`, e.g. `19.7.0-spare.1`, where `<upstream>` is the `version` field of the merged tree (upstream's last release on it); `<n>` restarts at 1 when a sync brings a new upstream release. The branch keeps upstream's `version` fields: a release stamps the fork version at build time (`scripts/spare/version.ts`). |
 | Release tag | `v<upstream>-spare.<n>` on a `les-sherpas` commit. Pushing it builds and publishes the release. |
-| Patches | `git log v19.6.0..origin/les-sherpas` (the upstream tag the stack sits on). |
+| Patches | `git log --no-merges upstream/main..origin/les-sherpas` (with `upstream/main` fetched): the commits upstream lacks. |
 
 A fork build (`PI_FORK=les-sherpas`, defined at compile time) never updates itself to a stock release: `omp update`
 refuses and names the tap, and the startup check and auto-updater stand down (`packages/coding-agent/src/fork.ts`).
@@ -51,11 +51,10 @@ The repository is public, so GitHub's standard hosted runners cost nothing; the 
   "Release"). The repository's Actions settings require actions pinned by commit SHA and allow only GitHub-owned ones and
   `oven-sh/setup-bun`.
 - **Upstream's workflows** (`ci.yml`, `nix.yml`, `bun-cache-warm.yml`, `stale.yml`, …) stay in the tree unchanged, for
-  clean rebases, and are disabled on the repository (`disabled_manually`): `scripts/spare/disable-upstream-workflows.sh`
+  clean merges, and are disabled on the repository (`disabled_manually`): `scripts/spare/disable-upstream-workflows.sh`
   disables every active workflow under `.github/workflows/` not named `fork-*`. A disabled workflow stays disabled across
-  pushes, so only a workflow upstream adds needs it: `rebase-onto.sh` runs it after pushing `main` and prints it again
-  after the `les-sherpas` force push. No file edit can neutralise them, since a push to `main` (upstream's mirror) runs
-  upstream's own files. A new upstream workflow triggered by that very push may run once, before it is disabled. It
+  pushes, so only a workflow upstream adds needs it: run it after a fork sync of `main` and after a sync pull request
+  merges. No file edit can neutralise them, since a push to `main` (upstream's mirror) runs upstream's own files. A new upstream workflow triggered by that very push may run once, before it is disabled. It
   cannot read the release secrets (environment `release`, see below), but it can read every organisation secret shared
   with this repository: `ANTHROPIC_API_KEY` today, which no fork workflow uses. An organisation secret should therefore
   exclude this public repository from its access.
@@ -259,14 +258,15 @@ every Mac that ran a `G8B3Z5UKYV` build has started a later one (its `~/.omp/cre
 build (team `VTLHGQC72S`) stores a sealed login, and this tree, run by the signed `bun` (another team), must read it with
 the stock build in the reader's place and no dialog (`scripts/spare/test-key-migration-macos.sh`).
 
-## Moving to a new upstream release
+## Syncing with upstream
 
 ```sh
-bash scripts/spare/rebase-onto.sh v19.4.10
+bash scripts/spare/merge-upstream.sh             # upstream/main; or an upstream release tag: merge-upstream.sh v19.7.1
 ```
 
-It fast-forwards origin's `main` to upstream `main`, pushes the new tag, and rebases the stack onto it on a
-`spare-rebase/<tag>` branch. Resolve conflicts (`git rebase --continue`), then run the steps it prints: gate, archive the
-old stack as `spare-archive/<old tag>`, force-push the new stack to `les-sherpas` (the one force push of the routine,
-lease-pinned), tag `v19.4.10-spare.1`. Rebase onto the release the stock tap ships (`brew info can1357/tap/omp`), not
-upstream `main`.
+It pushes the upstream release tag the merged tree's version names to origin (`build-release.ts` reads it), then merges
+the ref into a `spare-sync/<sha>` branch off `origin/les-sherpas` with a merge commit. Resolve conflicts keeping every
+fork feature; where upstream now does what a fork commit did, keep upstream's and say so in the pull request. Then run
+the steps it prints: gate, push, one pull request into `les-sherpas`. After it merges, tag `v<upstream>-spare.1`.
+Merging `upstream/main` past a release ships that release's number with upstream's later commits on top.
+Up to `v19.6.0-spare.2` the stack was rebased onto each upstream release instead; those commits stay as they are.
