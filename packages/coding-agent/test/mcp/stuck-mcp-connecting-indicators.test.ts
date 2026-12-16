@@ -17,6 +17,7 @@ import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
+import * as mcpBlocks from "../../src/modes/controllers/mcp-blocks";
 import { createInteractiveModeContext, renderTranscript } from "../helpers/interactive-mode-context";
 import { transcriptText } from "../helpers/mode-terminal";
 import { useModeHarness } from "../helpers/tcodingagen19";
@@ -102,6 +103,20 @@ describe("PR 5: MCP connecting banners, spinners, and wizard health checks", () 
 		using dir = TempDir.createSync("@omp-mcp-cmd-");
 		vi.spyOn(piUtils, "getProjectDir").mockReturnValue(dir.path());
 		vi.useFakeTimers();
+		// Track the spinner's own interval: vi.getTimerCount() is process-wide and also counts timers that
+		// background work from the harness or earlier tests arms while fake timers are on.
+		const spinners: unknown[] = [];
+		const connectingBlock = mcpBlocks.mcpConnectingBlock;
+		vi.spyOn(mcpBlocks, "mcpConnectingBlock").mockImplementation((name, status) => {
+			const arm = vi.spyOn(globalThis, "setInterval");
+			try {
+				return connectingBlock(name, status);
+			} finally {
+				spinners.push(...arm.mock.results.map(result => result.value));
+				arm.mockRestore();
+			}
+		});
+		const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
 		try {
 			const fakeManager = {
 				waitForConnection: async () => ({}) as never,
@@ -137,9 +152,9 @@ describe("PR 5: MCP connecting banners, spinners, and wizard health checks", () 
 			expect(transcript).toContain('Connected to "srv", but failed to refresh tools: refresh boom');
 			expect(ctx.showError).toHaveBeenCalledWith("Failed to add server: refresh boom");
 
-			// Advancing past one 80ms tick allows mcpConnectingBlock's interval callback to clear itself cleanly.
-			vi.advanceTimersByTime(160);
-			expect(vi.getTimerCount()).toBe(0);
+			expect(spinners).toHaveLength(1);
+			// Cleared when the status settled, without any timer tick.
+			expect(clearIntervalSpy.mock.calls.some(([timer]) => timer === spinners[0])).toBe(true);
 		} finally {
 			vi.useRealTimers();
 		}
