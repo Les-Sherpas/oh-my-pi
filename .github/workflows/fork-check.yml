@@ -47,6 +47,26 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           bash scripts/spare/gate.sh rust
 
+  # The tests of the stack's crates/natives changes, on an addon built from this tree. Same nightly-only install as
+  # sdk-rust; the runner image carries cmake and a C toolchain, ninja is added for opusic-sys' bundled Opus.
+  natives:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ninja-build >/dev/null
+      - run: bun install --frozen-lockfile
+      - run: |
+          RUSTUP_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          export RUSTUP_TOOLCHAIN
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          bash scripts/spare/gate.sh natives
+
   sdk-go:
     runs-on: ubuntu-latest
     timeout-minutes: 15

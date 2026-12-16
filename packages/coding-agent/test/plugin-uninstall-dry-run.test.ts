@@ -38,16 +38,16 @@ describe("plugin uninstall dry-run and name resolution (#8178)", () => {
 	test.each([false, true])("resolves the marketplace plugin and preserves dry-run (%s)", async dryRun => {
 		const { npm, market } = setup("hello@local");
 		await uninstall(dryRun ? "hello@local" : "hello", dryRun);
-		expect(market.mock.calls).toEqual(
-			dryRun ? [["hello@local", undefined, { dryRun: true }]] : [["hello@local", undefined]],
-		);
+		// --json takes the fork's versioned marketplace path (plugin-marketplace-json.ts), which always passes dryRun.
+		expect(market.mock.calls).toEqual([["hello@local", undefined, { dryRun }]]);
 		expect(npm).not.toHaveBeenCalled();
 	});
 
+	// An unknown name falls through to the npm path (stderr); an ambiguous one is a PLUGIN_AMBIGUOUS JSON document (stdout).
 	test.each([
-		["not-installed", [], "not-installed is not installed"],
-		["hello", ["hello@one", "hello@two"], "hello@one, hello@two"],
-	] as const)("does not uninstall an unknown or ambiguous name: %s", async (name, ids, diagnostic) => {
+		["not-installed", [], "not-installed is not installed", "error"],
+		["hello", ["hello@one", "hello@two"], "hello@one, hello@two", "log"],
+	] as const)("does not uninstall an unknown or ambiguous name: %s", async (name, ids, diagnostic, stream) => {
 		const { npm, market } = setup(...ids);
 		spyOn(PluginManager.prototype, "list").mockResolvedValue([]);
 		const exit = spyOn(process, "exit").mockImplementation(() => {
@@ -55,7 +55,7 @@ describe("plugin uninstall dry-run and name resolution (#8178)", () => {
 		});
 		await expect(uninstall(name)).rejects.toThrow("process.exit");
 		expect(exit).toHaveBeenCalledWith(1);
-		expect(console.error).toHaveBeenCalledWith(expect.stringContaining(diagnostic));
+		expect(console[stream]).toHaveBeenCalledWith(expect.stringContaining(diagnostic));
 		expect(npm).not.toHaveBeenCalled();
 		expect(market).not.toHaveBeenCalled();
 	});
