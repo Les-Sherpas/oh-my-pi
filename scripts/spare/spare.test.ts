@@ -342,7 +342,7 @@ case "$url" in
   *"/workflows/fork-release.yml/runs?event=push&head_sha=${SHA}&"*) cat "${dir}/runs.json" ;;
   */runs/42/jobs*)
     state=$(head -n1 "${dir}/states")
-    [ "$(wc -l <"${dir}/states")" -le 1 ] || sed -i 1d "${dir}/states"
+    [ "$(wc -l <"${dir}/states")" -le 1 ] || { tail -n +2 "${dir}/states" >"${dir}/states.next" && mv "${dir}/states.next" "${dir}/states"; }
     printf '{"jobs":[{"name":"darwin","status":"queued","conclusion":null},{"name":"linux","status":"%s","conclusion":%s}]}' \\
       "\${state% *}" "$([ "\${state#* }" = null ] && echo null || echo "\\"\${state#* }\\"")" ;;
   *) echo "unexpected $url" >&2; exit 22 ;;
