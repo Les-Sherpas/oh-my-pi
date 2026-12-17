@@ -186,7 +186,10 @@ export function resolvePromptCacheTier(
 	isOAuthToken = false,
 ): PromptCacheTier | undefined {
 	const longByDefault = isOAuthToken && model.api === "anthropic-messages" && supportsLongCacheRetention(model);
-	const retention = resolveCacheRetention(options?.cacheRetention, longByDefault ? "long" : "short");
+	const retention = resolveCacheRetention(
+		options?.cacheRetention,
+		model.cacheRetention ?? (longByDefault ? "long" : "short"),
+	);
 	if (retention === "none") return undefined;
 	return retention === "long" && !supportsLongCacheRetention(model) ? "short" : retention;
 }

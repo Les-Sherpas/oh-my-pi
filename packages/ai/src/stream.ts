@@ -891,8 +891,11 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	return withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
-		streamSimpleAttempt(model, ctx, opts),
+	return withThinkingLoopGuard(
+		model,
+		context,
+		withInferenceSessionId(withModelCacheRetention(model, options)),
+		(ctx, opts) => streamSimpleAttempt(model, ctx, opts),
 	);
 }
 

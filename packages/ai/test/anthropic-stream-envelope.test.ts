@@ -1025,6 +1025,13 @@ describe("anthropic stream envelope handling", () => {
 		["default retention", model, undefined, undefined, { type: "ephemeral" }],
 		["PI_CACHE_RETENTION=long", model, undefined, "long", { type: "ephemeral", ttl: "1h" }],
 		[
+			"the model's long retention",
+			{ ...model, cacheRetention: "long" },
+			undefined,
+			undefined,
+			{ type: "ephemeral", ttl: "1h" },
+		],
+		[
 			"a request retention over the model's",
 			{ ...model, cacheRetention: "long" },
 			"short",
