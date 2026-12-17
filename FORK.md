@@ -142,7 +142,9 @@ identical deb and fails on different content.
 
 The same tag starts the Woodpecker pipeline `.woodpecker/linux-apt.yaml` (`scripts/spare/linux-apt.sh`, twin of Mimic's
 and Overlord's). It runs there because GitHub-hosted runners cannot reach the credential broker (sesame), which serves
-the tailnet alone. It waits (up to 40 min) until the tap release holds both debs, downloads them and checks them against
+the tailnet alone. Unless the tap release already holds both debs, it follows `fork-release.yml`'s `linux` job through
+GitHub's public Actions API (`scripts/spare/linux-apt-wait.sh`, up to 100 min; the repository's Woodpecker timeout is
+120 min) and stops at once if that job fails. It then downloads the debs and checks them against
 the release's sha256, adds them to the bucket's `pool/omp/`, rebuilds the indexes, has the broker's signing oracle sign
 them (`sesame apt-sign`: the apt key never leaves the broker), verifies InRelease and Release.gpg against the pinned
 public key `.woodpecker/sherpas-apt.asc` (fingerprint `A6D2F762384B4A56BE2A6CD5AE031DE1B9198EFD`), uploads and invalidates

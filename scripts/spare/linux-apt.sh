@@ -23,9 +23,9 @@
 # /dists is invalidated: no pool object changes under a cached index, and the pruned debs are removed only after it.
 # It runs on the pushed v<upstream>-spare.<n> tag alone: the broker signs only for a tag pipeline, and only a tag that
 # points at a commit of les-sherpas (CI_COMMIT_TAG and CI_COMMIT_SHA, which `sesame apt-sign` sends). The tag starts this
-# pipeline and fork-release.yml at once, so it waits (up to DEB_WAIT_MINUTES, 40, at most 45 so the tap token minted
-# before the wait still serves the download) until the release holds both debs, fully uploaded and with their sha256
-# computed. A release that missed its publish is published by restarting its tag pipeline (backfill the debs first with
+# pipeline and fork-release.yml at once, so unless the release already holds both debs, it follows fork-release.yml's
+# linux job (linux-apt-wait.sh: up to DEB_WAIT_MINUTES, failing at once if the job fails), then waits for the debs'
+# sha256. A release that missed its publish is published by restarting its tag pipeline (backfill the debs first with
 # fork-release.yml, DRY_RUN=false).
 # The credential broker (SESAME_URL, SESAME_HANDLE: the sesame_client_publish secret, client oh-my-pi:publish, exposed on
 # tag events only) mints a 1 h installation
@@ -60,7 +60,7 @@ sesame=${CI_WORKSPACE:?}/.sesame/sesame
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 . scripts/spare/linux-gh.sh
-# Minted right before the wait and the download; gh gets it per call, nothing else sees it. The wait stays well inside
+# gh gets the tap token per call, nothing else sees it. It is minted again after the wait for the job, which can outlast
 # the token's hour.
 app_token=$("$sesame" mint "$repo")
 gh() { GH_TOKEN=$app_token command gh "$@"; }
@@ -75,17 +75,18 @@ wanted=""
 for arch in $arches; do wanted+="${package}_${version}_${arch}.deb"$'\n'; done
 have_all() { [ -z "$(comm -23 <(printf '%s' "$wanted" | sort) <(printf '%s\n' "$1" | awk 'NF { print $1 }' | sort))" ]; }
 assets="$(uploaded)"
-wait_minutes=${DEB_WAIT_MINUTES:-40}
-[[ $wait_minutes =~ ^[0-9]+$ ]] && [ "$wait_minutes" -le 45 ] \
-  || { echo "FATAL: DEB_WAIT_MINUTES=$wait_minutes: at most 45, the tap token minted before the wait lasts 1 h" >&2; exit 1; }
-deadline=$((SECONDS + 60 * wait_minutes))
-until have_all "$assets"; do
-  [ "$SECONDS" -lt "$deadline" ] || { echo "FATAL: $release of $repo still lacks the debs after $wait_minutes min: fork-release.yml's linux job did not attach them; once it has, restart this tag pipeline" >&2; exit 1; }
-  echo "waiting for fork-release.yml to attach the debs to $release"
-  sleep 60
-  assets="$(uploaded)"
-done
-have_all "$assets" || { echo "FATAL: $release of $repo lacks ${package}_${version}_*.deb: run fork-release.yml with TAG=$tag DRY_RUN=false first" >&2; exit 1; }
+# Debs already attached (a restarted pipeline, a backfill) need no wait for the job.
+if ! have_all "$assets"; then
+  bash scripts/spare/linux-apt-wait.sh "$tag" "$CI_COMMIT_SHA"
+  app_token=$("$sesame" mint "$repo")
+  # The job succeeded, so the debs are attached; GitHub computes their sha256 asynchronously, within seconds.
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    assets="$(uploaded)"
+    ! have_all "$assets" || break
+    sleep 30
+  done
+fi
+have_all "$assets" || { echo "FATAL: $release of $repo lacks ${package}_${version}_*.deb (or their sha256): run fork-release.yml with TAG=$tag DRY_RUN=false, then restart this tag pipeline" >&2; exit 1; }
 debs="$work/debs"
 mkdir -p "$debs"
 for arch in $arches; do

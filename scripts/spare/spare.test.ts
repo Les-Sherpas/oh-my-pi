@@ -302,6 +302,85 @@ describe("darwin release signatures", () => {
 	});
 });
 
+describe("linux-apt-wait.sh", () => {
+	const script = path.join(import.meta.dir, "linux-apt-wait.sh");
+	const TAG = "v1.0.0-spare.4";
+	const SHA = "0123456789abcdef0123456789abcdef01234567";
+	let dir: string | undefined;
+
+	afterEach(async () => {
+		if (dir) await fs.rm(dir, { recursive: true, force: true });
+		dir = undefined;
+	});
+
+	/**
+	 * Runs the wait against a fake GitHub: the runs list holds run 41 for an older tag on the same commit and run 42 for
+	 * TAG; each read of run 42's jobs answers the next of `jobStates` ("<status> <conclusion>", the last one repeats).
+	 * `sleep` only counts its calls.
+	 */
+	async function waitFor(jobStates: string[], waitMinutes = 100) {
+		dir = await fs.mkdtemp(path.join(os.tmpdir(), "spare-apt-wait-"));
+		const bin = path.join(dir, "bin");
+		await fs.mkdir(bin);
+		const runs = {
+			workflow_runs: [
+				{ id: 41, run_number: 7, head_branch: "v1.0.0-spare.3" },
+				{ id: 42, run_number: 6, head_branch: TAG },
+			],
+		};
+		await Bun.write(path.join(dir, "runs.json"), JSON.stringify(runs));
+		await Bun.write(path.join(dir, "states"), `${jobStates.join("\n")}\n`);
+		const shim = async (name: string, body: string) => {
+			const file = path.join(bin, name);
+			await Bun.write(file, `#!/bin/bash\n${body}\n`);
+			await fs.chmod(file, 0o755);
+		};
+		await shim(
+			"curl",
+			`url="\${@: -1}"
+case "$url" in
+  *"/workflows/fork-release.yml/runs?event=push&head_sha=${SHA}&"*) cat "${dir}/runs.json" ;;
+  */runs/42/jobs*)
+    state=$(head -n1 "${dir}/states")
+    [ "$(wc -l <"${dir}/states")" -le 1 ] || sed -i 1d "${dir}/states"
+    printf '{"jobs":[{"name":"darwin","status":"queued","conclusion":null},{"name":"linux","status":"%s","conclusion":%s}]}' \\
+      "\${state% *}" "$([ "\${state#* }" = null ] && echo null || echo "\\"\${state#* }\\"")" ;;
+  *) echo "unexpected $url" >&2; exit 22 ;;
+esac`,
+		);
+		await shim("sleep", `echo x >>"${dir}/slept"`);
+		const result = await $`bash ${script} ${TAG} ${SHA}`
+			.env({ ...process.env, PATH: `${bin}:/usr/bin:/bin`, DEB_WAIT_MINUTES: String(waitMinutes) })
+			.quiet()
+			.nothrow();
+		const slept = (await Bun.file(path.join(dir, "slept")).exists())
+			? (await Bun.file(path.join(dir, "slept")).text()).split("\n").filter(Boolean).length
+			: 0;
+		return { exitCode: result.exitCode, stderr: result.stderr.toString(), slept };
+	}
+
+	test("waits while the tag's linux job runs and succeeds once it succeeded", async () => {
+		const { exitCode, slept } = await waitFor(["queued null", "in_progress null", "completed success"]);
+		expect(exitCode).toBe(0);
+		expect(slept).toBe(2);
+	});
+
+	test("fails at once, with the run's link, when the tag's linux job failed", async () => {
+		const { exitCode, stderr, slept } = await waitFor(["completed failure"]);
+		expect(exitCode).toBe(1);
+		expect(slept).toBe(0);
+		expect(stderr).toContain("ended failure");
+		expect(stderr).toContain("https://github.com/Les-Sherpas/oh-my-pi/actions/runs/42");
+	});
+
+	test("fails at the deadline while the job still runs, naming its state", async () => {
+		const { exitCode, stderr } = await waitFor(["in_progress null"], 0);
+		expect(exitCode).toBe(1);
+		expect(stderr).toContain("after 0 min");
+		expect(stderr).toContain("in_progress");
+	});
+});
+
 describe("migrate-credential-key.sh", () => {
 	const script = path.join(import.meta.dir, "migrate-credential-key.sh");
 	const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
