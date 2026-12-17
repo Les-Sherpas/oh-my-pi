@@ -29,6 +29,10 @@ variables:
     APT_DISTRIBUTION_ID:
       from_secret: apt_cloudfront_distribution_id
     APT_BUCKET: sherpas-apt
+    # How long linux-apt-wait.sh follows fork-release.yml's linux job (~50 min when the natives build from source, plus
+    # any wait for a runner). Keep it 20 min below repository 40's timeout in Woodpecker's settings (120 min), which
+    # kills the workflow without a word.
+    DEB_WAIT_MINUTES: "100"
 
 steps:
   - name: sesame
@@ -44,5 +48,5 @@ steps:
         set -eu
         # The broker handle stays out of the environment of the package scripts.
         env -u SESAME_HANDLE apt-get update -qq
-        env -u SESAME_HANDLE apt-get install -y -qq --no-install-recommends apt-utils awscli ca-certificates curl gnupg gzip >/dev/null
+        env -u SESAME_HANDLE apt-get install -y -qq --no-install-recommends apt-utils awscli ca-certificates curl gnupg gzip jq >/dev/null
       - bash scripts/spare/linux-apt.sh
