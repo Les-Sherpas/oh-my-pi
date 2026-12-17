@@ -1024,6 +1024,27 @@ describe("anthropic stream envelope handling", () => {
 		],
 		["default retention", model, undefined, undefined, { type: "ephemeral" }],
 		["PI_CACHE_RETENTION=long", model, undefined, "long", { type: "ephemeral", ttl: "1h" }],
+		[
+			"a request retention over the model's",
+			{ ...model, cacheRetention: "long" },
+			"short",
+			undefined,
+			{ type: "ephemeral" },
+		],
+		[
+			"PI_CACHE_RETENTION over the model's retention",
+			{ ...model, cacheRetention: "long" },
+			undefined,
+			"short",
+			{ type: "ephemeral" },
+		],
+		[
+			"the model's long retention without long-cache compat",
+			{ ...withCompat({ supportsLongCacheRetention: false }), cacheRetention: "long" },
+			undefined,
+			undefined,
+			{ type: "ephemeral" },
+		],
 	] as const)("sets the cache TTL for %s", async (_case, testModel, cacheRetention, envRetention, cacheControl) => {
 		const bodies = stubCreate(() => textEvents("ok"));
 

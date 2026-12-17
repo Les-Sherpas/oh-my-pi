@@ -529,7 +529,9 @@ export function stream<TApi extends Api>(
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
-	return withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts));
+	return withThinkingLoopGuard(model, context, withModelCacheRetention(model, options), (ctx, opts) =>
+		streamUnguarded(model, ctx, opts),
+	);
 }
 
 /** {@link stream} without the loop guard; {@link streamSimple} guards the whole request itself. */
@@ -824,6 +826,15 @@ function emitBufferedEvents(stream: AssistantMessageEventStream, events: Assista
 function withInferenceSessionId(options?: SimpleStreamOptions): SimpleStreamOptions {
 	if (options?.sessionId) return options;
 	return { ...options, sessionId: crypto.randomUUID() };
+}
+
+/** Fills the model's configured retention below the request's own value and `PI_CACHE_RETENTION`. */
+function withModelCacheRetention<TOptions extends Pick<StreamOptions, "cacheRetention">>(
+	model: Model<Api>,
+	options: TOptions | undefined,
+): TOptions | undefined {
+	if (model.cacheRetention === undefined || options?.cacheRetention !== undefined) return options;
+	return { ...options, cacheRetention: resolveCacheRetention(undefined, model.cacheRetention) } as TOptions;
 }
 
 type SamplingOptions = Pick<

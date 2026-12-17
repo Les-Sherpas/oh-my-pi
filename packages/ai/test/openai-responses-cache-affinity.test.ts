@@ -329,6 +329,20 @@ describe("openai-responses cache affinity", () => {
 		expect(body.prompt_cache_key).toBe(cacheKey);
 	});
 
+	it.each([
+		["the model's retention none disables the cache key", {}, {}, undefined],
+		["a request retention wins over the model's", { cacheRetention: "short" as const }, {}, "session-123"],
+		["PI_CACHE_RETENTION wins over the model's", {}, { PI_CACHE_RETENTION: "short" }, "session-123"],
+	])("%s on every dispatch path", async (_name, options, env, cacheKey) => {
+		const uncached = { ...model, cacheRetention: "none" as const };
+		await withEnv(env, async () => {
+			for (const via of ["dispatch", "simple"] as const) {
+				const { body } = await capture({ sessionId: "session-123", ...options }, { model: uncached, via });
+				expect(body.prompt_cache_key).toBe(cacheKey);
+			}
+		});
+	});
+
 	it("routes a fork with a long parent id under the main request's session header and cache key", async () => {
 		const parentSessionId = "a".repeat(80);
 		const main = await capture({ sessionId: parentSessionId });

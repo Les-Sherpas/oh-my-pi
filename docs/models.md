@@ -474,6 +474,7 @@ Must define at least one of:
 - `disableStrictTools: true`
 - `guardrailIdentifier`
 - `requestMetadata`
+- `cacheRetention`
 - non-empty `modelOverrides`
 - `discovery`
 - `remoteCompaction`
@@ -577,10 +578,10 @@ and transcripts record the concrete provider/model that executed the turn.
 
 Provider defaults vs per-model overrides:
 
-- Provider `headers`, `compat`, and `remoteCompaction` are baselines.
-- Model `headers` override provider header keys.
+- Provider `headers`, `compat`, `remoteCompaction`, and `cacheRetention` are baselines.
+- Model `headers` override provider header keys; a model's own `cacheRetention` replaces the provider's.
 - `modelOverrides` can override model metadata (`name`, `api`, `kind`, `reasoning`, `thinking`, `input`,
-  `imageInputDecoder`, `imageCountBudget`, `snapcompactShape`, `tokenizer`, `supportsTools`, `cost`, `promptCache`, `premiumMultiplier`, `voice`, `speechFormats`, `contextWindow`,
+  `imageInputDecoder`, `imageCountBudget`, `snapcompactShape`, `tokenizer`, `supportsTools`, `cost`, `promptCache`, `cacheRetention`, `premiumMultiplier`, `voice`, `speechFormats`, `contextWindow`,
   `maxContextWindow`, `maxTokens`, `omitMaxOutputTokens`, `preferWebsockets`, `headers`, `compat`,
   `contextPromotionTarget`, `compactionModel`, and `remoteCompaction`).
 - `compat` is deep-merged for nested routing blocks (`openRouterRouting`, `vercelGatewayRouting`,
@@ -609,6 +610,38 @@ model definition replaces the matching YAML `models` definition for lifetime
 selection, even when the runtime `promptCache` is omitted: the actual effective
 model's catalog defaults apply instead of the YAML lifetime. Without a runtime
 replacement, the matching YAML lifetime applies, or catalog defaults if absent.
+
+### Retention default per provider or model (`cacheRetention`)
+
+`cacheRetention` (`none`, `short`, or `long`) sets the retention tier a provider's or model's
+requests write under, so one provider can write 1 h entries without `providers.cacheRetention: long`
+turning them on for every provider. It is accepted on a provider, on a `models` entry, and in
+`modelOverrides`; a model's own value wins over its provider's. The tier a request uses is, first
+match wins:
+
+1. the retention the request itself names (a caller option);
+2. `providers.cacheRetention` in [Settings](./settings.md), or a subagent's
+   `task.agentCacheRetentionOverrides` entry, unless it is `auto` (the default);
+3. `PI_CACHE_RETENTION`;
+4. the model's `cacheRetention`, then its provider's;
+5. the auth-based default: 1 h for Anthropic OAuth subscriber sessions where supported, else 5 min.
+
+`long` writes 1 h entries only where the model supports long retention (Anthropic: `compat:
+{ supportsLongCacheRetention: true }`, set by the catalog on `api.anthropic.com`); elsewhere it
+writes the provider's 5 min tier. `none` turns prompt caching off for the model.
+
+```yaml
+providers:
+   my-gateway:
+      baseUrl: http://127.0.0.1:8080
+      api: anthropic-messages
+      cacheRetention: long
+      compat:
+         supportsLongCacheRetention: true
+      models:
+         - id: claude-haiku-5-5
+           cacheRetention: short # this model keeps 5 min entries
+```
 
 The ordinary `bun run gen:models` command recomputes bundled prompt-cache
 lifetimes from current catalog policy; there is no separate cache-regeneration

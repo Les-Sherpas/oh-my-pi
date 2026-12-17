@@ -1950,6 +1950,13 @@ export interface Model<TApi extends Api = Api> {
 	 */
 	promptCache?: ModelPromptCache;
 	/**
+	 * Prompt-cache retention requests to this model write under when neither the
+	 * request nor `PI_CACHE_RETENTION` names one; absent falls back to the
+	 * auth-based default (OAuth 1h where supported, else 5m). Set from models.yml
+	 * `cacheRetention` on the model, else on its provider.
+	 */
+	cacheRetention?: "none" | "short" | "long";
+	/**
 	 * Verbatim configured lifetimes (models.yml, `modelOverrides`, runtime
 	 * registrations). `buildModel` applies them over catalog `prompt-cache`
 	 * rules on every rebuild; `{}` keeps warming disabled.

@@ -4,6 +4,7 @@
 
 ### Added
 
+- Set a prompt-cache retention for one provider or model with `cacheRetention: none | short | long` in models.yml (provider, `models` entry, or `modelOverrides`; the model's wins), so one gateway can write 1h entries without `providers.cacheRetention: long` turning them on for every provider; a request's own retention, a non-`auto` `providers.cacheRetention` and `PI_CACHE_RETENTION` still come first.
 - Page the RPC `get_entries` history with `limit` (1–256, default 100) and `before`, newest-first under a byte budget, instead of reading a long session in one 64 MiB frame: each page reports `hasMore` and `totalEntries`, and an entry larger than the budget comes back alone flagged rather than dropped.
 - Give one `task` spawn its own wall-clock limit with `maxRuntimeMs`; it can only tighten `task.maxRuntimeMs`, never lift it.
 - Share one agent dir between accounts of a group with `OMP_AGENT_DIR_SHARED_GROUP=1`: omp keeps the dir setgid `2770` and `agent.db` `0660` instead of resetting them to owner-only `0700`/`0600` on every start, so one account's run no longer locks the others out.

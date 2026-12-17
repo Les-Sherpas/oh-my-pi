@@ -28,6 +28,8 @@ export interface ProviderOverride {
 	guardrailVersion?: Model<Api>["guardrailVersion"];
 	guardrailTrace?: Model<Api>["guardrailTrace"];
 	requestMetadata?: Model<Api>["requestMetadata"];
+	/** Default for models of the provider that set no `cacheRetention` of their own. */
+	cacheRetention?: Model<Api>["cacheRetention"];
 }
 
 /**
@@ -241,6 +243,7 @@ export interface ModelPatch {
 	supportsTools?: boolean;
 	cost?: Partial<Model<Api>["cost"]>;
 	promptCache?: Model<Api>["promptCache"];
+	cacheRetention?: Model<Api>["cacheRetention"];
 	contextWindow?: number;
 	/** Registry-only window preference; never patches the provider-advertised maximum. */
 	maxContextWindow?: number;
@@ -291,6 +294,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		result.promptCache = patch.promptCache;
 		result.promptCacheConfig = patch.promptCache;
 	}
+	if (patch.cacheRetention !== undefined) result.cacheRetention = patch.cacheRetention;
 	if (patch.contextWindow !== undefined) result.contextWindow = patch.contextWindow;
 	if (patch.maxTokens !== undefined) result.maxTokens = patch.maxTokens;
 	if (patch.omitMaxOutputTokens !== undefined) result.omitMaxOutputTokens = patch.omitMaxOutputTokens;

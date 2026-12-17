@@ -239,16 +239,21 @@ const ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP: Readonly<Record<string, tr
 );
 
 /**
- * Bedrock provider-scoped fields to spread onto a model spec, dropping keys
+ * Provider-scoped request fields to spread onto `model`'s spec, dropping keys
  * that a provider override left unset so an override never clobbers an
- * existing value with `undefined`.
+ * existing value with `undefined`. `cacheRetention` is a provider default: a
+ * model that configured its own (models.yml model entry or `modelOverrides`)
+ * keeps it.
  */
-function bedrockProviderFields(override: ProviderOverride): Partial<ModelSpec<Api>> {
+function providerRequestFields(model: Model<Api>, override: ProviderOverride): Partial<ModelSpec<Api>> {
 	const fields: Partial<ModelSpec<Api>> = {};
 	if (override.guardrailIdentifier !== undefined) fields.guardrailIdentifier = override.guardrailIdentifier;
 	if (override.guardrailVersion !== undefined) fields.guardrailVersion = override.guardrailVersion;
 	if (override.guardrailTrace !== undefined) fields.guardrailTrace = override.guardrailTrace;
 	if (override.requestMetadata !== undefined) fields.requestMetadata = override.requestMetadata;
+	if (override.cacheRetention !== undefined && model.cacheRetention === undefined) {
+		fields.cacheRetention = override.cacheRetention;
+	}
 	return fields;
 }
 
@@ -2437,8 +2442,8 @@ export class ModelRegistry {
 			selectProviderModels(this.#runtimeModelOverlays, providerFilter),
 		);
 		const withModelOverrides = this.#applyModelOverrides(collapseBuiltVariants(combined), this.#modelOverrides);
-		const withProviderBedrock = this.#applyProviderBedrockOverrides(withModelOverrides);
-		return this.#applyDiscoveryPolicies(this.#applyRuntimeProviderOverrides(withProviderBedrock));
+		const withProviderFields = this.#applyProviderRequestFields(withModelOverrides);
+		return this.#applyDiscoveryPolicies(this.#applyRuntimeProviderOverrides(withProviderFields));
 	}
 
 	#staticProjectionFor(providers: Set<string> | undefined): Model<Api>[] {
@@ -3168,6 +3173,7 @@ export class ModelRegistry {
 				providerConfig.guardrailIdentifier ||
 				providerConfig.requestMetadata ||
 				providerConfig.remoteCompaction ||
+				providerConfig.cacheRetention ||
 				providerConfig.transport
 			) {
 				const disableStrictCompat = providerConfig.disableStrictTools ? { disableStrictTools: true } : undefined;
@@ -3190,6 +3196,7 @@ export class ModelRegistry {
 					guardrailVersion: providerConfig.guardrailVersion,
 					guardrailTrace: providerConfig.guardrailTrace,
 					requestMetadata: providerConfig.requestMetadata,
+					cacheRetention: providerConfig.cacheRetention,
 				});
 			}
 
@@ -4594,21 +4601,14 @@ export class ModelRegistry {
 		return built;
 	}
 
-	#applyProviderBedrockOverrides(models: Model<Api>[]): Model<Api>[] {
+	#applyProviderRequestFields(models: Model<Api>[]): Model<Api>[] {
 		if (this.#providerOverrides.size === 0) return models;
 		return models.map(model => {
 			const override = this.#providerOverrides.get(model.provider);
 			if (!override) return model;
-			const bedrockFields = bedrockProviderFields(override);
-			if (
-				bedrockFields.guardrailIdentifier === undefined &&
-				bedrockFields.guardrailVersion === undefined &&
-				bedrockFields.guardrailTrace === undefined &&
-				bedrockFields.requestMetadata === undefined
-			) {
-				return model;
-			}
-			return buildModel({ ...toModelSpec(model), ...bedrockFields } as ModelSpec<Api>);
+			const fields = providerRequestFields(model, override);
+			if (Object.keys(fields).length === 0) return model;
+			return buildModel({ ...toModelSpec(model), ...fields } as ModelSpec<Api>);
 		});
 	}
 
@@ -6117,7 +6117,7 @@ export class ModelRegistry {
 							return this.#applyProviderTransportOverrideToModel(model, runtimeTransportOverride);
 						})
 					: nextModels;
-				this.#unprojectedModels = this.#applyProviderBedrockOverrides(nextModelsWithTransport);
+				this.#unprojectedModels = this.#applyProviderRequestFields(nextModelsWithTransport);
 				this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
 				this.#invalidateProviderModelCache(providerName);
 			}

@@ -174,10 +174,11 @@ function supportsLongCacheRetention(model: Model<Api>): boolean {
 /**
  * Retention tier a request writes under, or undefined when caching is off.
  *
- * Mirrors the Anthropic provider's retention default (`getCacheControl`):
- * OAuth subscriber seats write 1h entries where the model supports them.
+ * Mirrors the Anthropic provider's retention default (`getCacheControl`): the
+ * model's configured retention (models.yml `cacheRetention`), else OAuth
+ * subscriber seats write 1h entries where the model supports them.
  * `resolveCacheRetention` keeps an explicit option or `PI_CACHE_RETENTION`
- * ahead of that fallback.
+ * ahead of both.
  */
 export function resolvePromptCacheTier(
 	model: Model<Api>,

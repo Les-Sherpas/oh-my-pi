@@ -272,6 +272,8 @@ export const getModelsConfigSchemaBundle = once(() => {
 		return true;
 	});
 
+	const CacheRetentionSchema = type('"none" | "short" | "long"');
+
 	const ModelDefinitionSchema = type({
 		id: "string",
 		"name?": "string",
@@ -296,6 +298,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 			"short?": "number",
 			"long?": "number",
 		},
+		"cacheRetention?": CacheRetentionSchema,
 		"premiumMultiplier?": "number",
 		"voice?": "string",
 		"speechFormats?": SpeechFormatsSchema,
@@ -359,6 +362,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 			"short?": "number",
 			"long?": "number",
 		},
+		"cacheRetention?": CacheRetentionSchema,
 		"premiumMultiplier?": "number",
 		"voice?": "string",
 		"speechFormats?": SpeechFormatsSchema,
@@ -453,6 +457,12 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"headers?": { "[string]": "string" },
 		"compat?": ApiCompatSchema,
 		"remoteCompaction?": RemoteCompactionSchema,
+		/**
+		 * Prompt-cache retention for this provider's models when the request,
+		 * `PI_CACHE_RETENTION` and `providers.cacheRetention` (unless `auto`)
+		 * name none. A model's own `cacheRetention` wins over it.
+		 */
+		"cacheRetention?": CacheRetentionSchema,
 		"authHeader?": "boolean",
 		"auth?": ProviderAuthSchema,
 		"discovery?": ProviderDiscoverySchema,

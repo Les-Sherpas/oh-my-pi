@@ -1903,6 +1903,32 @@ describe("ModelRegistry", () => {
 			expect(arnHeaders).toEqual({ "X-Custom-Header": "custom-value" });
 		});
 
+		test("provider cacheRetention defaults its models; a model entry or modelOverrides entry wins", () => {
+			const registry = create({
+				gateway: {
+					...customProvider(
+						"anthropic-messages",
+						"https://gateway.example.com",
+						"plain-model",
+						{ id: "own-model", cacheRetention: "short" },
+						"overridden-model",
+					),
+					cacheRetention: "long",
+					modelOverrides: { "overridden-model": { cacheRetention: "none" } },
+				},
+				anthropic: { cacheRetention: "long", modelOverrides: { "claude-sonnet-4-5": { cacheRetention: "short" } } },
+			});
+			const retentionOf = (provider: string, id: string) => registry.find(provider, id)?.cacheRetention;
+			expect(retentionOf("gateway", "plain-model")).toBe("long");
+			expect(retentionOf("gateway", "own-model")).toBe("short");
+			expect(retentionOf("gateway", "overridden-model")).toBe("none");
+			expect(retentionOf("anthropic", "claude-sonnet-4-5")).toBe("short");
+			const builtins = providerModels(registry, "anthropic").filter(model => model.id !== "claude-sonnet-4-5");
+			expect(builtins.length).toBeGreaterThan(0);
+			for (const model of builtins) expect(model.cacheRetention).toBe("long");
+			for (const model of providerModels(registry, "openai")) expect(model.cacheRetention).toBeUndefined();
+		});
+
 		test("without overrides, built-in and synthesized ARN models carry no strict-tool or guardrail settings", () => {
 			const registry = create();
 			const anthropic = providerModels(registry, "anthropic");

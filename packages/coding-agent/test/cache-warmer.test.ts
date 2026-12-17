@@ -275,6 +275,23 @@ describe("cache warming scheduling math", () => {
 		}
 	});
 
+	test("reads the model's configured retention below the request and PI_CACHE_RETENTION, above the OAuth default", () => {
+		const savedRetention = process.env.PI_CACHE_RETENTION;
+		delete process.env.PI_CACHE_RETENTION;
+		try {
+			const longModel = makeModel({ cacheRetention: "long" });
+			expect(lifetimeOf(longModel, undefined)).toBe(3_600_000);
+			expect(lifetimeOf(longModel, { cacheRetention: "short" })).toBe(300_000);
+			expect(lifetimeOf(makeModel({ cacheRetention: "short" }), undefined, true)).toBe(300_000);
+			expect(lifetimeOf(makeModel({ cacheRetention: "none" }), undefined, true)).toBeUndefined();
+			process.env.PI_CACHE_RETENTION = "short";
+			expect(lifetimeOf(longModel, undefined)).toBe(300_000);
+		} finally {
+			if (savedRetention === undefined) delete process.env.PI_CACHE_RETENTION;
+			else process.env.PI_CACHE_RETENTION = savedRetention;
+		}
+	});
+
 	test("uses the actual short TTL when Bedrock emits its five-minute fallback for long retention", () => {
 		const bedrockMessages = makeModel({
 			provider: "amazon-bedrock",

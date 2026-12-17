@@ -1407,7 +1407,7 @@ export const cfgProvidersCacheRetention = register({
 				value: "auto",
 				label: "Auto",
 				description:
-					"Provider default — Anthropic OAuth subscriber sessions default to 1h, API keys use 5m; PI_CACHE_RETENTION still applies",
+					"Provider default — a models.yml cacheRetention on the model or its provider, else Anthropic OAuth subscriber sessions 1h and API keys 5m; PI_CACHE_RETENTION still applies",
 			},
 			{
 				value: "short",

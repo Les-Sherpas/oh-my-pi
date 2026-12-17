@@ -460,9 +460,10 @@ function getCacheControl(
 	isOAuthToken = false,
 ): { retention: CacheRetention; cacheControl?: AnthropicCacheControl } {
 	// API keys default to cheap 5m writes; OAuth (Claude Code seats) matches Claude
-	// Code's 1h default where supported. An explicit retention always wins.
+	// Code's 1h default where supported. An explicit retention, then PI_CACHE_RETENTION,
+	// then the model's configured retention (models.yml) come first.
 	const defaultRetention = isOAuthToken && model.compat.supportsLongCacheRetention ? "long" : "short";
-	const retention = resolveCacheRetention(cacheRetention, defaultRetention);
+	const retention = resolveCacheRetention(cacheRetention, model.cacheRetention ?? defaultRetention);
 	if (retention === "none") return { retention };
 	const ttl = retention === "long" && model.compat.supportsLongCacheRetention ? "1h" : undefined;
 	return { retention, cacheControl: { type: "ephemeral", ...(ttl && { ttl }) } };
