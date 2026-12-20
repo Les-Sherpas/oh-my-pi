@@ -171,7 +171,7 @@ describe("effectiveSystemPromptSources", () => {
 		agent.addBeforeModelCallHook(async () => {
 			if (refreshed) return;
 			refreshed = true;
-			await session.refreshBaseSystemPrompt();
+			await session.proposeHeadRefresh();
 		});
 		await session.prompt("hello");
 		await session.waitForIdle();

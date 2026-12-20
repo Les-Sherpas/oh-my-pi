@@ -230,7 +230,12 @@ export interface PromptFiles {
 }
 
 /** Project, then user `APPEND_SYSTEM.md` with `@path` imports expanded; undefined when neither exists. */
-export async function loadDiscoveredAppendSystemPrompt(): Promise<ResolvedPromptInput | undefined> {
+export async function loadDiscoveredAppendSystemPrompt(): Promise<string | undefined> {
+	return (await loadDiscoveredAppendSystemPromptSource())?.text;
+}
+
+/** {@link loadDiscoveredAppendSystemPrompt} that also reports the file it was read from and its `@`-imports. */
+export async function loadDiscoveredAppendSystemPromptSource(): Promise<ResolvedPromptInput | undefined> {
 	const file =
 		findConfigFile("APPEND_SYSTEM.md", { user: false }) ?? findConfigFile("APPEND_SYSTEM.md", { user: true });
 	return await resolvePromptInputSource(file, "append system prompt", { expandAtImports: true });

@@ -4414,8 +4414,6 @@ class WireClient:
         params["name"] = name
         self._command("set_session_name", params)
 
-    def handoff(self, *, custom_instructions: str | None = None, local: bool | None = None) -> HandoffResult | None:
-        """Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced."""
     def register_secret(self, secret: str, value: str, expires_at: float, tools: Sequence[str]) -> RegisterSecretResult:
         """Grant a secret value to the named tools until expiresAt; returns its placeholder, never the value."""
         params: dict[str, object] = {}
@@ -4431,8 +4429,8 @@ class WireClient:
         params["secret"] = secret
         return required(expect_object(self._command("revoke_secret", params), "revoke_secret"), "revoked", decode_bool, "revoke_secret")
 
-    def handoff(self, custom_instructions: str | None = None) -> HandoffResult | None:
-        """Hand the conversation off to a fresh session; null when no handoff was produced."""
+    def handoff(self, *, custom_instructions: str | None = None, local: bool | None = None) -> HandoffResult | None:
+        """Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced."""
         params: dict[str, object] = {}
         if custom_instructions is not None:
             params["customInstructions"] = custom_instructions

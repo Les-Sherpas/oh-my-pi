@@ -8266,7 +8266,6 @@ impl Command for SetSessionNameCommand {
 	}
 }
 
-/// Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.
 /// Grant a secret value to the named tools until expiresAt; returns its placeholder, never the value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RegisterSecretCommand {
@@ -8303,7 +8302,7 @@ impl Command for RevokeSecretCommand {
 	}
 }
 
-/// Hand the conversation off to a fresh session; null when no handoff was produced.
+/// Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HandoffCommand {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
