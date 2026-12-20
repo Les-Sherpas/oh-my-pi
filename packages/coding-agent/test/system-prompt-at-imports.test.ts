@@ -82,7 +82,7 @@ describe("system prompt file @-imports", () => {
 		// APPEND_SYSTEM.md discovery reads the process project dir, not `--cwd`.
 		setProjectDir(cwd);
 		try {
-			expect((await loadDiscoveredAppendSystemPrompt())?.text).toBe("Shared style rule.\nProject testing rule.\n");
+			expect(await loadDiscoveredAppendSystemPrompt()).toBe("Shared style rule.\nProject testing rule.\n");
 		} finally {
 			setProjectDir(originalProjectDir);
 		}
