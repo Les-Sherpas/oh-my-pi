@@ -215,6 +215,115 @@ describe("session secret boundaries", () => {
 		},
 	);
 
+	describe("registered secret grants", () => {
+		const GRANTED = "synthetic-granted-value-4242";
+		const HOUR = 60 * 60 * 1000;
+
+		it.each([
+			{ label: "runs a tool in the allowance with the value", tools: ["bash"], end: "none", refusal: undefined },
+			{
+				label: "refuses a tool outside the allowance",
+				tools: ["read"],
+				end: "none",
+				refusal: 'Secret "vault-pat" is not allowed in tool "bash".',
+			},
+			{
+				label: "refuses an expired grant",
+				tools: ["bash"],
+				end: "expire",
+				refusal: 'Secret "vault-pat" has expired.',
+			},
+			{
+				label: "refuses a revoked grant",
+				tools: ["bash"],
+				end: "revoke",
+				refusal: 'Secret "vault-pat" was revoked.',
+			},
+		] as const)("$label; the value reaches no transcript, event or request", async ({ tools, end, refusal }) => {
+			const model = createMockModel();
+			const execute = bashEcho();
+			const session = await openSession(model, {}, ["bash"]);
+			const expiresAt = Date.now() + HOUR;
+			const { secret, placeholder } = await session.registerSecret({
+				secret: "vault-pat",
+				value: GRANTED,
+				expiresAt,
+				tools,
+			});
+			expect(secret).toBe("vault-pat");
+			expect(placeholder).not.toContain(GRANTED);
+			if (end === "expire") {
+				const realNow = Date.now();
+				vi.spyOn(Date, "now").mockReturnValue(realNow + 2 * HOUR);
+			}
+			if (end === "revoke") expect(await session.revokeSecret("vault-pat")).toBe(true);
+
+			model.push({ content: [{ type: "toolCall", name: "bash", arguments: { command: `echo ${placeholder}` } }] });
+			model.push({ content: ["done"] });
+			const events: AgentSessionEvent[] = [];
+			session.subscribe(event => {
+				if (event.type === "tool_execution_end") events.push(structuredClone(event));
+			});
+			await session.prompt("Use the credential");
+			await session.sessionManager.flush();
+
+			if (refusal === undefined) {
+				expect(execute).toHaveBeenCalledTimes(1);
+				expect(execute.mock.calls[0]?.[1]).toMatchObject({ command: `echo ${GRANTED}` });
+				expect(events).toMatchObject([
+					{ isError: false, result: { content: [{ type: "text", text: `got ${placeholder}` }] } },
+				]);
+			} else {
+				expect(execute).not.toHaveBeenCalled();
+				expect(events).toHaveLength(1);
+				expect(events[0]).toMatchObject({ isError: true, result: { content: [{ type: "text", text: refusal }] } });
+			}
+			expect(JSON.stringify(events)).not.toContain(GRANTED);
+			for (const { context } of model.calls) expect(JSON.stringify(context)).not.toContain(GRANTED);
+			const jsonl = await Bun.file(session.sessionFile!).text();
+			expect(jsonl).not.toContain(GRANTED);
+			expect(jsonl).toContain(placeholder);
+		});
+
+		it("an allowed grant still keeps its value out of local display and stays redacted after revocation", async () => {
+			const model = createMockModel();
+			const session = await openSession(model);
+			const { placeholder } = await session.registerSecret({
+				secret: "vault-pat",
+				value: GRANTED,
+				expiresAt: Date.now() + HOUR,
+				tools: ["bash"],
+			});
+			expect(session.obfuscator?.deobfuscate(`token ${placeholder}`)).toBe(`token ${placeholder}`);
+			expect(await session.revokeSecret("vault-pat")).toBe(true);
+			expect(await session.revokeSecret("never-granted")).toBe(false);
+			model.push({ content: [`Leaked ${GRANTED}`] });
+			await session.prompt("Echo it");
+			expect(session.getLastAssistantMessage()).toMatchObject({
+				content: [{ type: "text", text: `Leaked ${placeholder}` }],
+			});
+		});
+
+		it.each([
+			{
+				label: "a past expiry",
+				request: { expiresAt: 1, tools: ["bash"] },
+				message: "expiresAt must be in the future",
+			},
+			{
+				label: "an empty allowance",
+				request: { expiresAt: Date.now() + HOUR, tools: [] },
+				message: "tools must be a non-empty list of tool names",
+			},
+		])("rejects $label without registering the value", async ({ request, message }) => {
+			const session = await openSession(createMockModel());
+			await expect(session.registerSecret({ secret: "vault-pat", value: GRANTED, ...request })).rejects.toThrow(
+				message,
+			);
+			expect(session.obfuscator?.hasNamedSecret("vault-pat") ?? false).toBe(false);
+		});
+	});
+
 	it("delivers a redacted model reply while a sibling browser run is active", async () => {
 		const model = createMockModel();
 		const session = await openSession(model);

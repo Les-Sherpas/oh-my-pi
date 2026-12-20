@@ -4380,7 +4380,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolName: string,
 		): Record<string, unknown> {
 			if (!obfuscator?.hasSecrets() || NON_DEOBFUSCATED_TOOLS.has(toolName)) return args;
-			const prepared = deobfuscateToolArguments(obfuscator, args);
+			const prepared = deobfuscateToolArguments(obfuscator, args, toolName);
 			if (prepared !== args && toolName === "bash" && typeof args.name === "string") {
 				throw new Error(
 					"Secret placeholders cannot be substituted in a persistent shell service. Use a foreground or session job.",

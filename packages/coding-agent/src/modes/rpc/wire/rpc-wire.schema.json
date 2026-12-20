@@ -738,6 +738,28 @@
 				"clientOmit": []
 			},
 			{
+				"name": "register_secret",
+				"doc": "Grant a secret value to the named tools until expiresAt; returns its placeholder, never the value.",
+				"params": "RegisterSecretParams",
+				"result": "RegisterSecretResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "revoke_secret",
+				"doc": "Stop substituting a granted secret into any tool; it stays redacted.",
+				"params": "RevokeSecretParams",
+				"result": "RevokeSecretResult",
+				"nullable": false,
+				"unwrap": "revoked",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "handoff",
 				"doc": "Hand the conversation off to a fresh session; null when no handoff was produced.",
 				"params": "HandoffParams",
@@ -7917,6 +7939,69 @@
 			},
 			"required": [
 				"name"
+			]
+		},
+		"RegisterSecretParams": {
+			"type": "object",
+			"properties": {
+				"secret": {
+					"type": "string"
+				},
+				"value": {
+					"type": "string"
+				},
+				"expiresAt": {
+					"type": "number"
+				},
+				"tools": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				}
+			},
+			"required": [
+				"secret",
+				"value",
+				"expiresAt",
+				"tools"
+			]
+		},
+		"RegisterSecretResult": {
+			"type": "object",
+			"properties": {
+				"secret": {
+					"type": "string"
+				},
+				"placeholder": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"secret",
+				"placeholder"
+			]
+		},
+		"RevokeSecretParams": {
+			"type": "object",
+			"properties": {
+				"secret": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"secret"
+			]
+		},
+		"RevokeSecretResult": {
+			"type": "object",
+			"properties": {
+				"revoked": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"revoked"
 			]
 		},
 		"HandoffParams": {

@@ -2003,6 +2003,12 @@ class GetSessionLeaseResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class RegisterSecretResult:
+    secret: str
+    placeholder: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class LogoutResult:
     remaining_source: str | None = None
     sign_out_error: str | None = None
@@ -3762,6 +3768,14 @@ def parse_get_session_lease_result(value: object, path: str = "GetSessionLeaseRe
     )
 
 
+def parse_register_secret_result(value: object, path: str = "RegisterSecretResult") -> RegisterSecretResult:
+    payload = expect_object(value, path)
+    return RegisterSecretResult(
+        secret=required(payload, "secret", decode_str, path),
+        placeholder=required(payload, "placeholder", decode_str, path),
+    )
+
+
 def parse_logout_result(value: object, path: str = "LogoutResult") -> LogoutResult:
     payload = expect_object(value, path)
     return LogoutResult(
@@ -4322,6 +4336,21 @@ class WireClient:
         params["name"] = name
         self._command("set_session_name", params)
 
+    def register_secret(self, secret: str, value: str, expires_at: float, tools: Sequence[str]) -> RegisterSecretResult:
+        """Grant a secret value to the named tools until expiresAt; returns its placeholder, never the value."""
+        params: dict[str, object] = {}
+        params["secret"] = secret
+        params["value"] = value
+        params["expiresAt"] = expires_at
+        params["tools"] = list(tools)
+        return parse_register_secret_result(self._command("register_secret", params), "register_secret")
+
+    def revoke_secret(self, secret: str) -> bool:
+        """Stop substituting a granted secret into any tool; it stays redacted."""
+        params: dict[str, object] = {}
+        params["secret"] = secret
+        return required(expect_object(self._command("revoke_secret", params), "revoke_secret"), "revoked", decode_bool, "revoke_secret")
+
     def handoff(self, custom_instructions: str | None = None) -> HandoffResult | None:
         """Hand the conversation off to a fresh session; null when no handoff was produced."""
         params: dict[str, object] = {}
@@ -4826,6 +4855,7 @@ __all__ = [
     "QueuedMessagesState",
     "ReadyEvent",
     "RedactedThinkingContent",
+    "RegisterSecretResult",
     "RemoveQueuedMessageResult",
     "RestoredQueuedMessage",
     "RetryFallbackAppliedEvent",
@@ -5033,6 +5063,7 @@ __all__ = [
     "parse_queued_messages_state",
     "parse_ready_event",
     "parse_redacted_thinking_content",
+    "parse_register_secret_result",
     "parse_remove_queued_message_result",
     "parse_restored_queued_message",
     "parse_retry_fallback_applied_event",

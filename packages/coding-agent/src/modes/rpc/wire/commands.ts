@@ -373,6 +373,19 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{ name: "set_session_name", doc: "Rename the session.", params: { name: "string" } },
 	{
+		name: "register_secret",
+		doc: "Grant a secret value to the named tools until expiresAt; returns its placeholder, never the value.",
+		params: { secret: "string", value: "string", expiresAt: "number", tools: "string[]" },
+		result: { secret: "string", placeholder: "string" },
+	},
+	{
+		name: "revoke_secret",
+		doc: "Stop substituting a granted secret into any tool; it stays redacted.",
+		params: { secret: "string" },
+		result: { revoked: "boolean" },
+		unwrap: "revoked",
+	},
+	{
 		name: "handoff",
 		doc: "Hand the conversation off to a fresh session; null when no handoff was produced.",
 		params: { "customInstructions?": "string" },
