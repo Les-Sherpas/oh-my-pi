@@ -172,6 +172,10 @@ export type RpcCommand =
 	| { id?: string; type: "set_session_name"; name: string }
 	| { id?: string; type: "handoff"; customInstructions?: string; local?: boolean }
 
+	// Secret grants
+	| { id?: string; type: "register_secret"; secret: string; value: string; expiresAt: number; tools: string[] }
+	| { id?: string; type: "revoke_secret"; secret: string }
+
 	// Messages
 	| { id?: string; type: "get_messages" }
 	| { id?: string; type: "get_messages_page"; cursor?: string; limit?: number }
@@ -728,6 +732,14 @@ export type RpcResponse =
 			data: { text: string | null };
 	  }
 	| { id?: string; type: "response"; command: "set_session_name"; success: true }
+	| {
+			id?: string;
+			type: "response";
+			command: "register_secret";
+			success: true;
+			data: { secret: string; placeholder: string };
+	  }
+	| { id?: string; type: "response"; command: "revoke_secret"; success: true; data: { revoked: boolean } }
 	// Live voice
 	| { id?: string; type: "response"; command: "live_start"; success: true; data: { voice?: string } }
 	| {

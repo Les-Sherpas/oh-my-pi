@@ -2164,6 +2164,26 @@ export interface SetSessionNameParams {
 	name: string;
 }
 
+export interface RegisterSecretParams {
+	secret: string;
+	value: string;
+	expiresAt: number;
+	tools: string[];
+}
+
+export interface RegisterSecretResult {
+	secret: string;
+	placeholder: string;
+}
+
+export interface RevokeSecretParams {
+	secret: string;
+}
+
+export interface RevokeSecretResult {
+	revoked: boolean;
+}
+
 export interface HandoffParams {
 	customInstructions?: string;
 	local?: boolean;
@@ -2347,6 +2367,8 @@ export interface RpcWireCommands {
 	get_branch_messages: { params: undefined; result: GetBranchMessagesResult };
 	get_last_assistant_text: { params: undefined; result: GetLastAssistantTextResult };
 	set_session_name: { params: SetSessionNameParams; result: undefined };
+	register_secret: { params: RegisterSecretParams; result: RegisterSecretResult };
+	revoke_secret: { params: RevokeSecretParams; result: RevokeSecretResult };
 	handoff: { params: HandoffParams; result: HandoffResult | null };
 	get_messages: { params: undefined; result: GetMessagesResult };
 	get_messages_page: { params: GetMessagesPageParams; result: MessagesPage };

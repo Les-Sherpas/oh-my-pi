@@ -494,6 +494,36 @@ describe("RPC Pi-compatible primitives (live server)", () => {
 		});
 	}, 60000);
 
+	test("register_secret answers with a placeholder, never the value; bad grants fail with invalid_secret", async () => {
+		const value = "rpc-granted-value-777";
+		const granted = await request({
+			type: "register_secret",
+			id: "grant",
+			secret: "rpc-pat",
+			value,
+			expiresAt: Date.now() + 60_000,
+			tools: ["bash"],
+		});
+		expect(granted).toMatchObject(succeeded("grant", "register_secret", { secret: "rpc-pat" }));
+		expect(JSON.stringify(granted)).not.toContain(value);
+		expect(await request({ type: "revoke_secret", id: "revoke", secret: "rpc-pat" })).toMatchObject(
+			succeeded("revoke", "revoke_secret", { revoked: true }),
+		);
+		expect(await request({ type: "revoke_secret", id: "revoke-unknown", secret: "nope" })).toMatchObject(
+			succeeded("revoke-unknown", "revoke_secret", { revoked: false }),
+		);
+		const expired = await request({
+			type: "register_secret",
+			id: "past",
+			secret: "rpc-pat",
+			value,
+			expiresAt: 1,
+			tools: ["bash"],
+		});
+		expect(expired).toMatchObject({ ...failed("past", "register_secret"), code: "invalid_secret" });
+		expect(JSON.stringify(expired)).not.toContain(value);
+	}, 60000);
+
 	test("predict_word gates non-prose words and rejects cursors outside the text", async () => {
 		// A word inside a fenced block: code never gets ghost text, so no engine is asked.
 		const fenced = "Look:\n```ts\nconst val";
