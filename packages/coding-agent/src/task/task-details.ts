@@ -100,6 +100,8 @@ export interface TaskItem {
 	maxRuntimeMs?: number;
 	/** Run this spawn in an isolated worktree (batch form; flat form carries it top-level). */
 	isolated?: boolean;
+	/** Delivery of this background spawn's result; overrides the call's {@link TaskParams.wake}. */
+	wake?: "each" | "all";
 }
 
 /**
@@ -137,6 +139,11 @@ export interface TaskParams {
 	context?: string;
 	/** Run in an isolated worktree (flat form; per-item in batch form). */
 	isolated?: boolean;
+	/**
+	 * Batch form: `"each"` (default) delivers every background result as it lands; `"all"` holds each
+	 * briefly for the others and delivers them in batches. Per-item `wake` overrides it.
+	 */
+	wake?: "each" | "all";
 }
 
 /**

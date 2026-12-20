@@ -58,7 +58,7 @@ function harness(settings: Record<string, unknown> = {}, sessionManager = Sessio
 		assistantMessage.provider = MODEL.provider;
 		assistantMessage.model = MODEL.id;
 		turn.options.onUsage?.(assistantMessage);
-		turn.resolve({ replyText, assistantMessage });
+		turn.resolve({ replyText, assistantMessage, messages: [assistantMessage] });
 		await turn.promise;
 	};
 	const turnEnd = (stopReason: "stop" | "error" | "aborted" = "stop"): AgentSessionEvent => {

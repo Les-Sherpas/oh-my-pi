@@ -11,10 +11,10 @@ every fork build names the fork (`homepage`, `desc`) in its formula.
 | Thing | Value |
 | --- | --- |
 | `main` | Mirror of can1357 `main`, fast-forwarded by GitHub's fork sync (on `main` only; never sync `les-sherpas`). Upstream pull requests branch from it. Never commit to it. |
-| `les-sherpas` | Default branch: upstream merged in (last sync: `main` at c94a106bd2, past `v19.7.0`) plus the fork's commits, one per merged pull request. Pull requests target it. Its history is never rewritten: no rebase, no force push. |
-| Version | `<upstream>-spare.<n>`, e.g. `19.7.0-spare.1`, where `<upstream>` is the `version` field of the merged tree (upstream's last release on it); `<n>` restarts at 1 when a sync brings a new upstream release. The branch keeps upstream's `version` fields: a release stamps the fork version at build time (`scripts/spare/version.ts`). |
-| Release tag | `v<upstream>-spare.<n>` on a `les-sherpas` commit. Pushing it builds and publishes the release. |
-| Patches | `git log --no-merges upstream/main..origin/les-sherpas` (with `upstream/main` fetched): the commits upstream lacks. |
+| `les-sherpas` | Default branch: the fork's own commits rebased weekly onto upstream `main` (see "Syncing with upstream"), plus the fork pull requests merged since. Pull requests target it. Its history is never rewritten: a rebase lands as a merge whose tree is the rebased branch, never as a force push. |
+| Version | `<upstream>-spare.<n>`, e.g. `19.8.6-spare.1`, where `<upstream>` is the `version` field of the tree (upstream's last release on it); `<n>` restarts at 1 when a rebase brings a new upstream release. The branch keeps upstream's `version` fields: a release stamps the fork version at build time (`scripts/spare/version.ts`). |
+| Release tag | `v<upstream>-spare.<n>` on a `les-sherpas` commit. Pushing it builds and publishes the release; `build-release.ts` also reads the upstream release tag `v<upstream>` from origin, so push that tag first if origin lacks it. |
+| Patches | The commits of the last landing's rebased stack (`git log --no-merges <base>..<landing>^2`, the landing being the latest `Rebase fork onto upstream <base>` commit) plus `git log --no-merges <landing>..origin/les-sherpas`. |
 
 A fork build (`PI_FORK=les-sherpas`, defined at compile time) never updates itself to a stock release: `omp update`
 refuses and names the tap, and the startup check and auto-updater stand down (`packages/coding-agent/src/fork.ts`).
@@ -51,10 +51,11 @@ The repository is public, so GitHub's standard hosted runners cost nothing; the 
   "Release"). The repository's Actions settings require actions pinned by commit SHA and allow only GitHub-owned ones and
   `oven-sh/setup-bun`.
 - **Upstream's workflows** (`ci.yml`, `nix.yml`, `bun-cache-warm.yml`, `stale.yml`, …) stay in the tree unchanged, for
-  clean merges, and are disabled on the repository (`disabled_manually`): `scripts/spare/disable-upstream-workflows.sh`
+  clean rebases, and are disabled on the repository (`disabled_manually`): `scripts/spare/disable-upstream-workflows.sh`
   disables every active workflow under `.github/workflows/` not named `fork-*`. A disabled workflow stays disabled across
-  pushes, so only a workflow upstream adds needs it: run it after a fork sync of `main` and after a sync pull request
-  merges. No file edit can neutralise them, since a push to `main` (upstream's mirror) runs upstream's own files. A new upstream workflow triggered by that very push may run once, before it is disabled. It
+  pushes, so only a workflow upstream adds needs it: run it after a fork sync of `main` and after a rebase lands on
+  `les-sherpas`. No file edit can neutralise them, since a push to `main` (upstream's mirror) runs
+  upstream's own files. A new upstream workflow triggered by that very push may run once, before it is disabled. It
   cannot read the release secrets (environment `release`, see below), but it can read every organisation secret shared
   with this repository: `ANTHROPIC_API_KEY` today, which no fork workflow uses. An organisation secret should therefore
   exclude this public repository from its access.
@@ -274,13 +275,29 @@ the stock build in the reader's place and no dialog (`scripts/spare/test-key-mig
 
 ## Syncing with upstream
 
+Every Wednesday a worker rebases the fork's own commits onto upstream `main` (Overlord schedule
+`omp-fork-weekly-rebase`) and keeps only what is original to the fork:
+
 ```sh
-bash scripts/spare/merge-upstream.sh             # upstream/main; or an upstream release tag: merge-upstream.sh v19.7.1
+bash scripts/spare/rebase-upstream.sh 2026-12-20   # the date names the branches; default today
 ```
 
-It pushes the upstream release tag the merged tree's version names to origin (`build-release.ts` reads it), then merges
-the ref into a `spare-sync/<sha>` branch off `origin/les-sherpas` with a merge commit. Resolve conflicts keeping every
-fork feature; where upstream now does what a fork commit did, keep upstream's and say so in the pull request. Then run
-the steps it prints: gate, push, one pull request into `les-sherpas`. After it merges, tag `v<upstream>-spare.1`.
-Merging `upstream/main` past a release ships that release's number with upstream's later commits on top.
-Up to `v19.6.0-spare.2` the stack was rebased onto each upstream release instead; those commits stay as they are.
+1. It lists the fork's commits (see "Patches" above) and cherry-picks them (`-x`) onto `upstream/main` on
+   `spare-rebase/<date>`. A commit upstream already carries becomes empty and is dropped. Resolve conflicts keeping every
+   fork feature (`git cherry-pick --continue`). A commit whose change upstream shipped another way (the same fix or
+   feature, written differently) is dropped by hand (`git cherry-pick --skip`), keeping upstream's; one only partly
+   covered is reduced to its original part. Nothing new upstream and nothing to drop: no branch, no pull request.
+2. `bun install --frozen-lockfile`, `bun run gen:rpc` when the wire moved, `bash scripts/spare/gate.sh`; fix what the
+   rebase broke in new commits on top.
+3. Push `spare-rebase/<date>` and open a pull request into `les-sherpas` for review and CI only (never merged). Its body
+   lists the new upstream base, each dropped commit with the upstream commit that covers it, each reduced commit, the
+   conflicts and their resolutions, and upstream's user-visible changes to rpc mode, the daemon, MCP, credentials and
+   the TUI.
+4. Land it: `spare-land/<date>` points at `git commit-tree <tree of spare-rebase/<date>> -p origin/les-sherpas -p
+   spare-rebase/<date> -m "Rebase fork onto upstream <full sha>"`, a fast-forward of `les-sherpas` whose tree is the
+   rebased branch. Its pull request merges with a merge commit, never a squash. After it merges, `git diff
+   origin/les-sherpas spare-rebase/<date>` is empty; both branches are then deleted.
+5. Run `disable-upstream-workflows.sh` if upstream added a workflow. A release is a separate step (see "Release").
+
+Up to `v19.6.0-spare.2` the stack was rebased with force pushes; from #23 to the first weekly rebase it was synced by
+merge commits. Those commits stay in the history as they are.

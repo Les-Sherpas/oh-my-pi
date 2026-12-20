@@ -14,6 +14,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessageEvent, ImageContent, Model, Usage } from "@oh-my-pi/pi-ai";
+import type { AdvisorRuntimeStatus } from "@oh-my-pi/pi-coding-agent/advisor/config";
 import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { McpServerTest, McpTestFailure } from "@oh-my-pi/pi-coding-agent/mcp/connection-test";
 import type { McpReauthFailure } from "@oh-my-pi/pi-coding-agent/mcp/reauth-outcome";
@@ -267,6 +268,9 @@ export type State = Assert<
 		sessionState: Outbound<RpcSessionState, Wire.SessionState>;
 		queuedMessages: Outbound<RpcSessionState["queuedMessages"], Wire.QueuedMessagesState>;
 		dumpTool: Outbound<NonNullable<RpcSessionState["dumpTools"]>[number], Wire.ToolDescriptor>;
+		advisorInfo: Outbound<RpcSessionState["advisors"][number], Wire.AdvisorInfo>;
+		advisorModel: Outbound<NonNullable<RpcSessionState["advisors"][number]["model"]>, Wire.AdvisorModel>;
+		advisorStatuses: Same<AdvisorRuntimeStatus, Wire.AdvisorStatus>;
 		systemPromptSources: Outbound<RpcSystemPromptSources, Wire.SystemPromptSources>;
 		systemPromptBlock: Outbound<RpcSystemPromptSources["blocks"][number], Wire.SystemPromptBlockSources>;
 		systemPromptSpan: Outbound<RpcSystemPromptSpan, Wire.SystemPromptSpan>;
