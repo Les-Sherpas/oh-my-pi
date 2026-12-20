@@ -43,7 +43,7 @@ import {
 	obfuscateToolArguments,
 	obfuscateToolResult,
 } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
-import { type SecretEntry, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { SecretAccessError, type SecretEntry, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import {
 	sanitizeSecretFriendlyName,
 	secretEntriesNeedPlaceholderKey,
@@ -2424,5 +2424,22 @@ describe("masked secret rendering", () => {
 
 		const { text } = richTextToMarkdownView(answer, { symbols: () => "🔒" });
 		expect(text).toBe("Use 🔒 #deploy-key, 🔒 #2, then 🔒.");
+	});
+});
+
+describe("secret grants and scanner placeholders", () => {
+	it("keeps a granted value's limits on a scanner placeholder whose match contains it", () => {
+		const granted = "grantedvalue4242";
+		const obfuscator = new SecretObfuscator([{ type: "regex", content: "token=\\S+" }]);
+		obfuscator.registerNamedSecret("vault-pat", granted, {
+			grant: { tools: ["bash"], expiresAt: Date.now() + 60_000 },
+		});
+		const outbound = obfuscator.obfuscate(`token=${granted}`);
+		expect(outbound).not.toContain(granted);
+		expect(deobfuscateToolArguments(obfuscator, { command: outbound }, "bash")).toEqual({
+			command: `token=${granted}`,
+		});
+		expect(() => deobfuscateToolArguments(obfuscator, { command: outbound }, "read")).toThrow(SecretAccessError);
+		expect(obfuscator.deobfuscate(outbound)).not.toContain(granted);
 	});
 });

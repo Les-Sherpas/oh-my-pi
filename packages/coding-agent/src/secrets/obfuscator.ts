@@ -1350,21 +1350,33 @@ export class SecretObfuscator {
 		if (this.#grantIds.size === 0) return undefined;
 		let refused: { id: string; denial: SecretAccessDenial } | undefined;
 		const now = Date.now();
+		// A scanner placeholder can map to text that merely contains a granted value (`token=<value>`):
+		// that text carries the grant's limits too, and no ordinary registration of it lifts them.
+		for (const entry of this.#namedSecrets.values()) {
+			const grant = entry.grant;
+			if (grant === undefined || entry.value === value || !value.includes(entry.value)) continue;
+			const denial = this.#denialOf(grant, toolName, now);
+			if (denial !== undefined) return { id: entry.info.id, denial };
+		}
 		for (const entry of this.#namedSecrets.values()) {
 			if (entry.value !== value) continue;
 			const grant = entry.grant;
 			if (grant === undefined) return undefined;
-			const denial: SecretAccessDenial | undefined = grant.revoked
-				? "revoked"
-				: grant.expiresAt !== undefined && now >= grant.expiresAt
-					? "expired"
-					: toolName === undefined || (grant.tools !== undefined && !grant.tools.has(toolName))
-						? "tool"
-						: undefined;
+			const denial = this.#denialOf(grant, toolName, now);
 			if (denial === undefined) return undefined;
 			refused ??= { id: entry.info.id, denial };
 		}
 		return refused;
+	}
+
+	#denialOf(grant: ResolvedGrant, toolName: string | undefined, now: number): SecretAccessDenial | undefined {
+		return grant.revoked
+			? "revoked"
+			: grant.expiresAt !== undefined && now >= grant.expiresAt
+				? "expired"
+				: toolName === undefined || (grant.tools !== undefined && !grant.tools.has(toolName))
+					? "tool"
+					: undefined;
 	}
 
 	// Reverse-direction counterpart to `#isGeneratedPlaceholder`'s guard: the
