@@ -234,7 +234,7 @@ describe("builtinCredentialSecretEntries", () => {
 		expect(providerView).not.toContain(secret);
 		// Re-obfuscation is a fixed point: the placeholder itself is never re-matched.
 		expect(obfuscator.obfuscate(providerView)).toBe(providerView);
-		expect(deobfuscateToolArguments(obfuscator, { old_string: providerView }).old_string).toBe(line);
+		expect(deobfuscateToolArguments(obfuscator, { old_string: providerView }, "edit").old_string).toBe(line);
 	});
 
 	it("hides a multi-line PEM private key block as a single placeholder", () => {
@@ -247,7 +247,7 @@ describe("builtinCredentialSecretEntries", () => {
 		const providerView = obfuscator.obfuscate(input);
 
 		expect(providerView).toMatch(/^before line\n\$\$[^$]+\$\$\nafter line$/);
-		expect(deobfuscateToolArguments(obfuscator, { old_string: providerView }).old_string).toBe(input);
+		expect(deobfuscateToolArguments(obfuscator, { old_string: providerView }, "edit").old_string).toBe(input);
 	});
 
 	it("leaves publishable keys, identifiers, and plain hashes alone", () => {
@@ -315,7 +315,7 @@ describe("lazy placeholder key", () => {
 		obfuscator.obfuscate(`repeat: ${token}`);
 		expect(resolutions).toBe(1);
 		expect(providerView).not.toContain(token);
-		expect(deobfuscateToolArguments(obfuscator, { old_string: providerView }).old_string).toBe(
+		expect(deobfuscateToolArguments(obfuscator, { old_string: providerView }, "edit").old_string).toBe(
 			`MOONSHOT_API_KEY=${token}`,
 		);
 	});
@@ -491,7 +491,7 @@ describe("SecretObfuscator message transforms", () => {
 			nested: { note: regexObfuscator.obfuscate(original.nested.note) },
 		};
 		expect(JSON.stringify(obfuscated)).not.toContain("API_KEY=abc");
-		expect(deobfuscateToolArguments(regexObfuscator, obfuscated)).toEqual(original);
+		expect(deobfuscateToolArguments(regexObfuscator, obfuscated, "edit")).toEqual(original);
 	});
 
 	it("masks tool result text, detail keys and values, and provider metadata without rewriting image bytes", () => {
@@ -1477,7 +1477,7 @@ describe("SecretObfuscator placeholder identity", () => {
 	it("leaves legacy hash-delimited tokens inert while resolving current keyed tool arguments", () => {
 		const obfuscator = new SecretObfuscator([plain("legacy-secret")]);
 		const current = obfuscator.obfuscate("legacy-secret");
-		expect(deobfuscateToolArguments(obfuscator, { command: `legacy #XRRS# current ${current}` })).toEqual({
+		expect(deobfuscateToolArguments(obfuscator, { command: `legacy #XRRS# current ${current}` }, "edit")).toEqual({
 			command: "legacy #XRRS# current legacy-secret",
 		});
 	});
@@ -1727,7 +1727,7 @@ describe("SecretObfuscator cross-turn cache stability", () => {
 		expect(serialized).not.toContain("OTHERSECRET");
 		expect(serialized).not.toContain("tok_abc123");
 		expect(serialized).not.toContain("TOKABC123_");
-		expect(deobfuscateToolArguments(obfuscator, obfuscated)).toEqual(args);
+		expect(deobfuscateToolArguments(obfuscator, obfuscated, "edit")).toEqual(args);
 		expect(JSON.stringify(obfuscateToolArguments(obfuscator, obfuscated))).toEqual(serialized);
 	});
 
@@ -1841,7 +1841,7 @@ describe("assistant replay thought signatures", () => {
 		expect(rewrittenPart?.thoughtSignature).not.toBe("c2lnbmVkLW9yaWdpbmFsLWNhbGw=");
 		expect(untouchedPart?.thoughtSignature).toBe("c2lnbmVkLXVudG91Y2hlZC1jYWxs");
 
-		expect(deobfuscateToolArguments(obfuscator, rewritten.arguments)).toEqual({
+		expect(deobfuscateToolArguments(obfuscator, rewritten.arguments, "edit")).toEqual({
 			command: `deploy --token ${secret}`,
 		});
 		expect(obfuscateMessages(obfuscator, [obfuscated])).toEqual([obfuscated]);

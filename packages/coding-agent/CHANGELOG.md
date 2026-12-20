@@ -4,6 +4,7 @@
 
 ### Added
 
+- Grant a secret to one session over RPC with `register_secret` (`secret`, `value`, `expiresAt`, `tools`) and end it with `revoke_secret`: the model only sees a placeholder, the value is substituted only into the listed tools until it expires or is revoked, any other tool call naming it is refused, and the value never appears in output or the transcript.
 - Page the RPC `get_entries` history with `limit` (1–256, default 100) and `before`, newest-first under a byte budget, instead of reading a long session in one 64 MiB frame: each page reports `hasMore` and `totalEntries`, and an entry larger than the budget comes back alone flagged rather than dropped.
 - Give one `task` spawn its own wall-clock limit with `maxRuntimeMs`; it can only tighten `task.maxRuntimeMs`, never lift it.
 - Share one agent dir between accounts of a group with `OMP_AGENT_DIR_SHARED_GROUP=1`: omp keeps the dir setgid `2770` and `agent.db` `0660` instead of resetting them to owner-only `0700`/`0600` on every start, so one account's run no longer locks the others out.

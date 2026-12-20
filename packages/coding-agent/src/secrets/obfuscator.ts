@@ -122,11 +122,54 @@ interface CollectedRegexMatch {
 	scanContext: RegexMatchContext;
 }
 
+/**
+ * Limits on a named secret registered as a grant (`register_secret`): substituted only into the
+ * named tools, only before `expiresAt`, never after a revoke. Absent = an ordinary user secret,
+ * substituted into every tool and shown on local display paths.
+ */
+export interface SecretGrant {
+	/** Tool names the value may be substituted into; absent = every tool. */
+	readonly tools?: readonly string[];
+	/** Epoch milliseconds after which the value is no longer substituted. */
+	readonly expiresAt?: number;
+	/** Substitution stopped by `revoke_secret`; the value stays redacted. */
+	readonly revoked?: boolean;
+}
+
 export interface NamedSecretEntry {
 	readonly id: string;
 	readonly value: string;
 	readonly ephemeral: boolean;
 	readonly n?: number;
+	/** Present when the secret is a grant; see {@link SecretGrant}. */
+	readonly grant?: SecretGrant;
+}
+
+/** Why a placeholder was not substituted into a tool call. */
+export type SecretAccessDenial = "tool" | "expired" | "revoked";
+
+/** A tool call named a granted secret outside its grant. Carries the secret ID, never its value. */
+export class SecretAccessError extends Error {
+	constructor(
+		readonly secretId: string,
+		readonly toolName: string,
+		readonly denial: SecretAccessDenial,
+	) {
+		super(
+			denial === "tool"
+				? `Secret "${secretId}" is not allowed in tool "${toolName}".`
+				: denial === "expired"
+					? `Secret "${secretId}" has expired.`
+					: `Secret "${secretId}" was revoked.`,
+		);
+		this.name = "SecretAccessError";
+	}
+}
+
+interface ResolvedGrant {
+	readonly tools: ReadonlySet<string> | undefined;
+	readonly expiresAt: number | undefined;
+	readonly revoked: boolean;
 }
 
 export interface SecretPlaceholderInfo {
@@ -144,6 +187,33 @@ interface RegisteredNamedSecret {
 	readonly value: string;
 	readonly placeholder: string;
 	readonly info: NamedPlaceholderInfo;
+	/** Set for grants only; see {@link SecretGrant}. */
+	readonly grant?: ResolvedGrant;
+}
+
+function resolveGrant(grant: SecretGrant | undefined): ResolvedGrant | undefined {
+	if (grant === undefined) return undefined;
+	const { tools, expiresAt, revoked } = grant;
+	if (tools !== undefined && (tools.length === 0 || tools.some(tool => typeof tool !== "string" || tool === ""))) {
+		throw new Error("A secret grant needs at least one tool name");
+	}
+	if (expiresAt !== undefined && !Number.isFinite(expiresAt)) throw new Error("A secret grant expiry must be a time");
+	return { tools: tools && new Set(tools), expiresAt, revoked: revoked === true };
+}
+
+function sameGrant(a: ResolvedGrant | undefined, b: ResolvedGrant | undefined): boolean {
+	if (a === undefined || b === undefined) return a === b;
+	if (a.expiresAt !== b.expiresAt || a.revoked !== b.revoked) return false;
+	if (a.tools === undefined || b.tools === undefined) return a.tools === b.tools;
+	return a.tools.size === b.tools.size && [...a.tools].every(tool => b.tools!.has(tool));
+}
+
+function grantEntry(grant: ResolvedGrant): SecretGrant {
+	return {
+		...(grant.tools ? { tools: [...grant.tools] } : {}),
+		...(grant.expiresAt !== undefined ? { expiresAt: grant.expiresAt } : {}),
+		...(grant.revoked ? { revoked: true } : {}),
+	};
 }
 
 interface DeobfuscationMapping {
@@ -306,6 +376,8 @@ export class SecretObfuscator {
 	readonly #plainMappings = new TrackedMap<string, string>(this.#revision);
 	readonly #namedSecrets = new TrackedMap<string, RegisteredNamedSecret>(this.#revision);
 	readonly #placeholderToNamed = new TrackedMap<string, NamedPlaceholderInfo>(this.#revision);
+	/** IDs of named secrets registered as grants; empty keeps deobfuscation free of grant checks. */
+	readonly #grantIds = new Set<string>();
 	/** Plain state to restore after the last named owner of a value is removed. */
 	readonly #namedPlainOrigins = new Map<string, { placeholder: string | undefined; configured: boolean }>();
 
@@ -531,12 +603,17 @@ export class SecretObfuscator {
 			: (this.#projectionKey ??= {});
 	}
 
-	registerNamedSecret(id: string, value: string, options?: { ephemeral?: boolean; n?: number }): string {
+	registerNamedSecret(
+		id: string,
+		value: string,
+		options?: { ephemeral?: boolean; n?: number; grant?: SecretGrant },
+	): string {
 		if (!SECRET_ID_RE.test(id)) throw new Error("Invalid secret ID");
 		if (value.length === 0) throw new Error("A secret cannot be empty");
 		if (value === this.#getKey()) {
 			throw new Error("Encryption keys cannot be registered as named secrets");
 		}
+		const grant = resolveGrant(options?.grant);
 
 		const previous = this.#namedSecrets.get(id);
 		const ephemeral = options?.ephemeral ?? false;
@@ -545,7 +622,12 @@ export class SecretObfuscator {
 			(ephemeral
 				? ((previous?.info.ephemeral ? previous.info.n : undefined) ?? this.nextEphemeralIndex())
 				: undefined);
-		if (previous?.value === value && previous.info.ephemeral === ephemeral && previous.info.n === n) {
+		if (
+			previous?.value === value &&
+			previous.info.ephemeral === ephemeral &&
+			previous.info.n === n &&
+			sameGrant(previous.grant, grant)
+		) {
 			return this.#placeholderForCurrentInput(previous.placeholder);
 		}
 		if (previous !== undefined) this.removeNamedSecret(id);
@@ -561,7 +643,8 @@ export class SecretObfuscator {
 		const placeholder = this.#createPlaceholder(value, ephemeral ? `SECRET${n ?? 1}` : id, false, true);
 		const info = Object.freeze({ id, ephemeral, n });
 		this.#plainMappings.set(value, placeholder);
-		this.#namedSecrets.set(id, { value, placeholder, info });
+		this.#namedSecrets.set(id, grant ? { value, placeholder, info, grant } : { value, placeholder, info });
+		if (grant) this.#grantIds.add(id);
 		this.#placeholderToNamed.set(placeholder, info);
 		const bare = placeholderWithoutFriendlyName(placeholder);
 		if (bare !== undefined) this.#placeholderToNamed.set(bare, info);
@@ -587,10 +670,29 @@ export class SecretObfuscator {
 		return (bare === undefined ? undefined : this.#placeholderToNamed.get(bare)) ?? ANONYMOUS_PLACEHOLDER_INFO;
 	}
 
+	/**
+	 * Stop substituting a named secret into any tool while keeping its value redacted in all output.
+	 * Returns false for an unknown ID.
+	 */
+	revokeNamedSecret(id: string): boolean {
+		const entry = this.#namedSecrets.get(id);
+		if (entry === undefined) return false;
+		if (entry.grant?.revoked) return true;
+		const grant: ResolvedGrant = {
+			tools: entry.grant?.tools,
+			expiresAt: entry.grant?.expiresAt,
+			revoked: true,
+		};
+		this.#namedSecrets.set(id, { ...entry, grant });
+		this.#grantIds.add(id);
+		return true;
+	}
+
 	removeNamedSecret(id: string): boolean {
 		const entry = this.#namedSecrets.get(id);
 		if (entry === undefined) return false;
 		this.#namedSecrets.delete(id);
+		this.#grantIds.delete(id);
 
 		const remaining = this.findNamedSecretIdByValue(entry.value);
 		if (remaining !== undefined) {
@@ -625,7 +727,9 @@ export class SecretObfuscator {
 	}
 
 	getNamedSecrets(): NamedSecretEntry[] {
-		return Array.from(this.#namedSecrets.values(), ({ value, info }) => ({ ...info, value }));
+		return Array.from(this.#namedSecrets.values(), ({ value, info, grant }) =>
+			grant ? { ...info, value, grant: grantEntry(grant) } : { ...info, value },
+		);
 	}
 
 	hasNamedSecret(id: string): boolean {
@@ -1221,9 +1325,46 @@ export class SecretObfuscator {
 		return result;
 	}
 
-	/** Restore keyed placeholders for actual tool execution. */
+	/**
+	 * Restore keyed placeholders for local display. Granted secrets stay as placeholders: their
+	 * values reach only the tools their grant names, through {@link deobfuscateForTool}.
+	 */
 	deobfuscate(text: string): string {
-		return this.#deobfuscate(text);
+		return this.#deobfuscate(text, undefined);
+	}
+
+	/**
+	 * Restore keyed placeholders for one tool call. Throws {@link SecretAccessError} when the text
+	 * names a granted secret outside its tool list, past its expiry or after its revocation.
+	 */
+	deobfuscateForTool(text: string, toolName: string): string {
+		return this.#deobfuscate(text, toolName);
+	}
+
+	/**
+	 * The grant that refuses `value` to `toolName` (`undefined` = display), or undefined when allowed.
+	 * One ordinary (ungranted) registration of the same value allows it everywhere; otherwise any
+	 * grant of that value that admits the tool allows it.
+	 */
+	#grantDenial(value: string, toolName: string | undefined): { id: string; denial: SecretAccessDenial } | undefined {
+		if (this.#grantIds.size === 0) return undefined;
+		let refused: { id: string; denial: SecretAccessDenial } | undefined;
+		const now = Date.now();
+		for (const entry of this.#namedSecrets.values()) {
+			if (entry.value !== value) continue;
+			const grant = entry.grant;
+			if (grant === undefined) return undefined;
+			const denial: SecretAccessDenial | undefined = grant.revoked
+				? "revoked"
+				: grant.expiresAt !== undefined && now >= grant.expiresAt
+					? "expired"
+					: toolName === undefined || (grant.tools !== undefined && !grant.tools.has(toolName))
+						? "tool"
+						: undefined;
+			if (denial === undefined) return undefined;
+			refused ??= { id: entry.info.id, denial };
+		}
+		return refused;
 	}
 
 	// Reverse-direction counterpart to `#isGeneratedPlaceholder`'s guard: the
@@ -1248,7 +1389,7 @@ export class SecretObfuscator {
 		return this.#deobfuscateMap.get(bare);
 	}
 
-	#deobfuscate(text: string): string {
+	#deobfuscate(text: string, toolName: string | undefined): string {
 		if (!this.hasSecrets() || !text.includes("$$")) return text;
 		let result = text;
 		for (;;) {
@@ -1256,6 +1397,11 @@ export class SecretObfuscator {
 			const next = result.replace(PLACEHOLDER_RE, match => {
 				const mapped = this.#lookupLiveAlias(match);
 				if (mapped !== undefined) {
+					const refused = this.#grantDenial(mapped.secret, toolName);
+					if (refused !== undefined) {
+						if (toolName === undefined) return match;
+						throw new SecretAccessError(refused.id, toolName, refused.denial);
+					}
 					shouldContinue ||= mapped.recursive;
 					return mapped.secret;
 				}

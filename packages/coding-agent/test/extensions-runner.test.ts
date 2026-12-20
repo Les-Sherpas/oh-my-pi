@@ -2366,7 +2366,7 @@ describe("ExtensionRunner", () => {
 			const token = obfuscator.placeholderForNamedSecret("tool_value");
 			if (!token) throw new Error("named secret was not registered");
 			const toolSecrets: NonNullable<AgentToolContext["toolSecrets"]> = {
-				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+				prepareArguments: (args, toolName) => deobfuscateToolArguments(obfuscator, args, toolName),
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscateToolResult(obfuscator, result),
 				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
@@ -2428,7 +2428,7 @@ describe("ExtensionRunner", () => {
 			const token = obfuscator.placeholderForNamedSecret("approval_value");
 			if (!token) throw new Error("named secret was not registered");
 			const toolSecrets: NonNullable<AgentToolContext["toolSecrets"]> = {
-				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+				prepareArguments: (args, toolName) => deobfuscateToolArguments(obfuscator, args, toolName),
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscateToolResult(obfuscator, result),
 				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),

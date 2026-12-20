@@ -16,13 +16,15 @@ import { SecretValueSet } from "./placeholder";
 /**
  * Restore keyed placeholders in argument values for the executing tool only.
  * Argument keys name tool parameters and must remain unchanged.
+ * Throws `SecretAccessError` when an argument names a granted secret `toolName` may not receive.
  */
 export function deobfuscateToolArguments(
 	obfuscator: SecretObfuscator,
 	args: Record<string, unknown>,
+	toolName: string,
 ): Record<string, unknown> {
 	if (!obfuscator.hasSecrets()) return args;
-	return mapJsonStrings(args as JsonValue, s => obfuscator.deobfuscate(s)) as Record<string, unknown>;
+	return mapJsonStrings(args as JsonValue, s => obfuscator.deobfuscateForTool(s, toolName)) as Record<string, unknown>;
 }
 
 /** Redact secrets inside a tool call's arguments (same JSON-walk exception as {@link deobfuscateToolArguments}). */

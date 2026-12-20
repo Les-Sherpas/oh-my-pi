@@ -6,9 +6,57 @@ import type { Settings } from "../config/settings";
 import type { SessionEntry } from "../session/session-entries";
 import { buildSecretObfuscator, getSecretPlaceholderKey } from "./index";
 import { SECRET_ID_RE } from "./id";
-import { type NamedSecretEntry, SecretObfuscator } from "./obfuscator";
+import type { NamedSecretEntry, SecretGrant, SecretObfuscator } from "./obfuscator";
 import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./settings";
 import { UserSecretStore } from "./store";
+
+/** `secrets.enabled` is `off`: no value can be registered in this session. */
+export class SecretsDisabledError extends Error {
+	constructor() {
+		super("Secret protection is disabled");
+		this.name = "SecretsDisabledError";
+	}
+}
+
+/** A `register_secret` request: a value substituted only into `tools`, only until `expiresAt`. */
+export interface SecretGrantRequest {
+	/** Secret ID (`SECRET_ID_RE`); re-registering an ID replaces its earlier grant. */
+	readonly secret: string;
+	/** Raw value; never echoed. */
+	readonly value: string;
+	/** Epoch milliseconds; must be in the future. */
+	readonly expiresAt: number;
+	/** Tool names the value may be substituted into; at least one. */
+	readonly tools: readonly string[];
+}
+
+/** A `register_secret` request that cannot become a grant; the message names the bad field, never the value. */
+export class InvalidSecretGrantError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "InvalidSecretGrantError";
+	}
+}
+
+function validateGrantRequest(request: SecretGrantRequest, now: number): void {
+	if (typeof request.secret !== "string" || !SECRET_ID_RE.test(request.secret)) {
+		throw new InvalidSecretGrantError("secret must match ^[a-z0-9][a-z0-9._-]{0,63}$");
+	}
+	if (typeof request.value !== "string" || request.value.length === 0) {
+		throw new InvalidSecretGrantError("value must be a non-empty string");
+	}
+	if (typeof request.expiresAt !== "number" || !Number.isFinite(request.expiresAt)) {
+		throw new InvalidSecretGrantError("expiresAt must be epoch milliseconds");
+	}
+	if (request.expiresAt <= now) throw new InvalidSecretGrantError("expiresAt must be in the future");
+	if (
+		!Array.isArray(request.tools) ||
+		request.tools.length === 0 ||
+		request.tools.some(tool => typeof tool !== "string" || tool.length === 0)
+	) {
+		throw new InvalidSecretGrantError("tools must be a non-empty list of tool names");
+	}
+}
 
 /** A session's authorized values, independent of all other sessions using the same store. */
 export class SessionSecrets {
@@ -120,20 +168,38 @@ export class SessionSecrets {
 	register(
 		id: string,
 		value: string,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; grant?: SecretGrant },
 	): Promise<{ id: string; n?: number; placeholder: string }> {
-		return this.#serialize(() => this.#register(id, value, options?.ephemeral === true));
+		return this.#serialize(() => this.#register(id, value, options?.ephemeral === true, options?.grant));
+	}
+
+	/**
+	 * Grant a value to the named tools until `expiresAt`. Throws {@link InvalidSecretGrantError} for a
+	 * malformed request and {@link SecretsDisabledError} when `secrets.enabled` is `off`.
+	 */
+	async registerGrant(request: SecretGrantRequest): Promise<{ secret: string; placeholder: string }> {
+		validateGrantRequest(request, Date.now());
+		const { placeholder } = await this.register(request.secret, request.value, {
+			grant: { tools: [...request.tools], expiresAt: request.expiresAt },
+		});
+		return { secret: request.secret, placeholder };
+	}
+
+	/** Stop substituting `id` into tools; its value stays redacted. False when the session has no such secret. */
+	revoke(id: string): Promise<boolean> {
+		return this.#serialize(async () => this.#obfuscator?.revokeNamedSecret(id) ?? false);
 	}
 
 	async #register(
 		id: string,
 		value: string,
 		ephemeral: boolean,
+		grant?: SecretGrant,
 	): Promise<{ id: string; n?: number; placeholder: string }> {
-		if (!this.enabled) throw new Error("Secret protection is disabled");
+		if (!this.enabled) throw new SecretsDisabledError();
 		const existing = this.atom(id);
 		const n = ephemeral ? (existing?.n ?? ++this.#ephemeralIndex) : undefined;
-		const entry = { id, value, ephemeral, n };
+		const entry: NamedSecretEntry = grant ? { id, value, ephemeral, n, grant } : { id, value, ephemeral, n };
 		const current = this.#obfuscator;
 		if (!current?.obfuscates()) {
 			const named = current?.getNamedSecrets().filter(secret => secret.id !== id) ?? [];
