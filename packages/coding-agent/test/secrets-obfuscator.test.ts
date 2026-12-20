@@ -2443,3 +2443,18 @@ describe("secret grants and scanner placeholders", () => {
 		expect(obfuscator.deobfuscate(outbound)).not.toContain(granted);
 	});
 });
+
+describe("secret grants sharing a value", () => {
+	it("lets a scanner placeholder containing the value go where another grant of that value admits the tool", () => {
+		const shared = "sharedvalue9191";
+		const obfuscator = new SecretObfuscator([{ type: "regex", content: "token=\\S+" }]);
+		const grant = (tools: string[]) => ({ grant: { tools, expiresAt: Date.now() + 60_000 } });
+		obfuscator.registerNamedSecret("a", shared, grant(["bash"]));
+		obfuscator.registerNamedSecret("b", shared, grant(["read"]));
+		const outbound = obfuscator.obfuscate(`token=${shared}`);
+		expect(deobfuscateToolArguments(obfuscator, { command: outbound }, "read")).toEqual({
+			command: `token=${shared}`,
+		});
+		expect(() => deobfuscateToolArguments(obfuscator, { command: outbound }, "eval")).toThrow(SecretAccessError);
+	});
+});

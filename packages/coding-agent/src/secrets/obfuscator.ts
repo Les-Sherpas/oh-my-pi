@@ -1348,16 +1348,27 @@ export class SecretObfuscator {
 	 */
 	#grantDenial(value: string, toolName: string | undefined): { id: string; denial: SecretAccessDenial } | undefined {
 		if (this.#grantIds.size === 0) return undefined;
-		let refused: { id: string; denial: SecretAccessDenial } | undefined;
 		const now = Date.now();
+		const exact = this.#valueDenial(value, toolName, now);
 		// A scanner placeholder can map to text that merely contains a granted value (`token=<value>`):
-		// that text carries the grant's limits too, and no ordinary registration of it lifts them.
+		// that text carries the same limits as the value itself.
+		const checked = new Set<string>([value]);
 		for (const entry of this.#namedSecrets.values()) {
-			const grant = entry.grant;
-			if (grant === undefined || entry.value === value || !value.includes(entry.value)) continue;
-			const denial = this.#denialOf(grant, toolName, now);
-			if (denial !== undefined) return { id: entry.info.id, denial };
+			if (entry.grant === undefined || checked.has(entry.value) || !value.includes(entry.value)) continue;
+			checked.add(entry.value);
+			const contained = this.#valueDenial(entry.value, toolName, now);
+			if (contained !== undefined) return contained;
 		}
+		return exact;
+	}
+
+	/** Why `toolName` may not receive exactly `value`: allowed by any ordinary registration or admitting grant. */
+	#valueDenial(
+		value: string,
+		toolName: string | undefined,
+		now: number,
+	): { id: string; denial: SecretAccessDenial } | undefined {
+		let refused: { id: string; denial: SecretAccessDenial } | undefined;
 		for (const entry of this.#namedSecrets.values()) {
 			if (entry.value !== value) continue;
 			const grant = entry.grant;
