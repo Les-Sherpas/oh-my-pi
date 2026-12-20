@@ -8944,6 +8944,46 @@ func (v *GetLastAssistantTextResult) decodeFrom(raw map[string]json.RawMessage) 
 	return nil
 }
 
+type RegisterSecretResult struct {
+	Secret      string `json:"secret"`
+	Placeholder string `json:"placeholder"`
+}
+
+func (v *RegisterSecretResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "RegisterSecretResult", v.decodeFrom)
+}
+
+func (v *RegisterSecretResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out RegisterSecretResult
+	d := fieldDecoder{raw: raw, owner: "RegisterSecretResult"}
+	d.required("secret", &out.Secret)
+	d.required("placeholder", &out.Placeholder)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type RevokeSecretResult struct {
+	Revoked bool `json:"revoked"`
+}
+
+func (v *RevokeSecretResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "RevokeSecretResult", v.decodeFrom)
+}
+
+func (v *RevokeSecretResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out RevokeSecretResult
+	d := fieldDecoder{raw: raw, owner: "RevokeSecretResult"}
+	d.required("revoked", &out.Revoked)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type GetMessagesResult struct {
 	Messages []AgentMessage `json:"messages"`
 }
@@ -9896,6 +9936,33 @@ type SetSessionNameCommand struct {
 // SetSessionName sends "set_session_name": Rename the session.
 func (c Commands) SetSessionName(ctx context.Context, p SetSessionNameCommand) error {
 	return c.call(ctx, "set_session_name", p, 0, nil)
+}
+
+// RegisterSecretCommand holds the parameters of "register_secret".
+type RegisterSecretCommand struct {
+	Secret    string   `json:"secret"`
+	Value     string   `json:"value"`
+	ExpiresAt float64  `json:"expiresAt"`
+	Tools     []string `json:"tools"`
+}
+
+// RegisterSecret sends "register_secret": Grant a secret value to the named tools until expiresAt; returns its placeholder, never the value.
+func (c Commands) RegisterSecret(ctx context.Context, p RegisterSecretCommand) (RegisterSecretResult, error) {
+	var out RegisterSecretResult
+	err := c.call(ctx, "register_secret", p, 0, &out)
+	return out, err
+}
+
+// RevokeSecretCommand holds the parameters of "revoke_secret".
+type RevokeSecretCommand struct {
+	Secret string `json:"secret"`
+}
+
+// RevokeSecret sends "revoke_secret": Stop substituting a granted secret into any tool; it stays redacted.
+func (c Commands) RevokeSecret(ctx context.Context, p RevokeSecretCommand) (bool, error) {
+	var out RevokeSecretResult
+	err := c.call(ctx, "revoke_secret", p, 0, &out)
+	return out.Revoked, err
 }
 
 // HandoffCommand holds the parameters of "handoff".

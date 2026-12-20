@@ -306,7 +306,7 @@ import { obfuscateProviderContext, obfuscateToolArguments } from "../secrets/mes
 import { obfuscateProviderError, obfuscateProviderStream, obfuscateRawSseEvent } from "../secrets/provider-stream";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
-import { SessionSecrets } from "../secrets/session-secrets";
+import { type SecretGrantRequest, SessionSecrets } from "../secrets/session-secrets";
 import { hasLiveOwnedService } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import {
@@ -4505,6 +4505,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Authorize an explicitly supplied value for this session and its tools. */
 	registerNamedSecret(id: string, value: string, options?: { ephemeral?: boolean }) {
 		return this.#secrets.register(id, value, options);
+	}
+
+	/**
+	 * Grant a value to the named tools of this session until `expiresAt` (`register_secret`).
+	 * Never persisted; subagents spawned afterwards inherit it with the same limits.
+	 */
+	registerSecret(request: SecretGrantRequest) {
+		return this.#secrets.registerGrant(request);
+	}
+
+	/** Stop substituting a secret into any tool; its value stays redacted (`revoke_secret`). */
+	revokeSecret(id: string): Promise<boolean> {
+		return this.#secrets.revoke(id);
 	}
 
 	/** Introduce one explicitly referenced saved secret without disclosing its value. */

@@ -228,7 +228,7 @@ describe("provider secret stream", () => {
 		expect(result.providerPayload).toBeUndefined();
 		expect(getStreamingPartialJson(resultCall)).toBeUndefined();
 		expect(isCursorExecResolved(resultCall)).toBe(true);
-		expect(deobfuscateToolArguments(obfuscator, resultCall.arguments)).toEqual(call.arguments);
+		expect(deobfuscateToolArguments(obfuscator, resultCall.arguments, "edit")).toEqual(call.arguments);
 		expect(JSON.stringify(events)).not.toContain(JSON.stringify(LITERAL).slice(1, -1));
 		expect(getStreamingPartialJson(call)).toBe(wire);
 	});

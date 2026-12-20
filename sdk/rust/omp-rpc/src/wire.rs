@@ -6345,6 +6345,31 @@ pub struct SetSessionNameParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegisterSecretParams {
+	pub secret: String,
+	pub value: String,
+	#[serde(rename = "expiresAt")]
+	pub expires_at: f64,
+	pub tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegisterSecretResult {
+	pub secret: String,
+	pub placeholder: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RevokeSecretParams {
+	pub secret: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RevokeSecretResult {
+	pub revoked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HandoffParams {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
 	pub custom_instructions: Option<String>,
@@ -8113,6 +8138,43 @@ impl Command for SetSessionNameCommand {
 }
 
 /// Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.
+/// Grant a secret value to the named tools until expiresAt; returns its placeholder, never the value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegisterSecretCommand {
+	pub secret: String,
+	pub value: String,
+	#[serde(rename = "expiresAt")]
+	pub expires_at: f64,
+	pub tools: Vec<String>,
+}
+
+impl Command for RegisterSecretCommand {
+	const NAME: &'static str = "register_secret";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = RegisterSecretResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<RegisterSecretResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Stop substituting a granted secret into any tool; it stays redacted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RevokeSecretCommand {
+	pub secret: String,
+}
+
+impl Command for RevokeSecretCommand {
+	const NAME: &'static str = "revoke_secret";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = bool;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<RevokeSecretResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.revoked)
+	}
+}
+
+/// Hand the conversation off to a fresh session; null when no handoff was produced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HandoffCommand {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]

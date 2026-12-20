@@ -22,6 +22,7 @@ import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
+import { InvalidSecretGrantError, SecretsDisabledError } from "../../secrets/session-secrets";
 import {
 	type ExtensionAskDialogQuestion,
 	type ExtensionAskDialogResult,
@@ -3337,6 +3338,25 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "set_session_name", "Session name cannot be empty");
 				}
 				return success(id, "set_session_name");
+			}
+
+			case "register_secret": {
+				try {
+					const { secret, placeholder } = await session.registerSecret(command);
+					return success(id, "register_secret", { secret, placeholder });
+				} catch (err) {
+					if (err instanceof InvalidSecretGrantError)
+						return error(id, "register_secret", err.message, "invalid_secret");
+					if (err instanceof SecretsDisabledError)
+						return error(id, "register_secret", err.message, "secrets_disabled");
+					// Anything else may quote its input: name the failure without the request.
+					logger.error("register_secret failed", { secret: command.secret });
+					return error(id, "register_secret", "The secret could not be registered");
+				}
+			}
+
+			case "revoke_secret": {
+				return success(id, "revoke_secret", { revoked: await session.revokeSecret(command.secret) });
 			}
 
 			case "handoff": {
