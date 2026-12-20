@@ -334,7 +334,7 @@ import {
 	type BuildSystemPromptResult,
 	buildSystemPrompt as buildSystemPromptInternal,
 	composeAppendPrompt,
-	loadDiscoveredAppendSystemPrompt,
+	loadDiscoveredAppendSystemPromptSource,
 	loadProjectContextFiles as loadContextFilesInternal,
 	loadSystemPromptTemplateFile,
 	type PromptFiles,
@@ -5134,7 +5134,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 									return { text: expanded.text, source: { path: file, imports: expanded.imports } };
 								})
 							: options.appendSystemPrompt === undefined
-								? loadDiscoveredAppendSystemPrompt()
+								? loadDiscoveredAppendSystemPromptSource()
 								: undefined,
 					])
 				: [];
@@ -5209,7 +5209,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				resolvedCustomPrompt: filePrompt ? filePrompt.text : options.customSystemPrompt,
 				resolvedCustomPromptSource: filePrompt ? filePrompt.source : options.customSystemPromptSource,
 				systemPromptTemplate: fileTemplate ? fileTemplate.text : options.systemPromptTemplate,
-				systemPromptTemplatePath: fileTemplate ? options.promptFiles?.systemPromptTemplateFile : options.systemPromptTemplatePath,
+				systemPromptTemplatePath: fileTemplate
+					? options.promptFiles?.systemPromptTemplateFile
+					: options.systemPromptTemplatePath,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				modelInstructions: selectModelInstructions(agent?.state.model ?? model),
 				skills: cfgSkillful.get(settings) ? (session?.skills ?? skills) : [],
