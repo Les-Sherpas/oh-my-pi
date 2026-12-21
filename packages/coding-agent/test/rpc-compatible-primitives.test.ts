@@ -1,5 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as path from "node:path";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
+import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import { AUTH_EXPORT_VERSION, type AuthExport } from "@oh-my-pi/pi-coding-agent/commands/auth";
 import {
 	pageRpcEntries,
@@ -13,7 +18,7 @@ import type { TextPrediction } from "@oh-my-pi/pi-coding-agent/predict/client";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
+import { getModelDbPath, isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 import { userMessage } from "./helpers/agent-session-8";
 
 const chain = (count: number): SessionEntry[] =>
@@ -225,6 +230,7 @@ type RpcFrame = Record<string, unknown>;
  * they cannot steal another command's correlation slot.
  */
 interface RpcServer {
+	modelsDbPath: string;
 	send(frame: object): void;
 	sendRaw(line: string): void;
 	next(): Promise<RpcFrame>;
@@ -278,6 +284,7 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 		void child.stdin.flush();
 	};
 	return {
+		modelsDbPath: getModelDbPath(context.env.PI_CODING_AGENT_DIR),
 		send: frame => sendRaw(JSON.stringify(frame)),
 		sendRaw,
 		next: async () => {
@@ -336,6 +343,55 @@ test("RPC picks and switches model and effort after another process stores a log
 		expect(await request({ id: "state", type: "get_state" })).toMatchObject({
 			success: true,
 			data: { model: { provider, id: modelId }, configuredThinkingLevel: "high" },
+		});
+	} finally {
+		await server.close();
+	}
+}, 30_000);
+
+test("RPC picks a discovery-only model when login publishes its catalog after the credential", async () => {
+	const provider = "kiro";
+	const modelId = "discovered-kiro-fixture";
+	const key = encodeKiroCredential({ kind: "api_key", token: "ksk_fixture", region: "us-east-1" });
+	const server = await startRpcServer(["--no-session", "--offline", "--api-key", "fixture-initial-key"]);
+	try {
+		const pick = (id: string) => {
+			server.send({ id, type: "get_model_picker", query: `${provider}/${modelId}` });
+			return server.next();
+		};
+		expect(await pick("before")).toMatchObject({ success: true, data: { rows: [] } });
+		await server.importCredentials({
+			version: AUTH_EXPORT_VERSION,
+			credentials: [{ provider, credential: { type: "api_key", key, source: "login" } }],
+		});
+		expect(await pick("during")).toMatchObject({ success: true, data: { rows: [] } });
+
+		// The RPC process has already seen the credential. Only the cache changes now.
+		const model = buildModel({
+			provider,
+			id: modelId,
+			name: "Discovered Kiro fixture",
+			api: "kiro-api",
+			baseUrl: "https://q.us-east-1.amazonaws.com",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 4096,
+		});
+		expect(
+			writeModelCache(
+				resolveModelCacheProviderId(provider, { apiKey: key }),
+				Date.now(),
+				[model],
+				true,
+				fingerprintStaticModels([], { authoritative: true }),
+				server.modelsDbPath,
+			),
+		).toBe("written");
+		expect(await pick("after")).toMatchObject({
+			success: true,
+			data: { rows: [expect.objectContaining({ provider, id: modelId })] },
 		});
 	} finally {
 		await server.close();

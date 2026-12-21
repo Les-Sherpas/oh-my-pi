@@ -60,6 +60,7 @@ import {
 	readComposedCatalog,
 	readComposedCatalogDescriptor,
 	readModelCache,
+	readModelCacheRevision,
 	readModelCaches,
 	retainModelCacheConnection,
 	staticCatalogSources,
@@ -703,6 +704,7 @@ export class ModelRegistry {
 	#backgroundRefresh?: Promise<void>;
 	#staleRefresh?: Promise<boolean>;
 	#viewCredentialGeneration: number;
+	#viewModelCacheRevision?: number;
 	/** When the last catalog refresh that may reach the network started; undefined until one runs. */
 	#lastOnlineRefreshAt?: number;
 	#discoveryRetry?: Promise<void>;
@@ -1026,6 +1028,7 @@ export class ModelRegistry {
 			// Logins join the pool after discovery ran: a new `/login`, or the logins an
 			// extension's credential source lends, which list seconds after startup discovery.
 			this.authStorage.credentials.onGeneration(() => this.#queueAccountCoverageCheck());
+			this.#viewModelCacheRevision = readModelCacheRevision(this.#cacheDbPath);
 		}
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
@@ -1558,8 +1561,9 @@ export class ModelRegistry {
 	 * re-runs discovery once the last online refresh is older than the
 	 * built-in discovery cache TTL (keeping {@link suppressSelector}
 	 * cooldowns; providers on a longer TTL replay rows another process
-	 * refreshed), or replays discovery caches offline after credentials or
-	 * models.yml change. A registry that never refreshed online stays offline.
+	 * refreshed), or replays discovery caches offline after credentials, cached
+	 * discovery results, or models.yml change. A registry that never refreshed
+	 * online stays offline.
 	 * Resolves `true` when the view should re-read the catalog, `false` when
 	 * it was already current. Rejects when the offline rebuild fails.
 	 */
@@ -1577,20 +1581,24 @@ export class ModelRegistry {
 		// A turn or startup hydration may already have adopted the credentials.
 		// Compare with the last catalog view, not just this poll's change flag.
 		const generation = this.authStorage.credentials.generation;
-		const options = { keepSuppressedSelectors: true };
+		// Login can publish discovery after storing credentials. Take the revision
+		// before replay so a cache commit during refresh still invalidates the next read.
+		const revision = readModelCacheRevision(this.#cacheDbPath);
 		let changed = backgroundRefresh !== undefined;
 		if (this.#lastOnlineRefreshAt !== undefined && Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
-			this.#startBackgroundRefresh("online-if-uncached", options);
+			this.#startBackgroundRefresh("online-if-uncached", { keepSuppressedSelectors: true });
 			await this.#backgroundRefresh;
 			changed = true;
 		} else if (
 			generation !== this.#viewCredentialGeneration ||
+			(revision !== undefined && revision !== this.#viewModelCacheRevision) ||
 			this.#modelsConfigFile.getMtimeMs() !== this.#lastStaticLoadMtime
 		) {
-			await this.refresh("offline", options);
+			await this.refresh("offline", { keepSuppressedSelectors: true });
 			changed = true;
 		}
 		this.#viewCredentialGeneration = generation;
+		if (revision !== undefined) this.#viewModelCacheRevision = revision;
 		return changed;
 	}
 

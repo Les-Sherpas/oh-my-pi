@@ -423,7 +423,7 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await registry.refreshIfStale()).toBe(false);
 	});
 
-	test("refreshIfStale picks up models another process discovered once the catalog is a TTL old", async () => {
+	test("refreshIfStale picks up another process's discovery without waiting for TTL or refetching", async () => {
 		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
 		let served = ["old-model"];
 		const fetch = routes({ [`${GW}/v1/models`]: () => ({ data: served.map(id => ({ id })) }) });
@@ -439,14 +439,13 @@ describe("ModelRegistry runtime discovery", () => {
 			await newRegistry(fetch).refresh("online");
 
 			setSystemTime(new Date(startedAt + 2 * hour - 1));
-			expect(await session.refreshIfStale()).toBe(false);
 			expect(session.find("gw", "new-model")).toBeUndefined();
-
-			setSystemTime(new Date(startedAt + 2 * hour));
 			session.suppressSelector("gw/old-model", startedAt + 3 * hour);
 			expect(await session.refreshIfStale()).toBe(true);
 			expect(session.find("gw", "new-model")).toBeDefined();
 			expect(session.isSelectorSuppressed("gw/old-model")).toBe(true);
+			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(2);
+			expect(await session.refreshIfStale()).toBe(false);
 		} finally {
 			setSystemTime();
 		}
