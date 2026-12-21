@@ -707,6 +707,8 @@ export class ModelRegistry {
 	#cacheDbPath?: string;
 	#suppressedSelectors: Map<string, number> = new Map();
 	#backgroundRefresh?: Promise<void>;
+	#staleRefresh?: Promise<boolean>;
+	#viewCredentialGeneration: number;
 	/** When the last catalog refresh that may reach the network started; undefined until one runs. */
 	#lastOnlineRefreshAt?: number;
 	#discoveryRetry?: Promise<void>;
@@ -729,7 +731,7 @@ export class ModelRegistry {
 	readonly #credentialScopedCacheHydrations = new Map<string, Promise<void>>();
 	readonly #landedStartupCacheStates = new WeakSet<ProviderDiscoveryState>();
 	#startupCacheResetEpoch = 0;
-	#credentialScopedCacheAuthPoll?: Promise<boolean | undefined>;
+	#externalCredentialPoll?: Promise<boolean | undefined>;
 	#configuredDiscoveryInFlight: Map<
 		DiscoveryProviderConfig,
 		Map<ModelRefreshStrategy | "forced-online", Promise<ConfiguredModelDiscoveryResult>>
@@ -1022,6 +1024,7 @@ export class ModelRegistry {
 			settings: options?.settings,
 		};
 		this.#settings = options?.settings;
+		this.#viewCredentialGeneration = authStorage.credentials.generation;
 		this.#fetch =
 			options?.fetch ??
 			(isBunTestRuntime()
@@ -1449,7 +1452,7 @@ export class ModelRegistry {
 			else pending.add(providerId);
 		}
 		if (pending.size > 0) {
-			const authPoll = this.#pollStartupCacheCredentials();
+			const authPoll = this.#pollExternalCredentials();
 			const refresh = () =>
 				authPoll.then(() =>
 					this.#refreshRuntimeDiscoveries("offline", pending, {
@@ -1471,16 +1474,16 @@ export class ModelRegistry {
 		if (hydrations.size > 0) await Promise.all(hydrations);
 	}
 
-	/** `peek` may be skipped for missing keys. Adopt external logins before checking the live pool. */
-	#pollStartupCacheCredentials(): Promise<boolean | undefined> {
-		return (this.#credentialScopedCacheAuthPoll ??= Promise.resolve()
+	/** Adopt external logins before catalog reads, including for providers with no key in the live pool yet. */
+	#pollExternalCredentials(): Promise<boolean | undefined> {
+		return (this.#externalCredentialPoll ??= Promise.resolve()
 			.then(() => this.authStorage.credentials.poll())
 			.catch(error => {
 				logger.debug("External credential poll failed", { error: String(error) });
 				return undefined;
 			})
 			.finally(() => {
-				this.#credentialScopedCacheAuthPoll = undefined;
+				this.#externalCredentialPoll = undefined;
 			}));
 	}
 
@@ -1588,40 +1591,38 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Catch the catalog up for a view that just read it, rebuilding only when it
-	 * is actually stale: waits out an in-flight background refresh, runs an
-	 * offline {@link refresh} if models.yml changed on disk since the last load,
-	 * then re-runs discovery once the last online refresh is older than the
-	 * built-in discovery cache TTL (keeping {@link suppressSelector}
-	 * cooldowns; providers on a longer TTL replay rows another process
-	 * refreshed). Before that TTL, only signed-in providers whose list is
-	 * {@link VIEW_REVALIDATE_MS} old or whose last fetch failed are refetched.
-	 * A registry that never refreshed online stays offline. Resolves `true` when
-	 * any of these may have changed the catalog (the view should re-read it),
-	 * `false` without any rebuild when the in-memory catalog is already current.
-	 * This can take as long as the slowest provider: views follow
-	 * {@link onCatalogLanded} meanwhile. Rejects when the offline rebuild or the
-	 * refetch fails.
+	 * Catch a catalog view up with external credentials, models.yml and provider
+	 * discovery. Views follow {@link onCatalogLanded} as providers finish. A
+	 * registry that never refreshed online stays offline. Returns true when the
+	 * view should re-read the catalog.
 	 */
-	async refreshIfStale(): Promise<boolean> {
+	refreshIfStale(): Promise<boolean> {
 		if (this.#owner) return this.#owner.refreshIfStale();
-		let changed = false;
-		if (this.#backgroundRefresh) {
-			await this.#backgroundRefresh;
-			changed = true;
-		}
-		// Ahead of any fetch: a models.yml edit shows without waiting for the network.
-		if (this.#modelsConfigFile.getMtimeMs() !== this.#lastStaticLoadMtime) {
-			await this.refresh("offline");
+		return (this.#staleRefresh ??= this.#refreshStaleCatalog().finally(() => {
+			this.#staleRefresh = undefined;
+		}));
+	}
+
+	async #refreshStaleCatalog(): Promise<boolean> {
+		const backgroundRefresh = this.#backgroundRefresh;
+		await this.#pollExternalCredentials();
+		if (backgroundRefresh) await backgroundRefresh;
+		// A turn or startup hydration may already have adopted the credentials.
+		const generation = this.authStorage.credentials.generation;
+		const options = { keepSuppressedSelectors: true };
+		let changed = backgroundRefresh !== undefined;
+		if (
+			generation !== this.#viewCredentialGeneration ||
+			this.#modelsConfigFile.getMtimeMs() !== this.#lastStaticLoadMtime
+		) {
+			await this.refresh("offline", options);
 			this.#queueCatalogLanded();
 			changed = true;
 		}
+		this.#viewCredentialGeneration = generation;
 		if (this.#lastOnlineRefreshAt === undefined) return changed;
 		if (Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
-			// Providers whose cache is still fresh (another process refreshed them)
-			// replay it; only expired ones fetch. Opening a picker lifts no
-			// retry-fallback cooldown.
-			this.#startBackgroundRefresh("online-if-uncached", { keepSuppressedSelectors: true });
+			this.#startBackgroundRefresh("online-if-uncached", options);
 			await this.#backgroundRefresh;
 			return true;
 		}
@@ -5300,7 +5301,7 @@ export class ModelRegistry {
 	async canRuleOutNativeJudgeAtStartup(isNativeApi: (api: Api) => boolean): Promise<boolean> {
 		if (
 			this.#owner ||
-			(await this.#pollStartupCacheCredentials()) !== false ||
+			(await this.#pollExternalCredentials()) !== false ||
 			this.#backgroundRefresh ||
 			this.#configuredDiscoveryInFlight.size > 0 ||
 			this.#discoveryLandingTail ||
@@ -5405,7 +5406,7 @@ export class ModelRegistry {
 		// A newly adopted login could also have invalidated the startup cache
 		// scope that landed the named provider; let the full pass revalidate it.
 		if (this.#owner) return "conservative:mirror";
-		const changed = await this.#pollStartupCacheCredentials();
+		const changed = await this.#pollExternalCredentials();
 		if (changed !== false)
 			return changed ? "conservative:credentials-changed" : "conservative:credential-poll-failed";
 		if (this.#runtimeRegistrations.length) return `conservative:registration:${this.#runtimeRegistrations[0].name}`;

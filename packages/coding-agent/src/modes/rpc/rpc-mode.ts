@@ -1123,21 +1123,16 @@ export async function openRpcSession(
 	};
 }
 
-type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels" | "modelRegistry">;
+type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels" | "modelRegistry" | "refreshScopedModels">;
 
-/**
- * The available model with exactly this provider and id. Models missing from
- * the current catalog wait for in-flight background discovery first: on cold
- * start, discovery-backed providers (proxy / ollama / etc.) populate seconds
- * after session ready. Catalog hits skip the wait, so the RPC queue is not
- * stalled behind unrelated discovery.
- */
+async function refreshRpcModelCatalog(session: RpcModelLookupSession): Promise<void> {
+	if (await session.modelRegistry.refreshIfStale()) await session.refreshScopedModels();
+}
+
+/** The available model with exactly this provider and id, including after a separate `omp login`. */
 async function findRpcModel(session: RpcModelLookupSession, provider: string, modelId: string) {
-	const find = () => session.getAvailableModels().find(m => m.provider === provider && m.id === modelId);
-	const model = find();
-	if (model) return model;
-	await session.modelRegistry.awaitBackgroundRefresh();
-	return find();
+	await refreshRpcModelCatalog(session);
+	return session.getAvailableModels().find(m => m.provider === provider && m.id === modelId);
 }
 
 /**
@@ -3172,7 +3167,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_available_models": {
-				await session.modelRegistry.awaitBackgroundRefresh();
+				await refreshRpcModelCatalog(session);
 				const models = session.getAvailableModels();
 				return success(id, "get_available_models", { models });
 			}
@@ -3182,7 +3177,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!Number.isInteger(limit) || limit < 1) {
 					return error(id, "get_model_picker", "`limit` must be a positive integer.");
 				}
-				await session.modelRegistry.awaitBackgroundRefresh();
+				await refreshRpcModelCatalog(session);
 				return success(id, "get_model_picker", modelPicker.query(command.query ?? "", limit));
 			}
 

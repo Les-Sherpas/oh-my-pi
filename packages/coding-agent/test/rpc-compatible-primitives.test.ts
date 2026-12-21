@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as path from "node:path";
+import { AUTH_EXPORT_VERSION, type AuthExport } from "@oh-my-pi/pi-coding-agent/commands/auth";
 import {
 	pageRpcEntries,
 	RpcEntriesPageError,
@@ -227,6 +228,7 @@ interface RpcServer {
 	send(frame: object): void;
 	sendRaw(line: string): void;
 	next(): Promise<RpcFrame>;
+	importCredentials(data: AuthExport): Promise<void>;
 	close(): Promise<void>;
 }
 
@@ -237,10 +239,25 @@ interface RpcServer {
  */
 async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise<RpcServer> {
 	const temp = await TempDir.create("rpc-compatible-primitives-");
+	const cli = [process.execPath, path.join(import.meta.dir, "..", "src", "cli.ts")];
+	const context = {
+		cwd: temp.path(),
+		env: {
+			PATH: Bun.env.PATH,
+			HOME: temp.join("home"),
+			PI_CODING_AGENT_DIR: temp.join("agent"),
+			XDG_CONFIG_HOME: temp.join("config"),
+			XDG_DATA_HOME: temp.join("data"),
+			XDG_CACHE_HOME: temp.join("cache"),
+			CI: "true",
+			PI_NO_TITLE: "1",
+			// Test runtime: keeps the child off the OS keychain.
+			PI_TEST_RUNTIME: "1",
+		},
+	};
 	const child = Bun.spawn(
 		[
-			process.execPath,
-			path.join(import.meta.dir, "..", "src", "cli.ts"),
+			...cli,
 			"--mode",
 			"rpc",
 			"--no-extensions",
@@ -252,24 +269,7 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 			"--model",
 			"claude-sonnet-4-5",
 		],
-		{
-			cwd: temp.path(),
-			env: {
-				PATH: Bun.env.PATH,
-				HOME: temp.join("home"),
-				PI_CODING_AGENT_DIR: temp.join("agent"),
-				XDG_CONFIG_HOME: temp.join("config"),
-				XDG_DATA_HOME: temp.join("data"),
-				XDG_CACHE_HOME: temp.join("cache"),
-				CI: "true",
-				PI_NO_TITLE: "1",
-				// Test runtime: keeps the child off the OS keychain.
-				PI_TEST_RUNTIME: "1",
-			},
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "pipe",
-		},
+		{ ...context, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
 	);
 	const stderr = new Response(child.stderr).text().catch(() => "");
 	const frames = readJsonl<unknown>(child.stdout)[Symbol.asyncIterator]();
@@ -287,6 +287,17 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 				if (isRecord(value) && value.type === "response") return value;
 			}
 		},
+		importCredentials: async data => {
+			// Model an external login with a synthetic credential and no provider requests.
+			const writer = Bun.spawn([...cli, "auth", "import", "-"], {
+				...context,
+				stdin: new Blob([JSON.stringify(data)]),
+				stdout: "ignore",
+				stderr: "pipe",
+			});
+			const [code, error] = await Promise.all([writer.exited, new Response(writer.stderr).text()]);
+			if (code !== 0) throw new Error(`Writing fixture credentials failed (${code}): ${error}`);
+		},
 		close: async () => {
 			child.kill();
 			await child.exited.catch(() => {});
@@ -294,6 +305,42 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 		},
 	};
 }
+
+test("RPC picks and switches model and effort after another process stores a login", async () => {
+	const provider = "openrouter";
+	const modelId = "anthropic/claude-sonnet-4.5";
+	const query = `${provider}/${modelId}`;
+	const server = await startRpcServer(["--no-session", "--offline", "--api-key", "fixture-initial-key"]);
+	try {
+		const request = (frame: object) => {
+			server.send(frame);
+			return server.next();
+		};
+		const pick = (id: string) => request({ id, type: "get_model_picker", query });
+		expect(await pick("before")).toMatchObject({ success: true, data: { rows: [] } });
+		await server.importCredentials({
+			version: AUTH_EXPORT_VERSION,
+			credentials: [{ provider, credential: { type: "api_key", key: "fixture-key", source: "login" } }],
+		});
+		expect(await pick("after")).toMatchObject({
+			success: true,
+			data: {
+				rows: expect.arrayContaining([
+					expect.objectContaining({ provider, id: modelId, thinking: expect.arrayContaining(["high"]) }),
+				]),
+			},
+		});
+		expect(
+			await request({ id: "switch", type: "set_model", provider, modelId, thinkingLevel: "high" }),
+		).toMatchObject({ success: true, data: { provider, id: modelId } });
+		expect(await request({ id: "state", type: "get_state" })).toMatchObject({
+			success: true,
+			data: { model: { provider, id: modelId }, configuredThinkingLevel: "high" },
+		});
+	} finally {
+		await server.close();
+	}
+}, 30_000);
 
 describe("RPC local handoff (live server)", () => {
 	test("saves the brief of a persisted session and returns its path without changing the session", async () => {
