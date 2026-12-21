@@ -63,6 +63,7 @@ export interface AuthGatewayCommandArgs {
 	action: AuthGatewayAction;
 	flags: {
 		json?: boolean;
+		exactModel?: boolean;
 		bind?: string;
 		regenerate?: boolean;
 		trustProxyHeaders?: boolean;
@@ -576,13 +577,14 @@ async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void> 
 }
 
 export async function runAuthGatewayCommand(cmd: AuthGatewayCommandArgs): Promise<void> {
+	if (cmd.flags.exactModel && cmd.action !== "stdio") throw new Error("--exact-model requires auth-gateway stdio");
 	installDaemonProviderSlotBroker();
 	switch (cmd.action) {
 		case "serve":
 			await runServe(cmd.flags);
 			return;
 		case "stdio":
-			await runAuthGatewayStdio();
+			await runAuthGatewayStdio(cmd.flags.exactModel);
 			return;
 		case "token":
 			await printTokenFile(getTokenFilePath(), cmd.flags);
