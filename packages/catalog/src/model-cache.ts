@@ -392,6 +392,28 @@ function initializeDb(db: Database): void {
 		expires_at INTEGER NOT NULL, checksum TEXT NOT NULL, payload BLOB NOT NULL
 	)`);
 	migrateCacheSchema(db);
+	// Track discovery publications independently of credentials. Triggers also see
+	// writes from an older process and ignore unrelated tables (leases, probes).
+	db.run(`
+		CREATE TABLE IF NOT EXISTS model_cache_revision (
+			slot INTEGER PRIMARY KEY CHECK (slot = 1),
+			revision INTEGER NOT NULL
+		)
+	`);
+	if (db.query("SELECT 1 FROM model_cache_revision WHERE slot = 1").get() === null) {
+		db.run("INSERT OR IGNORE INTO model_cache_revision (slot, revision) VALUES (1, 0)");
+	}
+	for (const table of ["model_cache", "model_cache_freshness"]) {
+		for (const event of ["INSERT", "UPDATE", "DELETE"]) {
+			db.run(`
+				CREATE TRIGGER IF NOT EXISTS ${table}_revision_${event.toLowerCase()}
+				AFTER ${event} ON ${table}
+				BEGIN
+					UPDATE model_cache_revision SET revision = revision + 1 WHERE slot = 1;
+				END
+			`);
+		}
+	}
 	// `models_hash` is the only payload-change detector for the read memo and the
 	// unchanged-write skip. Writers here replace whole rows; this keeps an
 	// in-place edit of `models` by any other tool or binary from reusing a stale hash.
@@ -506,6 +528,20 @@ function runModelCacheDb<T>(
 function withModelCacheDb<T>(dbPath: string | undefined, useDb: (db: Database) => T): T {
 	const { resolvedPath, shared } = resolveCacheDb(dbPath);
 	return runModelCacheDb(resolvedPath, shared, useDb);
+}
+
+/** Discovery payload and freshness revision shared by every process, without reading model rows. */
+export function readModelCacheRevision(dbPath?: string): number | undefined {
+	try {
+		return withModelCacheDb(
+			dbPath,
+			db =>
+				db.query<{ revision: number }, []>("SELECT revision FROM model_cache_revision WHERE slot = 1").get()
+					?.revision,
+		);
+	} catch {
+		return undefined;
+	}
 }
 
 /**

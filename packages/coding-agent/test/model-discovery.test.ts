@@ -551,6 +551,35 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(await session.refreshIfStale()).toBe(true);
 			expect(session.find("gw", "new-model")).toBeDefined();
 			expect(session.isSelectorSuppressed("gw/old-model")).toBe(true);
+			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(2);
+			expect(await session.refreshIfStale()).toBe(false);
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	test("refreshIfStale picks up another process's discovery without waiting for TTL or refetching", async () => {
+		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
+		let served = ["old-model"];
+		const fetch = routes({ [`${GW}/v1/models`]: () => ({ data: served.map(id => ({ id })) }) });
+		const startedAt = Date.now();
+		const hour = 60 * 60 * 1000;
+		try {
+			setSystemTime(new Date(startedAt));
+			const session = newRegistry(fetch);
+			await session.refresh("online-if-uncached");
+
+			served = ["old-model", "new-model"];
+			await newRegistry(fetch).refresh("online");
+
+			setSystemTime(new Date(startedAt + 2 * hour - 1));
+			expect(session.find("gw", "new-model")).toBeUndefined();
+			session.suppressSelector("gw/old-model", startedAt + 3 * hour);
+			expect(await session.refreshIfStale()).toBe(true);
+			expect(session.find("gw", "new-model")).toBeDefined();
+			expect(session.isSelectorSuppressed("gw/old-model")).toBe(true);
+			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(2);
+			expect(await session.refreshIfStale()).toBe(false);
 		} finally {
 			setSystemTime();
 		}
