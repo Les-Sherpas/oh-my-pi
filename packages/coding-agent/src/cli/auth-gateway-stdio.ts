@@ -7,15 +7,24 @@
  * configured, else the local store), models (`models.yml` and extension
  * providers included) and settings. A request's `model` is an omp model
  * selector, as `--model` takes it ({@link selectorCandidates}); an attempt
- * that fails before its reply starts moves on to the next candidate. Serving
- * ends when stdin does.
+ * that fails before its reply starts moves on to the next candidate. With
+ * `--exact-model` it only accepts available `provider/id` identities, with an
+ * optional effort suffix on Responses requests, and never switches models.
+ * Serving ends when stdin does.
  */
 import type { Api, Model } from "@oh-my-pi/pi-ai";
-import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
+import { type Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
+import {
+	disabledProviderIds,
+	formatModelStringWithRouting,
+	normalizeModelPatternList,
+	resolveCliModel,
+} from "../config/model-resolver";
 import { Settings } from "../config/settings";
 import { claimRpcInput } from "../modes/rpc/rpc-input";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
@@ -90,8 +99,34 @@ export function stdioModelResolver(
 	return id => routed.get(id) ?? registry.getAvailable("video").find(model => `${model.provider}/${model.id}` === id);
 }
 
+/** Resolve a literal identity first, including IDs whose final segment looks like an effort. */
+function exactCandidate(
+	selector: string,
+	path: string,
+	kind: ModelKind,
+	settings: Settings,
+	registry: Pick<ModelRegistry, "getAvailable" | "getAll">,
+): { model: Model<Api>; effort?: Effort } | undefined {
+	const available = registry.getAvailable(kind);
+	const disabled = disabledProviderIds(settings);
+	const literal = available.find(model => formatModelStringWithRouting(model) === selector);
+	if (literal) return disabled.has(literal.provider) ? undefined : { model: literal };
+	if (path !== "/v1/responses") return undefined;
+	const colon = selector.lastIndexOf(":");
+	if (colon < 0) return undefined;
+	const suffix = selector.slice(colon + 1);
+	const effort = THINKING_EFFORTS.find(level => level === suffix);
+	if (!effort) return undefined;
+	const base = selector.slice(0, colon);
+	const model = available.find(model => formatModelStringWithRouting(model) === base);
+	if (!model || disabled.has(model.provider) || !getSupportedEfforts(model).includes(effort)) return undefined;
+	// An unavailable literal ID must not redirect to a different, available model.
+	if (registry.getAll(kind).some(model => formatModelStringWithRouting(model) === selector)) return undefined;
+	return { model, effort };
+}
+
 /** Serves the gateway on stdin/stdout until stdin ends, then exits. */
-export async function runAuthGatewayStdio(): Promise<void> {
+export async function runAuthGatewayStdio(exactModel = false): Promise<void> {
 	// Claimed before extension discovery so no in-process module can read the protocol's input.
 	const input = claimRpcInput();
 	const cwd = getProjectDir();
@@ -110,8 +145,15 @@ export async function runAuthGatewayStdio(): Promise<void> {
 		listModels: () => GATEWAY_MODEL_KINDS.flatMap(kind => registry.getAvailable(kind)),
 	});
 	const route = async (req: Request): Promise<Response> => {
+		const path = new URL(req.url).pathname;
 		// Spotlight's `model` names a Stencil Cloud model, not an omp model selector.
-		if (new URL(req.url).pathname === "/v1/spotlight") return router.route(req, STDIO_PEER);
+		if (path === "/v1/spotlight") {
+			if (!exactModel) return router.route(req, STDIO_PEER);
+			return Response.json(
+				{ error: { message: "Spotlight cannot use --exact-model", type: "invalid_request_error" } },
+				{ status: 400 },
+			);
+		}
 		// Unparseable bodies pass through for the route to reject in its own wire format.
 		const body: unknown = req.body
 			? await req
@@ -121,8 +163,30 @@ export async function runAuthGatewayStdio(): Promise<void> {
 			: undefined;
 		if (!isRecord(body) || typeof body.model !== "string") return router.route(req, STDIO_PEER);
 		const selector = body.model;
-		const kind = ROUTE_KINDS[new URL(req.url).pathname] ?? "chat";
-		const candidates = selectorCandidates(selector, settings, registry, kind);
+		const kind = ROUTE_KINDS[path] ?? "chat";
+		const exact = exactModel ? exactCandidate(selector, path, kind, settings, registry) : undefined;
+		const candidates = exactModel
+			? exact
+				? [exact.model]
+				: []
+			: selectorCandidates(selector, settings, registry, kind);
+		if (
+			exact &&
+			Array.isArray(body.tools) &&
+			body.tools.length > 0 &&
+			(exact.model.supportsTools === false ||
+				(exact.model.compat &&
+					"supportsToolChoice" in exact.model.compat &&
+					exact.model.compat.supportsToolChoice === false))
+		) {
+			return Response.json(
+				{ error: { message: `Model "${selector}" does not support tool calls`, type: "invalid_request_error" } },
+				{ status: 400 },
+			);
+		}
+		const reasoning = exact?.effort
+			? { ...(isRecord(body.reasoning) ? body.reasoning : {}), effort: exact.effort }
+			: body.reasoning;
 		let response = Response.json(
 			{ error: { message: `No available model matches "${selector}"`, type: "invalid_request_error" } },
 			{ status: 404 },
@@ -133,7 +197,7 @@ export async function runAuthGatewayStdio(): Promise<void> {
 			const attempt = new Request(req.url, {
 				method: req.method,
 				headers: req.headers,
-				body: JSON.stringify({ ...body, model: key }),
+				body: JSON.stringify({ ...body, model: key, reasoning }),
 			});
 			response = await router.route(attempt, STDIO_PEER);
 			// 400 is the request's own fault and 499 its caller's: another model would fare no better.

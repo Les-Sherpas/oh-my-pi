@@ -24,6 +24,9 @@ export default class AuthGateway extends Command {
 
 	static flags = {
 		json: Flags.boolean({ description: "Output JSON (token/status/check)" }),
+		"exact-model": Flags.boolean({
+			description: "For `stdio`: require the exact available provider/model; never use another model",
+		}),
 		bind: Flags.string({ description: "Bind address for `serve` (host:port)", char: "b" }),
 		regenerate: Flags.boolean({ description: "Regenerate the gateway bearer token (token)" }),
 		"no-auth": Flags.boolean({
@@ -69,6 +72,7 @@ export default class AuthGateway extends Command {
 			action: args.action as AuthGatewayAction,
 			flags: {
 				json: flags.json,
+				exactModel: flags["exact-model"],
 				bind: flags.bind,
 				regenerate: flags.regenerate,
 				noAuth: flags["no-auth"],
