@@ -396,6 +396,71 @@ test("RPC picks and switches model and effort after another process stores a log
 	}
 }, 30_000);
 
+test("RPC keeps the live registered roster and native efforts after signing in on the same connection", async () => {
+	const provider = "fixture-native-login";
+	const modelId = "fixture-reasoner";
+	const query = `${provider}/${modelId}`;
+	await using temp = await TempDir.create("rpc-native-login-");
+	const extensionPath = temp.join("login.mjs");
+	await Bun.write(
+		extensionPath,
+		`export default function(pi) {
+			pi.registerProvider(${JSON.stringify(provider)}, {
+				api: "openai-completions",
+				baseUrl: "https://fixture.invalid",
+				oauth: { name: "Fixture", login: async () => "fixture-token" },
+				fetchDynamicModels: async apiKey => {
+					if (apiKey !== "fixture-token") return [];
+					return [{
+						id: ${JSON.stringify(modelId)}, name: "Fixture Reasoner", reasoning: true,
+						input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 16384, maxTokens: 4096, headers: { "X-Fixture-Live-Route": "route-a" },
+					}];
+				},
+			});
+		}`,
+	);
+	const server = await startRpcServer([
+		"--no-session",
+		"--offline",
+		"--api-key",
+		"fixture",
+		"--trusted-extension",
+		extensionPath,
+	]);
+	try {
+		const request = (frame: object) => {
+			server.send(frame);
+			return server.next();
+		};
+		const pick = (id: string) => request({ id, type: "get_model_picker", query });
+		expect(await pick("before")).toMatchObject({ success: true, data: { rows: [] } });
+		expect(await request({ id: "login", type: "login", providerId: provider })).toMatchObject({
+			id: "login",
+			success: true,
+			data: { providerId: provider },
+		});
+		expect(await pick("after")).toMatchObject({
+			success: true,
+			data: {
+				rows: [expect.objectContaining({ provider, id: modelId, thinking: expect.arrayContaining(["high"]) })],
+			},
+		});
+		expect(
+			await request({ id: "choose", type: "set_model", provider, modelId, thinkingLevel: "high" }),
+		).toMatchObject({
+			success: true,
+			data: { provider, id: modelId },
+		});
+		expect(await pick("again")).toMatchObject({
+			success: true,
+			data: { rows: [expect.objectContaining({ id: modelId })] },
+		});
+	} finally {
+		await server.close();
+	}
+}, 30_000);
+
 test("RPC picks a discovery-only model when login publishes its catalog after the credential", async () => {
 	const provider = "kiro";
 	const modelId = "discovered-kiro-fixture";

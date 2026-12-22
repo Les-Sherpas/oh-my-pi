@@ -10,6 +10,7 @@ import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-comple
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
 import { buildModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/reference";
@@ -621,6 +622,87 @@ describe("ModelRegistry runtime discovery", () => {
 		} finally {
 			writer.close();
 		}
+	});
+
+	test("refreshIfStale keeps the configured roster published by the local post-login refresh", async () => {
+		const providerId = "configured-login";
+		writeRawModelsJson({ [providerId]: provider(GW, "openai-models-list", { auth: undefined }) });
+		const fetch = routes({
+			[`${GW}/v1/models`]: call => {
+				if (call.headers.get("authorization") !== "Bearer fixture-token")
+					return new Response(null, { status: 401 });
+				return { data: [{ id: "authenticated-roster" }] };
+			},
+		});
+		const session = newRegistry(fetch);
+		expect(providerIds(session, providerId)).toEqual([]);
+		await authStorage.credentials.set(providerId, { type: "api_key", key: "fixture-token", source: "login" });
+		await session.refreshProvider(providerId, "online");
+		await session.refreshIfStale();
+		expect(providerIds(session, providerId)).toEqual(["authenticated-roster"]);
+		expect(fetch.to(`${GW}/v1/models`)).toHaveLength(1);
+	});
+
+	test("refreshIfStale takes an untagged Codex pi-native roster from its gateway, not the direct OAuth pool", async () => {
+		const providerId = "openai-codex";
+		const transport = "pi-native";
+		writeRawModelsJson({ [providerId]: { baseUrl: GW, apiKey: "gateway-key", transport } });
+		let id = "old-gateway-catalog";
+		const fetch = routes({
+			[`${GW}/v1/pi/models`]: () => ({
+				models: [toPiNativeModelSpec(localModel(providerId, id, { api: "openai-codex-responses", baseUrl: GW }))],
+			}),
+		});
+		const session = newRegistry(fetch);
+		await session.refreshProvider(providerId, "online");
+		expect(providerIds(session, providerId)).toEqual([id]);
+		id = "new-gateway-catalog";
+		await newRegistry(fetch).refreshProvider(providerId, "online");
+		using db = new Database(cacheDbPath);
+		db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id LIKE 'openai-codex:pi-native-%'");
+		await session.refreshIfStale();
+		expect(providerIds(session, providerId)).toEqual([id]);
+		expect(session.find(providerId, id)?.transport).toBe(transport);
+		expect(fetch.to(`${GW}/v1/pi/models`)).toHaveLength(2);
+	});
+
+	test("refreshIfStale prunes removed Codex accounts and their exclusive tier from a shared model", async () => {
+		const providerId = "openai-codex";
+		const modelId = "fixture-tier-roster";
+		const account = (accountId: string) => ({
+			type: "oauth" as const,
+			accountId,
+			access: `fixture-access-${accountId}`,
+			refresh: `fixture-refresh-${accountId}`,
+			expires: Date.now() + 3_600_000,
+		});
+		const a = account("account-a");
+		const b = account("account-b");
+		await authStorage.credentials.set(providerId, [a, b]);
+		const fetch = routes({
+			[`${CODEX_MODELS}*`]: call => ({
+				models: [
+					{
+						...codexRoster(modelId).models[0],
+						service_tiers: (call.headers.get("authorization") === `Bearer ${b.access}`
+							? ["priority", "ultrafast"]
+							: ["priority"]
+						).map(id => ({ id, name: id })),
+					},
+				],
+			}),
+		});
+		const session = newRegistry(fetch);
+		await session.refreshProvider(providerId, "online");
+		expect(session.find(providerId, modelId)?.serviceTiers).toContain("ultrafast");
+		await authStorage.credentials.set(providerId, [a]);
+		await session.refreshIfStale();
+		expect(session.find(providerId, modelId)).toMatchObject({
+			accountAccess: { "account-a": { serviceTiers: ["priority"] } },
+			serviceTiers: ["priority"],
+		});
+		expect(session.find(providerId, modelId)?.accountAccess).not.toHaveProperty("account-b");
+		expect(fetch.to(CODEX_MODELS)).toHaveLength(2);
 	});
 
 	test("refreshIfStale removes the materialized GitLab Duo Agent workspace roster on key rotation and logout", async () => {
