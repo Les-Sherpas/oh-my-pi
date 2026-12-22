@@ -1097,8 +1097,12 @@ async function refreshRpcModelCatalog(session: RpcModelLookupSession): Promise<v
 
 /** The available model with exactly this provider and id, including after a separate `omp login`. */
 async function findRpcModel(session: RpcModelLookupSession, provider: string, modelId: string) {
+	const find = () => session.getAvailableModels().find(m => m.provider === provider && m.id === modelId);
+	const available = find();
+	// A known exact selection need not wait for discovery of unrelated providers.
+	if (available) return available;
 	await refreshRpcModelCatalog(session);
-	return session.getAvailableModels().find(m => m.provider === provider && m.id === modelId);
+	return find();
 }
 
 /**

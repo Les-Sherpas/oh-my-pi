@@ -60,7 +60,7 @@ import {
 	readComposedCatalog,
 	readComposedCatalogDescriptor,
 	readModelCache,
-	readModelCacheRevision,
+	readModelCachePublications,
 	readModelCaches,
 	retainModelCacheConnection,
 	staticCatalogSources,
@@ -1028,7 +1028,7 @@ export class ModelRegistry {
 			// Logins join the pool after discovery ran: a new `/login`, or the logins an
 			// extension's credential source lends, which list seconds after startup discovery.
 			this.authStorage.credentials.onGeneration(() => this.#queueAccountCoverageCheck());
-			this.#viewModelCacheRevision = readModelCacheRevision(this.#cacheDbPath);
+			this.#viewModelCacheRevision = readModelCachePublications(this.#cacheDbPath)?.revision;
 		}
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
@@ -1583,7 +1583,7 @@ export class ModelRegistry {
 		const generation = this.authStorage.credentials.generation;
 		// Login can publish discovery after storing credentials. Take the revision
 		// before replay so a cache commit during refresh still invalidates the next read.
-		const revision = readModelCacheRevision(this.#cacheDbPath);
+		const publications = readModelCachePublications(this.#cacheDbPath, this.#viewModelCacheRevision ?? 0);
 		let changed = backgroundRefresh !== undefined;
 		if (this.#lastOnlineRefreshAt !== undefined && Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
 			this.#startBackgroundRefresh("online-if-uncached", { keepSuppressedSelectors: true });
@@ -1591,14 +1591,16 @@ export class ModelRegistry {
 			changed = true;
 		} else if (
 			generation !== this.#viewCredentialGeneration ||
-			(revision !== undefined && revision !== this.#viewModelCacheRevision) ||
 			this.#modelsConfigFile.getMtimeMs() !== this.#lastStaticLoadMtime
 		) {
 			await this.refresh("offline", { keepSuppressedSelectors: true });
 			changed = true;
+		} else if (publications?.providers) {
+			await this.#refreshRuntimeDiscoveries("offline", undefined, undefined, false, publications.providers);
+			changed = true;
 		}
 		this.#viewCredentialGeneration = generation;
-		if (revision !== undefined) this.#viewModelCacheRevision = revision;
+		if (publications) this.#viewModelCacheRevision = publications.revision;
 		return changed;
 	}
 
@@ -3303,9 +3305,16 @@ export class ModelRegistry {
 		providerFilter?: ReadonlySet<string>,
 		credentialScoped?: CredentialScopedCacheDiscovery,
 		forceLocalProbe = false,
+		cacheNamespaces?: ReadonlySet<string>,
 	): Promise<void> {
 		try {
-			await this.#runRuntimeDiscoveries(strategy, providerFilter, credentialScoped, forceLocalProbe);
+			await this.#runRuntimeDiscoveries(
+				strategy,
+				providerFilter,
+				credentialScoped,
+				forceLocalProbe,
+				cacheNamespaces,
+			);
 		} finally {
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
 			this.#scheduleMirrorFlush();
@@ -3392,6 +3401,7 @@ export class ModelRegistry {
 		providerFilter: ReadonlySet<string> | undefined,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 		forceLocalProbe: boolean,
+		cacheNamespaces: ReadonlySet<string> | undefined,
 	): Promise<void> {
 		// Credential-scoped hydration composes a separate runtime layer. It may
 		// precede getAll(), but cannot replace a synchronous standard-cache input.
@@ -3406,7 +3416,11 @@ export class ModelRegistry {
 			providerFilter
 				? this.#discoverableProviders.filter(provider => providerFilter.has(provider.provider))
 				: this.#discoverableProviders
-		).filter(provider => !disabledProviders.has(provider.provider));
+		).filter(
+			provider =>
+				!disabledProviders.has(provider.provider) &&
+				(!cacheNamespaces || cacheNamespaces.has(this.#configuredDiscoveryCacheProviderId(provider))),
+		);
 		const configuredDiscoveriesPromise =
 			selectedDiscoverableProviders.length === 0
 				? Promise.resolve<Array<ConfiguredModelDiscoveryResult & { provider: DiscoveryProviderConfig }>>([])
@@ -3419,7 +3433,7 @@ export class ModelRegistry {
 		const startup = credentialScoped?.startup;
 		const [configuredDiscoveryResults, builtInDiscovery] = await Promise.all([
 			configuredDiscoveriesPromise,
-			this.#discoverBuiltInProviderModels(strategy, providerFilter, credentialScoped),
+			this.#discoverBuiltInProviderModels(strategy, providerFilter, credentialScoped, cacheNamespaces),
 		]);
 		if (
 			startup &&
@@ -4046,19 +4060,24 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
+		cacheNamespaces: ReadonlySet<string> | undefined,
 	): Promise<BuiltInDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#discoverableProviders.map(p => p.provider));
-		const managerOptions = await this.#collectBuiltInModelManagerOptions(
+		const collectedOptions = await this.#collectBuiltInModelManagerOptions(
 			strategy,
 			providerFilter,
 			configuredDiscoveryProviders,
 			credentialScoped,
 		);
+		const managerOptions = cacheNamespaces
+			? collectedOptions.filter(options => cacheNamespaces.has(options.cacheProviderId ?? options.providerId))
+			: collectedOptions;
 		const replaceRuntimeProviders = new Set<string>();
 		// With the last pass credential gone, there is no manager to return a
 		// replacement roster. Drop the old workspace's layer rather than keeping Max.
 		if (
+			!cacheNamespaces &&
 			(!providerFilter || providerFilter.has(STENCIL_PROVIDER)) &&
 			!configuredDiscoveryProviders.has(STENCIL_PROVIDER) &&
 			this.#providerDiscoveryStates.has(STENCIL_PROVIDER) &&
