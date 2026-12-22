@@ -226,7 +226,7 @@ describe("RPC durable history (persisted SessionManager)", () => {
 describe("RPC model picker scope", () => {
 	const harness = useSessionHarness();
 
-	test("reconciles an unchanged model ID's effort ladder and preserves a collapsed explicit scope", async () => {
+	test("reconciles each RPC scope and active effort after discovery already finished", async () => {
 		const initial: Model = {
 			...sonnet(),
 			thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
@@ -234,33 +234,42 @@ describe("RPC model picker scope", () => {
 		const replacement: Model = { ...initial, thinking: { mode: "effort", efforts: [Effort.Low] } };
 		const other = getBundledModel("anthropic", "claude-opus-4-5");
 		if (!other) throw new Error("Missing fallback fixture model");
-		const fallback = [other, { ...other, id: "another-unscoped-model" }];
-		let catalog = [initial, ...fallback];
-		let nextCatalog: Model[] | undefined;
+		let catalog = [initial, other];
 		spyOn(harness.modelRegistry, "getAvailable").mockImplementation(() => catalog);
-		spyOn(harness.modelRegistry, "refreshIfStale").mockImplementation(async () => {
-			if (!nextCatalog) return false;
-			catalog = nextCatalog;
-			nextCatalog = undefined;
-			return true;
+		spyOn(harness.modelRegistry, "find").mockImplementation((provider, id) => {
+			return catalog.find(model => model.provider === provider && model.id === id);
 		});
-		const { session, settings } = harness.create({ model: initial, config: { scopedModels: [{ model: initial }] } });
+		Object.defineProperty(harness.modelRegistry, "availableCatalogRevision", {
+			configurable: true,
+			get: () => catalog,
+		});
+		spyOn(harness.modelRegistry, "refreshIfStale").mockResolvedValue(false);
 		const parsed = parseArgs(["--models", `anthropic/${initial.id}`]);
-		session.setScopedModelsRefresher(async () => {
-			await rebuildScopedModels(session, parsed, session.modelRegistry, settings);
-		});
-		const unscoped = harness.create({ model: initial }).session;
-		const picker = new RpcModelPicker(session);
-		const pick = () => queryRpcModelPicker(session, picker, "", 100);
+		const scopedSession = (level: Effort.High | "auto") => {
+			const { session, settings } = harness.create({
+				model: initial,
+				config: { scopedModels: [{ model: initial }] },
+			});
+			session.setScopedModelsRefresher(async () => {
+				await rebuildScopedModels(session, parsed, session.modelRegistry, settings);
+			});
+			session.setThinkingLevel(level);
+			const picker = new RpcModelPicker(session);
+			return { session, pick: () => queryRpcModelPicker(session, picker, "", 100) };
+		};
+		const fixed = scopedSession(Effort.High);
+		const automatic = scopedSession("auto");
 
-		expect((await pick()).rows).toMatchObject([{ id: initial.id, thinking: ["auto", "off", "low", "high"] }]);
-		nextCatalog = [replacement, ...fallback];
-		expect((await pick()).rows).toMatchObject([{ id: initial.id, thinking: ["auto", "off", "low"] }]);
-		nextCatalog = fallback;
-		expect(await pick()).toEqual({ rows: [], recent: 0, total: 0 });
-		expect(await session.cycleModel()).toBeUndefined();
-		const available = await queryRpcModelPicker(unscoped, new RpcModelPicker(unscoped), "", 100);
-		expect(available.rows.map(row => row.id).sort()).toEqual(fallback.map(model => model.id).sort());
+		for (const { pick } of [fixed, automatic]) {
+			expect((await pick()).rows).toMatchObject([{ id: initial.id, thinking: ["auto", "off", "low", "high"] }]);
+		}
+		catalog = [replacement, other];
+		for (const { session, pick } of [fixed, automatic]) {
+			expect((await pick()).rows).toMatchObject([{ id: initial.id, thinking: ["auto", "off", "low"] }]);
+			expect(session.model?.thinking).toEqual(replacement.thinking);
+		}
+		expect(fixed.session.configuredThinkingLevel()).toBe(Effort.Low);
+		expect(automatic.session.configuredThinkingLevel()).toBe("auto");
 	});
 });
 
@@ -370,7 +379,10 @@ test("RPC picks and switches model and effort after another process stores a log
 		hostname: "127.0.0.1",
 		port: 0,
 		fetch(request) {
-			if (request.headers.get("authorization") !== "Bearer fixture-key") return new Response(null, { status: 401 });
+			const authorization = request.headers.get("authorization");
+			if (authorization !== "Bearer fixture-key" && authorization !== "Bearer fixture-less-effort") {
+				return new Response(null, { status: 401 });
+			}
 			const url = new URL(request.url);
 			if (url.pathname !== "/api/v1/models" || url.search) return Response.json({ data: [] });
 			chatCatalogRequested = true;
@@ -381,7 +393,7 @@ test("RPC picks and switches model and effort after another process stores a log
 						name: "RPC login fixture",
 						context_length: 200_000,
 						supported_parameters: ["tools", "reasoning"],
-						reasoning: { supported_efforts: ["low", "high"] },
+						reasoning: { supported_efforts: authorization === "Bearer fixture-key" ? ["low", "high"] : ["low"] },
 					},
 				],
 			});
@@ -437,6 +449,27 @@ test("RPC picks and switches model and effort after another process stores a log
 		expect(await request({ type: "get_state" })).toMatchObject({
 			success: true,
 			data: { model: { provider, id: modelId }, configuredThinkingLevel: "high" },
+		});
+
+		await server.importCredentials({
+			version: AUTH_EXPORT_VERSION,
+			credentials: [{ provider, credential: { type: "api_key", key: "fixture-less-effort", source: "login" } }],
+		});
+		expect(await pick()).toMatchObject({
+			success: true,
+			data: { rows: [{ provider, id: modelId, thinking: ["auto", "off", "low"] }] },
+		});
+		expect(await request({ type: "get_available_thinking_levels" })).toMatchObject({
+			success: true,
+			data: { levels: ["off", "low"] },
+		});
+		expect(await request({ type: "get_state" })).toMatchObject({
+			success: true,
+			data: {
+				model: { provider, id: modelId },
+				configuredThinkingLevel: "low",
+				thinkingLevels: ["off", "auto", "low"],
+			},
 		});
 	} finally {
 		await server.close();

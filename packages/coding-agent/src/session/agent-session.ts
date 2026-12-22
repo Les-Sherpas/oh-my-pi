@@ -1350,7 +1350,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#powerAssertion: PowerAssertionHandle | undefined;
 	#scopedModelsRefresher: (() => Promise<void>) | undefined;
-	#hasModelScope: boolean;
 	readonly scopedModelsFromSettings: boolean;
 
 	readonly configWarnings: string[] = [];
@@ -2766,7 +2765,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
-		this.#hasModelScope = (config.scopedModels?.length ?? 0) > 0;
 		this.scopedModelsFromSettings = config.scopedModelsFromSettings ?? false;
 		this.tokenRate = new TokenRateMeter(text => this.agent.tokenizer.countTokens(text));
 		this.#reseedTokenRate();
@@ -10478,17 +10476,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.scopedModels;
 	}
 
-	/** Whether the session has an explicit scope, even if no models currently match it. */
-	get hasModelScope(): boolean {
-		return this.#hasModelScope;
-	}
-
 	/** Replace the cycle scope after resolving it against the current catalog. */
-	setScopedModels(
-		scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>,
-		configured = scopedModels.length > 0,
-	): void {
-		this.#hasModelScope = configured;
+	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>): void {
 		this.#models.setScopedModels(scopedModels);
 	}
 
@@ -10501,7 +10490,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			await this.#scopedModelsRefresher?.();
 			const current = this.model;
-			if (current?.provider === "stencil") await this.#rebindDiscoveredModel(current);
+			if (current) await this.#rebindDiscoveredModel(current);
 		} catch (error) {
 			logger.warn("Scoped model refresh failed", { error: String(error) });
 		}
@@ -15927,7 +15916,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Cycles the scoped model set, or all available models when no scope exists. */
 	cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
-		if (this.#hasModelScope && this.scopedModels.length === 0) return Promise.resolve(undefined);
 		return this.#models.cycleModel(direction);
 	}
 
@@ -20178,14 +20166,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? { ...current, serviceTiers: [] }
 				: undefined;
 		if (!refreshed) return;
+		const thinkingChanged =
+			refreshed.reasoning !== current.reasoning || !Bun.deepEquals(refreshed.thinking, current.thinking);
 		if (
 			!speedsChanged &&
+			!thinkingChanged &&
 			refreshed.contextWindow === current.contextWindow &&
 			refreshed.pricingStatus === current.pricingStatus
 		) {
 			return;
 		}
 		this.agent.setModel(refreshed);
+		if (thinkingChanged) this.setThinkingLevel(this.configuredThinkingLevel());
 		await this.#reconcileModelDependentState();
 		if (this.#isDisposed) return;
 		this.#emit({ type: "model_changed" });

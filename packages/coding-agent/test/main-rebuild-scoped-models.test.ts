@@ -66,18 +66,15 @@ class FakeRegistry {
 
 class FakeSession implements ScopedModelSink {
 	isDisposed = false;
-	hasModelScope: boolean;
 	scopedModels: ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	setCalls = 0;
 	disposers: Array<() => void> = [];
 	constructor(initial: ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }>) {
 		this.scopedModels = initial;
-		this.hasModelScope = initial.length > 0;
 	}
-	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>, configured: boolean): void {
+	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>): void {
 		this.setCalls += 1;
 		this.scopedModels = scopedModels;
-		this.hasModelScope = configured;
 	}
 	addDisposer(dispose: () => void): void {
 		this.disposers.push(dispose);
@@ -127,7 +124,6 @@ describe("watchScopedModelSettings", () => {
 
 		await watch(session, registry, settings, () => cfgEnabledModels.set(settings, []));
 		expect(ids(session)).toEqual([]);
-		expect(session.hasModelScope).toBe(false);
 	});
 
 	it("re-resolves an enabledModels role alias when the role is reassigned", async () => {
@@ -230,7 +226,7 @@ describe("rebuilding the scope once more models are available", () => {
 	);
 });
 
-it("rebuilds the scope after login replaces a model's effort ladder and then removes its ID", async () => {
+it("rebuilds the scope when discovery replaces the effort ladder under an unchanged model ID", async () => {
 	const settings = Settings.isolated();
 	const parsed = parseArgs(["--models", "prov/a:high"]);
 	const before = {
@@ -247,11 +243,6 @@ it("rebuilds the scope after login replaces a model's effort ladder and then rem
 	await rebuildScopedModels(session, parsed, registry, settings);
 	expect(session.scopedModels[0]?.model.thinking).toEqual(after.thinking);
 	expect(session.scopedModels[0]?.thinkingLevel).toBe(Effort.Low);
-
-	registry.available = [model("b")];
-	expect(await rebuildScopedModels(session, parsed, registry, settings)).toEqual([]);
-	expect(ids(session)).toEqual([]);
-	expect(session.hasModelScope).toBe(true);
 });
 
 it("resolveScopedModels refreshes a collapsed all-discovery --models scope before session model selection", async () => {
