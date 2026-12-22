@@ -1,11 +1,12 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import {
 	type AuthCredential,
 	type AuthCredentialStore,
 	AuthStorage,
+	SqliteAuthCredentialStore,
 	type StoredAuthCredential,
 } from "@oh-my-pi/pi-ai/auth-storage";
-import { seededAuthStore } from "./helpers/uai1";
+import { diskAuthFixture, oauthCredential, seededAuthStore } from "./helpers/uai1";
 
 function oauthRow(id: number): StoredAuthCredential {
 	const credential: AuthCredential = {
@@ -31,7 +32,14 @@ interface ExternalStore {
 function makeExternallyMutableStore(rows: StoredAuthCredential[]): ExternalStore {
 	const blocks = new Map<string, number>();
 	let externalCommitPending = false;
+	const remove = (id: number): boolean => {
+		const at = rows.findIndex(row => row.id === id);
+		if (at < 0) return false;
+		rows.splice(at, 1);
+		return true;
+	};
 	const store = seededAuthStore(rows, {
+		deleteAuthCredential: async id => remove(id),
 		getCredentialBlock: (credentialId: number, _providerKey: string, blockScope: string) =>
 			blocks.get(`${credentialId}:${blockScope}`),
 		upsertCredentialBlock: block => {
@@ -53,8 +61,7 @@ function makeExternallyMutableStore(rows: StoredAuthCredential[]): ExternalStore
 			externalCommitPending = true;
 		},
 		removeExternally: id => {
-			const at = rows.findIndex(row => row.id === id);
-			if (at >= 0) rows.splice(at, 1);
+			remove(id);
 			externalCommitPending = true;
 		},
 	};
@@ -106,18 +113,24 @@ describe("credential pool visibility across processes", () => {
 		expect(await get(storage)).toBe("access-1");
 	});
 
-	it("makes a poll that arrives during another poll's reload wait for that reload", async () => {
-		const { storage, commitExternally } = await setup([1]);
-		commitExternally(oauthRow(2));
-		// Hold the first poll's reload until the second poll had every chance to finish.
+	it.each(["explicit reload", "poll"] as const)("makes a poll wait for an in-flight %s", async firstRead => {
+		const { storage, store, commitExternally } = await setup([1]);
+		const events: Array<string | undefined> = [];
+		storage.credentials.onGeneration((_generation, externalProvider) => events.push(externalProvider));
+		commitExternally({ ...oauthRow(1), id: 2 });
+		commitExternally(oauthRow(3));
+		// Hold the first read at duplicate pruning, after it consumes the peer commit.
+		const started = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<void>();
-		const reload = storage.credentials.reload.bind(storage.credentials);
-		spyOn(storage.credentials, "reload").mockImplementation(async () => {
+		const deleteCredential = store.deleteAuthCredential.bind(store);
+		spyOn(store, "deleteAuthCredential").mockImplementation(async (id, cause) => {
+			started.resolve();
 			await gate.promise;
-			await reload();
+			return deleteCredential(id, cause);
 		});
 
-		const first = storage.credentials.poll();
+		const first = firstRead === "explicit reload" ? storage.credentials.reload() : storage.credentials.poll();
+		await started.promise;
 		const second = storage.credentials.poll().then(() => storage.credentials.list(provider).length);
 		// setImmediate runs once every queued microtask ran: a second poll that does not wait has settled by then.
 		const drained = Promise.withResolvers<void>();
@@ -125,8 +138,9 @@ describe("credential pool visibility across processes", () => {
 		await drained.promise;
 		gate.resolve();
 
-		expect(await first).toBe(true);
+		await first;
 		expect(await second).toBe(2);
+		expect(events).toEqual([provider]);
 	});
 
 	it("does not reload when no other process committed", async () => {
@@ -155,5 +169,95 @@ describe("credential pool visibility across processes", () => {
 		removeExternally(1); // The pool shifts, but account 2's block must not shift to account 3.
 		expect((await storage.limits.markReached(provider, undefined, limited)).switched).toBe(true);
 		expect(await storage.keys.get(provider)).toBe("access-3");
+	});
+});
+
+describe("explicit reload generation events", () => {
+	const fixture = diskAuthFixture();
+	const provider = "anthropic";
+
+	it("reports exactly the changed provider for a peer login and logout, without repeating on poll", async () => {
+		const { credentials } = fixture.auth;
+		await credentials.set("openai", oauthCredential("unchanged", { accountId: "unchanged" }));
+		await credentials.reload();
+
+		const events: Array<string | undefined> = [];
+		credentials.onGeneration((_generation, externalProvider) => events.push(externalProvider));
+		const peer = new AuthStorage(await SqliteAuthCredentialStore.open(fixture.dbPath));
+		try {
+			const credential = oauthCredential("peer", { accountId: "peer" });
+			await peer.credentials.set(provider, credential);
+			await credentials.reload();
+			expect(credentials.getOAuth(provider)?.accountId).toBe("peer");
+			expect(events).toEqual([provider]);
+			expect(await credentials.poll()).toBe(false);
+
+			await peer.credentials.remove(provider);
+			await credentials.reload();
+			expect(credentials.has(provider)).toBe(false);
+			expect(credentials.has("openai")).toBe(true);
+			expect(await credentials.poll()).toBe(false);
+			expect(events).toEqual([provider, provider]);
+		} finally {
+			peer.close();
+		}
+	});
+
+	it("keeps local OAuth login, rotation, and logout notifications unqualified", async () => {
+		const { credentials } = fixture.auth;
+		await credentials.reload();
+		const events: Array<string | undefined> = [];
+		credentials.onGeneration((_generation, externalProvider) => events.push(externalProvider));
+
+		for (const version of ["initial", "rotated"]) {
+			await credentials.upsert(provider, oauthCredential(version, { accountId: "local" }));
+			await credentials.reload();
+		}
+		await credentials.remove(provider);
+		await credentials.reload();
+
+		expect(await credentials.poll()).toBe(false);
+		expect(events).toEqual([undefined, undefined, undefined]);
+	});
+
+	it("notifies about a peer block without attributing a simultaneous pause filter to the peer", async () => {
+		const { credentials } = fixture.auth;
+		const paused = "yolo-auto";
+		const shutdown = Date.parse("2026-12-18T00:00:00Z");
+		const peer = await SqliteAuthCredentialStore.open(fixture.dbPath);
+		try {
+			setSystemTime(shutdown - 1);
+			await credentials.set(paused, { type: "api_key", key: "test-key" });
+			const [account] = await credentials.upsert(provider, oauthCredential("blocked"));
+			await credentials.reload();
+			expect(credentials.has(paused)).toBe(true);
+
+			const events: Array<string | undefined> = [];
+			credentials.onGeneration((_generation, externalProvider) => events.push(externalProvider));
+			peer.upsertCredentialBlock({
+				credentialId: account.id,
+				providerKey: `${provider}:oauth`,
+				blockScope: "",
+				blockedUntilMs: shutdown + 60_000,
+			});
+
+			await credentials.reload();
+			expect(events).toEqual([undefined]); // A block-only peer commit still notifies snapshot subscribers.
+
+			setSystemTime(shutdown);
+			peer.upsertCredentialBlock({
+				credentialId: account.id,
+				providerKey: `${provider}:oauth`,
+				blockScope: "",
+				blockedUntilMs: shutdown + 120_000,
+			});
+			await credentials.reload();
+			expect(credentials.has(paused)).toBe(false);
+			expect(events).toEqual([undefined, undefined]);
+			expect(await credentials.poll()).toBe(false);
+		} finally {
+			setSystemTime();
+			peer.close();
+		}
 	});
 });

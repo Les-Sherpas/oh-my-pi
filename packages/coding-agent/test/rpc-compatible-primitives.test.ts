@@ -1,6 +1,11 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { mkdir } from "node:fs/promises";
 import * as path from "node:path";
+import { Effort, type Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { AUTH_EXPORT_VERSION, type AuthExport } from "@oh-my-pi/pi-coding-agent/commands/auth";
+import { rebuildScopedModels } from "@oh-my-pi/pi-coding-agent/main";
 import {
 	pageRpcEntries,
 	RpcEntriesPageError,
@@ -8,13 +13,14 @@ import {
 	selectRpcEntries,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
 import { encodeRpcFrame, MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
-import { RpcWordPredictor } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { queryRpcModelPicker, RpcWordPredictor } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { RpcModelPicker } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import type { TextPrediction } from "@oh-my-pi/pi-coding-agent/predict/client";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
-import { userMessage } from "./helpers/agent-session-8";
+import { sonnet, userMessage, useSessionHarness } from "./helpers/agent-session-8";
 
 const chain = (count: number): SessionEntry[] =>
 	Array.from({ length: count }, (_, index) => ({
@@ -217,6 +223,47 @@ describe("RPC durable history (persisted SessionManager)", () => {
 	});
 });
 
+describe("RPC model picker scope", () => {
+	const harness = useSessionHarness();
+
+	test("reconciles an unchanged model ID's effort ladder and preserves a collapsed explicit scope", async () => {
+		const initial: Model = {
+			...sonnet(),
+			thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
+		};
+		const replacement: Model = { ...initial, thinking: { mode: "effort", efforts: [Effort.Low] } };
+		const other = getBundledModel("anthropic", "claude-opus-4-5");
+		if (!other) throw new Error("Missing fallback fixture model");
+		const fallback = [other, { ...other, id: "another-unscoped-model" }];
+		let catalog = [initial, ...fallback];
+		let nextCatalog: Model[] | undefined;
+		spyOn(harness.modelRegistry, "getAvailable").mockImplementation(() => catalog);
+		spyOn(harness.modelRegistry, "refreshIfStale").mockImplementation(async () => {
+			if (!nextCatalog) return false;
+			catalog = nextCatalog;
+			nextCatalog = undefined;
+			return true;
+		});
+		const { session, settings } = harness.create({ model: initial, config: { scopedModels: [{ model: initial }] } });
+		const parsed = parseArgs(["--models", `anthropic/${initial.id}`]);
+		session.setScopedModelsRefresher(async () => {
+			await rebuildScopedModels(session, parsed, session.modelRegistry, settings);
+		});
+		const unscoped = harness.create({ model: initial }).session;
+		const picker = new RpcModelPicker(session);
+		const pick = () => queryRpcModelPicker(session, picker, "", 100);
+
+		expect((await pick()).rows).toMatchObject([{ id: initial.id, thinking: ["auto", "off", "low", "high"] }]);
+		nextCatalog = [replacement, ...fallback];
+		expect((await pick()).rows).toMatchObject([{ id: initial.id, thinking: ["auto", "off", "low"] }]);
+		nextCatalog = fallback;
+		expect(await pick()).toEqual({ rows: [], recent: 0, total: 0 });
+		expect(await session.cycleModel()).toBeUndefined();
+		const available = await queryRpcModelPicker(unscoped, new RpcModelPicker(unscoped), "", 100);
+		expect(available.rows.map(row => row.id).sort()).toEqual(fallback.map(model => model.id).sort());
+	});
+});
+
 type RpcFrame = Record<string, unknown>;
 
 /**
@@ -237,9 +284,17 @@ interface RpcServer {
  * @param sessionArgs CLI flags choosing the session; defaults to no persisted session.
  * @returns The server handle.
  */
-async function startRpcServer(sessionArgs: string[] = ["--no-session"], preload?: string): Promise<RpcServer> {
+async function startRpcServer(
+	sessionArgs: string[] = ["--no-session"],
+	discovery?: { preload: string; models: string },
+): Promise<RpcServer> {
 	const temp = await TempDir.create("rpc-compatible-primitives-");
 	const cliPath = path.join(import.meta.dir, "..", "src", "cli.ts");
+	if (discovery) {
+		await mkdir(temp.join("agent"));
+		await Bun.write(temp.join("agent", "models.yml"), discovery.models);
+	}
+	const preloadArgs = discovery ? ["--preload", discovery.preload] : [];
 	const context = {
 		cwd: temp.path(),
 		env: {
@@ -251,14 +306,14 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"], preload?
 			XDG_CACHE_HOME: temp.join("cache"),
 			CI: "true",
 			PI_NO_TITLE: "1",
-			// Test runtime: keeps the child off the OS keychain.
-			PI_TEST_RUNTIME: "1",
+			// NODE_ENV isolates the credential vault without disabling registry discovery in CLI entrypoints.
+			...(discovery ? { NODE_ENV: "test" } : { PI_TEST_RUNTIME: "1" }),
 		},
 	};
 	const child = Bun.spawn(
 		[
 			process.execPath,
-			...(preload ? ["--preload", preload] : []),
+			...preloadArgs,
 			cliPath,
 			"--mode",
 			"rpc",
@@ -290,7 +345,7 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"], preload?
 			}
 		},
 		importCredentials: async data => {
-			const writer = Bun.spawn([process.execPath, cliPath, "auth", "import", "-"], {
+			const writer = Bun.spawn([process.execPath, ...preloadArgs, cliPath, "auth", "import", "-"], {
 				...context,
 				stdin: new Blob([JSON.stringify(data)]),
 				stdout: "ignore",
@@ -309,23 +364,47 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"], preload?
 
 test("RPC picks and switches model and effort after another process stores a login", async () => {
 	const provider = "openrouter";
-	const modelId = "anthropic/claude-sonnet-4.5";
+	const modelId = "fixture/rpc-login-only";
+	let chatCatalogRequested = false;
+	using catalog = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			if (request.headers.get("authorization") !== "Bearer fixture-key") return new Response(null, { status: 401 });
+			const url = new URL(request.url);
+			if (url.pathname !== "/api/v1/models" || url.search) return Response.json({ data: [] });
+			chatCatalogRequested = true;
+			return Response.json({
+				data: [
+					{
+						id: modelId,
+						name: "RPC login fixture",
+						context_length: 200_000,
+						supported_parameters: ["tools", "reasoning"],
+						reasoning: { supported_efforts: ["low", "high"] },
+					},
+				],
+			});
+		},
+	});
+	const baseUrl = new URL("/api/v1", catalog.url).href;
 	await using temp = await TempDir.create("rpc-provider-catalog-");
 	const preload = temp.join("fetch.mjs");
 	await Bun.write(
 		preload,
-		`globalThis.fetch = async (input, init) => {
-			const url = new URL(String(input));
-			if (url.hostname !== "openrouter.ai") return new Response(null, { status: 404 });
-			const headers = new Headers(init?.headers);
-			if (headers.get("authorization") !== "Bearer fixture-key") return new Response(null, { status: 401 });
-			return Response.json({ data: url.pathname === "/api/v1/models" ? [{
-				id: ${JSON.stringify(modelId)}, name: "Fixture Sonnet", context_length: 200000,
-				supported_parameters: ["tools", "reasoning", "include_reasoning"]
-			}] : [] });
+		`const fetchLoopback = globalThis.fetch;
+		globalThis.fetch = (input, init) => {
+			const url = new URL(input instanceof Request ? input.url : String(input));
+			if (url.origin !== ${JSON.stringify(catalog.url.origin)}) {
+				return Promise.reject(new Error("RPC fixture blocked non-loopback fetch"));
+			}
+			return fetchLoopback(input, { ...init, redirect: "error" });
 		};`,
 	);
-	const server = await startRpcServer(["--no-session", "--offline", "--api-key", "fixture-initial-key"], preload);
+	const server = await startRpcServer(["--no-session", "--offline", "--api-key", "fixture-initial-key"], {
+		preload,
+		models: `providers:\n  openrouter:\n    baseUrl: ${baseUrl}\n`,
+	});
 	try {
 		const request = (frame: object) => {
 			server.send(frame);
@@ -344,14 +423,16 @@ test("RPC picks and switches model and effort after another process stores a log
 					expect.objectContaining({
 						provider,
 						id: modelId,
-						thinking: ["auto", "off", "minimal", "low", "medium", "high"],
+						name: "RPC login fixture",
+						thinking: ["auto", "off", "low", "high"],
 					}),
 				],
 			},
 		});
+		expect(chatCatalogRequested).toBe(true);
 		expect(await request({ type: "set_model", provider, modelId, thinkingLevel: "high" })).toMatchObject({
 			success: true,
-			data: { provider, id: modelId },
+			data: { provider, id: modelId, baseUrl },
 		});
 		expect(await request({ type: "get_state" })).toMatchObject({
 			success: true,

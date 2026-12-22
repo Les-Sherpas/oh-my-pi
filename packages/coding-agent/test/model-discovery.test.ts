@@ -447,22 +447,58 @@ describe("ModelRegistry runtime discovery", () => {
 		await registry.refreshIfStale("gw");
 		expect(registry.find("gw", "first-model")).toBeUndefined();
 		expect(registry.find("gw", "second-model")).toBeUndefined();
-
-		rejectSecond = false;
-		await registry.refreshIfStale("gw");
-		expect(registry.find("gw", "second-model")).toBeDefined();
 		const retained = registry.find("unrelated", "keep-model");
 		expect(retained && (await registry.resolveModelHeaders(retained))?.["X-Fixture-Live-Route"]).toBe("route-a");
 
+		await registry.retryUnavailableDiscovery();
+		await registry.refresh("offline");
+		expect(registry.find("gw", "first-model")).toBeUndefined();
+
+		rejectSecond = false;
+		await registry.refreshDiscoverableProviders(["gw"]);
+		expect(registry.find("gw", "second-model")).toBeDefined();
+
 		await writer.credentials.remove("gw");
 		await registry.refreshIfStale("gw");
+		await registry.refresh("offline");
 		expect(registry.find("gw", "second-model")).toBeUndefined();
 		expect(fetch.to(`${unrelatedUrl}/v1/models`)).toHaveLength(1);
 		expect(auth(fetch.to(`${GW}/v1/models`))).toEqual([
 			"Bearer fixture-first",
 			"Bearer fixture-second",
 			"Bearer fixture-second",
+			"Bearer fixture-second",
 		]);
+	});
+
+	test("applies a peer's changed model endpoint before sending its newly stored credential", async () => {
+		authStorage.close();
+		const credentialsPath = path.join(tempDir, "credentials.db");
+		const writer = (externalWriter = await AuthStorage.create(credentialsPath));
+		await writer.credentials.set("gw", { type: "api_key", key: "old-endpoint-key" });
+		authStorage = await AuthStorage.create(credentialsPath);
+		await authStorage.credentials.reload();
+		const newUrl = "http://127.0.0.1:9989";
+		const config = (baseUrl: string) => ({
+			gw: { baseUrl, api: "openai-completions", discovery: { type: "openai-models-list" } },
+		});
+		writeRawModelsJson(config(GW));
+		const fetch = routes({
+			[`${GW}/v1/models`]: { data: [{ id: "old-roster" }] },
+			[`${newUrl}/v1/models`]: { data: [{ id: "new-roster" }] },
+		});
+		const registry = newRegistry(fetch);
+		await registry.refreshDiscoverableProviders(["gw"], "online");
+		expect(registry.find("gw", "old-roster")).toBeDefined();
+
+		rewriteModelsJson(config(newUrl));
+		await writer.credentials.set("gw", { type: "api_key", key: "new-endpoint-key" });
+		await registry.refreshIfStale("gw");
+
+		expect(registry.find("gw", "old-roster")).toBeUndefined();
+		expect(registry.find("gw", "new-roster")).toBeDefined();
+		expect(auth(fetch.to(`${GW}/v1/models`))).toEqual(["Bearer old-endpoint-key"]);
+		expect(auth(fetch.to(`${newUrl}/v1/models`))).toEqual(["Bearer new-endpoint-key"]);
 	});
 
 	test("a later refresh reads the login process's native credential-scoped catalog after an outage", async () => {
@@ -482,6 +518,10 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find(providerId, "fixture/account-only")).toBeUndefined();
 		const failedCalls = fetch.to(chatUrl).length;
 		expect(failedCalls).toBeGreaterThan(0);
+		await registry.refreshIfStale(providerId);
+		await registry.refreshIfStale(providerId);
+		expect(registry.find(providerId, "fixture/account-only")).toBeUndefined();
+		expect(fetch.to(chatUrl)).toHaveLength(failedCalls);
 
 		const publisher = new ModelRegistry(writer, modelsJsonPath, {
 			fetch: routes({
@@ -495,6 +535,21 @@ describe("ModelRegistry runtime discovery", () => {
 		await registry.refreshIfStale(providerId);
 		expect(registry.find(providerId, "fixture/account-only")?.name).toBe("Account Model");
 		expect(fetch.to(chatUrl)).toHaveLength(failedCalls);
+
+		// If auth and its catalog are both published before the first read,
+		// use the authoritative current namespace on that first read, even
+		// when this process has no route to the provider.
+		const coldStorage = await AuthStorage.create(credentialsPath);
+		try {
+			const coldRegistry = new ModelRegistry(coldStorage, modelsJsonPath, { fetch });
+			await writer.credentials.set(providerId, { type: "api_key", key: "fixture-openrouter-b" });
+			await publisher.refreshDiscoverableProviders([providerId], "online");
+			await coldRegistry.refreshIfStale(providerId);
+			expect(coldRegistry.find(providerId, "fixture/account-only")?.name).toBe("Account Model");
+			expect(fetch.to(chatUrl)).toHaveLength(failedCalls);
+		} finally {
+			coldStorage.close();
+		}
 	});
 
 	test("a discovery started before a credential change cannot land after reconciliation", async () => {

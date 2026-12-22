@@ -4,7 +4,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
 import type { BlockStoreHealth } from "./blocks";
 import type { AccountPolicies } from "./policy";
-import type { CredentialSources } from "./sources";
+import { type CredentialSources, isLentId } from "./sources";
 import type { AuthCredentialStore } from "./store";
 import { REMOTE_REFRESH_SENTINEL } from "./types";
 import type {
@@ -80,9 +80,22 @@ export function authCredentialEquals(left: AuthCredential, right: AuthCredential
 	);
 }
 
-function storedCredentialArraysEqual(left: StoredCredential[], right: StoredCredential[]): boolean {
-	if (left.length !== right.length) return false;
-	for (let index = 0; index < left.length; index += 1) {
+/** The sourced store appends lent rows after the durable rows. */
+function persistedCredentialCount(entries: StoredCredential[]): number {
+	let count = entries.length;
+	while (count > 0 && isLentId(entries[count - 1].id)) count--;
+	return count;
+}
+
+function storedCredentialArraysEqual(
+	left: StoredCredential[],
+	right: StoredCredential[],
+	persistedOnly = false,
+): boolean {
+	const leftLength = persistedOnly ? persistedCredentialCount(left) : left.length;
+	const rightLength = persistedOnly ? persistedCredentialCount(right) : right.length;
+	if (leftLength !== rightLength) return false;
+	for (let index = 0; index < leftLength; index += 1) {
 		const leftEntry = left[index];
 		const rightEntry = right[index];
 		if (!leftEntry || !rightEntry) return false;
@@ -125,8 +138,8 @@ export class CredentialPool implements CredentialsApi {
 	#generation = 1;
 	#generationListeners: Set<(generation: number, externalProvider?: string) => void> = new Set();
 	#closed = false;
-	/** The reload a {@link CredentialPool.poll} started for an external commit, joined by concurrent polls. */
-	#externalReload: Promise<boolean> | undefined;
+	/** The current snapshot read; resolves to whether it observed a peer commit. */
+	#snapshotReload: Promise<boolean> | undefined;
 
 	#store: AuthCredentialStore;
 	#options: CredentialPoolOptions;
@@ -182,32 +195,26 @@ export class CredentialPool implements CredentialsApi {
 	 * Reload state after another process commits to the backing store, then
 	 * notify snapshot consumers even when only credential blocks changed.
 	 *
-	 * The store reports a commit once, to the first poll that asks. A poll made
-	 * while that poll is still reloading waits for its reload (and then polls
-	 * again) instead of returning `false` over a half-reloaded pool.
+	 * The store reports each commit only once. Wait for any snapshot read that
+	 * may already have observed it, then check for commits made during that read.
 	 */
 	async poll(): Promise<boolean> {
-		const inFlight = this.#externalReload;
+		const inFlight = this.#snapshotReload;
 		if (inFlight) {
 			const reloaded = await inFlight;
 			return (await this.poll()) || reloaded;
 		}
-		const pollExternalChanges = this.#store.pollExternalChanges?.bind(this.#store);
-		if (!pollExternalChanges?.()) return false;
-		const reload = this.#reloadExternalCommit();
-		this.#externalReload = reload;
-		try {
-			return await reload;
-		} finally {
-			if (this.#externalReload === reload) this.#externalReload = undefined;
-		}
+		if (!this.#store.pollExternalChanges?.()) return false;
+		return this.#startReload(true);
 	}
 
-	async #reloadExternalCommit(): Promise<boolean> {
-		const previousGeneration = this.#generation;
-		await this.reload(true);
-		if (this.#generation === previousGeneration) this.bump("external-store");
-		return true;
+	#startReload(external: boolean): Promise<boolean> {
+		this.#snapshotReload = Promise.resolve()
+			.then(() => this.#reloadSnapshot(external))
+			.finally(() => {
+				this.#snapshotReload = undefined;
+			});
+		return this.#snapshotReload;
 	}
 
 	/**
@@ -309,11 +316,19 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	/**
-	 * Reload credentials from storage.
+	 * Reload credentials from storage, reporting peer writes even if a poll has
+	 * not discovered them yet.
 	 */
-	async reload(external = false): Promise<void> {
+	async reload(): Promise<void> {
+		while (this.#snapshotReload) await this.#snapshotReload;
+		await this.#startReload(false);
+	}
+
+	async #reloadSnapshot(external: boolean): Promise<boolean> {
+		const previousGeneration = this.#generation;
 		let records: StoredAuthCredential[];
 		try {
+			external ||= this.#store.pollExternalChanges?.() === true;
 			records = this.#store.listAuthCredentials();
 		} catch (err) {
 			// Latch + surface repair guidance on corruption, but still fail the
@@ -350,6 +365,9 @@ export class CredentialPool implements CredentialsApi {
 		for (const provider of removedProviders) {
 			this.replace(provider, [], false, external);
 		}
+		// Blocks can change the store revision without changing any provider's rows.
+		if (external && this.#generation === previousGeneration) this.bump("external-store", false);
+		return external;
 	}
 
 	/**
@@ -373,12 +391,15 @@ export class CredentialPool implements CredentialsApi {
 	 * @param stored - Array of stored credentials to cache
 	 */
 	replace(provider: string, stored: StoredCredential[], localMutation = true, external = false): void {
+		// Compare durable rows before updating the snapshot: a pause or lent login
+		// can change the visible cache without any persisted change to this provider.
+		const externalChange = external && !storedCredentialArraysEqual(this.#loaded.get(provider) ?? [], stored, true);
 		if (stored.length === 0) {
 			this.#loaded.delete(provider);
 		} else {
 			this.#loaded.set(provider, stored);
 		}
-		this.#cache(provider, stored, localMutation, external);
+		this.#cache(provider, stored, localMutation, externalChange);
 	}
 
 	/**

@@ -1350,6 +1350,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#powerAssertion: PowerAssertionHandle | undefined;
 	#scopedModelsRefresher: (() => Promise<void>) | undefined;
+	#hasModelScope: boolean;
 	readonly scopedModelsFromSettings: boolean;
 
 	readonly configWarnings: string[] = [];
@@ -2765,6 +2766,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
+		this.#hasModelScope = (config.scopedModels?.length ?? 0) > 0;
 		this.scopedModelsFromSettings = config.scopedModelsFromSettings ?? false;
 		this.tokenRate = new TokenRateMeter(text => this.agent.tokenizer.countTokens(text));
 		this.#reseedTokenRate();
@@ -10476,8 +10478,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.scopedModels;
 	}
 
-	/** Replace the Ctrl+P/`/models` cycle scope (post-discovery rebuild; see {@link ModelControls.setScopedModels}). */
-	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>): void {
+	/** Whether the session has an explicit scope, even if no models currently match it. */
+	get hasModelScope(): boolean {
+		return this.#hasModelScope;
+	}
+
+	/** Replace the cycle scope after resolving it against the current catalog. */
+	setScopedModels(
+		scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>,
+		configured = scopedModels.length > 0,
+	): void {
+		this.#hasModelScope = configured;
 		this.#models.setScopedModels(scopedModels);
 	}
 
@@ -15916,6 +15927,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Cycles the scoped model set, or all available models when no scope exists. */
 	cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
+		if (this.#hasModelScope && this.scopedModels.length === 0) return Promise.resolve(undefined);
 		return this.#models.cycleModel(direction);
 	}
 

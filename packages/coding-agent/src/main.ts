@@ -1240,21 +1240,20 @@ export function toSessionScopedModels(
 /** Minimal session surface the post-discovery scope rebuild mutates. */
 export interface ScopedModelSink {
 	readonly isDisposed: boolean;
+	readonly hasModelScope: boolean;
 	readonly scopedModels: ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }>;
-	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>): void;
+	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>, configured: boolean): void;
 }
 
-/** Pushes `mapped` into the session unless it holds the same model set (order-independent). */
+/** Compare in cycle order, including metadata and effort, not just the routed model IDs. */
 function updateScopedModels(
 	session: ScopedModelSink,
 	mapped: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>,
+	configured: boolean,
 ): boolean {
-	const current = session.scopedModels;
-	const same =
-		current.length === mapped.length &&
-		current.every(entry => mapped.some(other => routedModelsAreEqual(entry.model, other.model)));
-	if (!same) session.setScopedModels(mapped);
-	return !same;
+	if (session.hasModelScope === configured && Bun.deepEquals(session.scopedModels, mapped)) return false;
+	session.setScopedModels(mapped, configured);
+	return true;
 }
 
 /**
@@ -1273,8 +1272,8 @@ export async function rebuildScopedModelsAfterDiscovery(
 }
 
 /**
- * Re-resolve the `--models`/`enabledModels` scope against the registry as it is now and push a changed,
- * non-empty set into the session. Returns the new scope, or `undefined` when the session keeps its own.
+ * Re-resolve the `--models`/`enabledModels` scope against the registry as it is now, including when
+ * nothing matches. Returns the new scope, or `undefined` when the session keeps its own.
  * Extension providers register inside `createSession`, so the CLI calls this right after it (#6694).
  */
 export async function rebuildScopedModels(
@@ -1288,7 +1287,7 @@ export async function rebuildScopedModels(
 	const rebuilt = await resolveScope(patterns, modelRegistry, activeSettings);
 	if (session.isDisposed) return undefined;
 	const mapped = toSessionScopedModels(rebuilt, activeSettings);
-	return mapped.length > 0 && updateScopedModels(session, mapped) ? rebuilt : undefined;
+	return updateScopedModels(session, mapped, true) ? rebuilt : undefined;
 }
 
 const cfgScopedModelInputs = combine({
@@ -1317,7 +1316,7 @@ export function watchScopedModelSettings(
 		if (session.isDisposed) return;
 		const patterns = parsed.models ?? cfgEnabledModels.get(activeSettings);
 		const rebuilt = patterns.length === 0 ? [] : await resolveScope(patterns, modelRegistry, activeSettings);
-		updateScopedModels(session, toSessionScopedModels(rebuilt, activeSettings));
+		updateScopedModels(session, toSessionScopedModels(rebuilt, activeSettings), patterns.length > 0);
 	});
 	session.addDisposer(stop);
 }

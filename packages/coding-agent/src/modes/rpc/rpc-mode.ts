@@ -109,7 +109,7 @@ import { startMcpReauth, testMcpServers } from "./rpc-mcp";
 import { RpcComposerPredictions } from "./rpc-composer-prediction";
 import { RpcGoalController } from "./rpc-goal";
 import { RpcPlanController } from "./rpc-plan";
-import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
+import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker, type RpcModelPickerResult } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
 import { RpcOutputWriter, streamDeltaOf } from "./rpc-output";
@@ -1089,12 +1089,29 @@ export async function openRpcSession(
 	};
 }
 
+type RpcModelRefreshSession = Pick<AgentSession, "refreshScopedModels"> & {
+	modelRegistry: Pick<AgentSession["modelRegistry"], "refreshIfStale">;
+};
 type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels" | "modelRegistry" | "refreshScopedModels">;
 
-async function refreshRpcModelScope(session: RpcModelLookupSession, provider?: string): Promise<boolean> {
+async function refreshRpcModelScope(session: RpcModelRefreshSession, provider?: string): Promise<boolean> {
 	const changed = await session.modelRegistry.refreshIfStale(provider);
 	if (changed) await session.refreshScopedModels();
 	return changed;
+}
+
+/** Query the native picker after reconciling its catalog and configured scope. */
+export async function queryRpcModelPicker(
+	session: RpcModelRefreshSession & Pick<AgentSession, "hasModelScope" | "scopedModels">,
+	picker: Pick<RpcModelPicker, "query">,
+	query: string,
+	limit: number,
+): Promise<RpcModelPickerResult> {
+	await refreshRpcModelScope(session);
+	if (!query.startsWith("@") && session.hasModelScope && session.scopedModels.length === 0) {
+		return { rows: [], recent: 0, total: 0 };
+	}
+	return picker.query(query, limit);
 }
 
 /**
@@ -3070,8 +3087,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!Number.isInteger(limit) || limit < 1) {
 					return error(id, "get_model_picker", "`limit` must be a positive integer.");
 				}
-				await refreshRpcModelScope(session);
-				return success(id, "get_model_picker", modelPicker.query(command.query ?? "", limit));
+				return success(
+					id,
+					"get_model_picker",
+					await queryRpcModelPicker(session, modelPicker, command.query ?? "", limit),
+				);
 			}
 
 			// =================================================================
