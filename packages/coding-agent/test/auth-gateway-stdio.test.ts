@@ -5,6 +5,7 @@ import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { selectorCandidates, stdioModelResolver } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { sse, textEvents, toolEvents } from "../../ai/test/fixtures/openai-responses-server";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 
@@ -108,7 +109,16 @@ describe.skipIf(process.platform === "win32")("auth-gateway stdio process", () =
 				if (req.method === "GET") return Response.json({ data: [] });
 				const body = await req.json();
 				if (!isRecord(body)) return new Response(null, { status: 400 });
-				if (Array.isArray(body.tools)) seen.push({ token: req.headers.get("authorization"), body });
+				const native = new URL(req.url).pathname === "/v1/responses";
+				if (native || Array.isArray(body.tools)) seen.push({ token: req.headers.get("authorization"), body });
+				if (native) {
+					if ("tool_choice" in body) return new Response("Unsupported tool_choice", { status: 400 });
+					return sse(
+						Array.isArray(body.tools) && body.tools.length > 0
+							? toolEvents("ticket_state", args, "resp_tool", "call_1")
+							: textEvents("No tools offered", "resp_text"),
+					);
+				}
 				if (body.model === "unavailable") {
 					return Response.json({ error: { message: "Synthetic provider unavailable" } }, { status: 403 });
 				}
@@ -151,6 +161,11 @@ describe.skipIf(process.platform === "win32")("auth-gateway stdio process", () =
 				providers: {
 					chosen: provider("sk-synthetic-chosen", ...configuredModels),
 					alternative: provider("sk-synthetic-alternative", model("fallback")),
+					native: {
+						...provider("sk-synthetic-native", model("auto-only")),
+						api: "openai-responses",
+						compat: { supportsStrictMode: true, supportsToolChoice: false },
+					},
 				},
 			}),
 		);
@@ -172,6 +187,7 @@ describe.skipIf(process.platform === "win32")("auth-gateway stdio process", () =
 			"chosen/chosen-mod",
 			"chosen/no-tools",
 		];
+		const nativeModel = "native/auto-only";
 		const requests = selectors.map((model, id) =>
 			JSON.stringify({
 				id,
@@ -179,6 +195,28 @@ describe.skipIf(process.platform === "win32")("auth-gateway stdio process", () =
 				body: { model, input: "Synthetic ticket", tools, tool_choice: "auto", max_output_tokens: 4096 },
 			}),
 		);
+		for (const [id, tool_choice, offered] of [
+			["native-auto", "auto", tools],
+			["native-default", undefined, tools],
+			["native-required", "required", tools],
+			["native-named", { type: "function", name: "ticket_state" }, tools],
+			["native-none", "none", tools],
+			["native-empty", "none", []],
+		] as const) {
+			requests.push(
+				JSON.stringify({
+					id,
+					path: "/v1/responses",
+					body: {
+						model: nativeModel,
+						input: "Synthetic ticket",
+						tools: offered,
+						tool_choice,
+						max_output_tokens: 4096,
+					},
+				}),
+			);
+		}
 		const proc = Bun.spawn([process.execPath, cliEntry, "auth-gateway", "stdio", "--exact-model"], {
 			cwd: dir.path(),
 			env: {
@@ -218,7 +256,39 @@ describe.skipIf(process.platform === "win32")("auth-gateway stdio process", () =
 			status: 400,
 			body: { error: { message: 'Model "chosen/no-tools" does not support tool calls' } },
 		});
+		for (const id of ["native-auto", "native-default"]) {
+			expect(byId.get(id)).toMatchObject({
+				status: 200,
+				body: {
+					model: nativeModel,
+					status: "completed",
+					output: [{ type: "function_call", name: "ticket_state", arguments: args }],
+				},
+			});
+		}
+		for (const id of ["native-required", "native-named", "native-none"]) {
+			expect(byId.get(id)).toMatchObject({
+				status: 400,
+				body: { error: { message: `Model "${nativeModel}" does not support tool calls` } },
+			});
+		}
+		expect(byId.get("native-empty")).toMatchObject({
+			status: 200,
+			body: { model: nativeModel, status: "completed", output: [{ type: "message" }] },
+		});
+		const nativeRequests = seen.filter(request => request.body.model === "auto-only");
+		const nativeToolRequests = nativeRequests.filter(
+			request => Array.isArray(request.body.tools) && request.body.tools.length > 0,
+		);
+		expect(nativeToolRequests).toHaveLength(2);
+		for (const request of nativeToolRequests) {
+			expect(request).toMatchObject({ token: "Bearer sk-synthetic-native", body: { tools } });
+		}
+		for (const { body } of nativeRequests) expect(body).not.toHaveProperty("tool_choice");
 		expect(seen.map(request => request.body.model).sort()).toEqual([
+			"auto-only",
+			"auto-only",
+			"auto-only",
 			"chosen-model",
 			"chosen-model:low",
 			"unavailable",
