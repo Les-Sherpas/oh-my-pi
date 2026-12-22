@@ -643,22 +643,15 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(new Headers(headers).get("x-fixture-route")).toBe("extension");
 		expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
 
-		// A second view can restore the cacheable extension row under this key,
-		// but not the row whose live headers cannot be persisted.
+		// No identity is available for this extension hook's authenticated
+		// roster, so another process cannot reuse any of its rows.
 		const second = newRegistry(offline);
 		second.registerProvider(providerId, registration);
 		await second.refreshRuntimeProviders("offline");
-		expect(providerIds(second, providerId)).toEqual(["extension-persisted", "native-published"]);
-
-		const publisher = newRegistry(offline);
-		publisher.registerProvider(providerId, {
-			...registration,
-			fetchDynamicModels: async () => [{ ...sharedSpec, id: "extension-published", name: "Extension Published" }],
-		});
-		await publisher.refreshRuntimeProviders("online");
-		db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id LIKE 'kiro:extension-v1:%'");
-		await session.refreshIfStale();
-		expect(providerIds(session, providerId)).toEqual(["extension-published", "native-published"]);
+		expect(providerIds(second, providerId)).toEqual(["native-published"]);
+		expect(db.query("SELECT provider_id FROM model_cache WHERE provider_id LIKE 'kiro:extension%'").all()).toEqual(
+			[],
+		);
 		expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
 
 		await authStorage.credentials.set(providerId, {
@@ -669,6 +662,116 @@ describe("ModelRegistry runtime discovery", () => {
 		await session.refreshIfStale();
 		expect(providerIds(session, providerId)).toEqual([]);
 		expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
+	});
+
+	test("public registered models are reused offline by a second registry", async () => {
+		const id = "public-roster";
+		const config = {
+			baseUrl: "https://public.fixture/v1",
+			api: "openai-completions" as const,
+			fetchDynamicModels: vi.fn(async () => [
+				{
+					id: "public-model",
+					name: "Public Model",
+					input: ["text"] as ["text"],
+					cost: ZERO_COST,
+					contextWindow: 4096,
+					maxTokens: 512,
+				},
+			]),
+		};
+		const first = newRegistry(offline);
+		first.registerProvider(id, config, "fixture-owner");
+		await first.refreshProvider(id, "online");
+		const reopened = newRegistry(offline);
+		reopened.registerProvider(id, config, "fixture-owner");
+		await reopened.refreshProvider(id, "offline");
+		expect(providerIds(reopened, id)).toEqual(["public-model"]);
+		expect(config.fetchDynamicModels).toHaveBeenCalledTimes(1);
+	});
+
+	test("a registered account-A roster cannot land after the account-B picker replay", async () => {
+		const id = "account-bound-extension";
+		const startedA = Promise.withResolvers<void>();
+		const releaseA = Promise.withResolvers<void>();
+		const registry = newRegistry(offline);
+		registry.registerProvider(id, {
+			baseUrl: "https://extension.fixture/v1",
+			api: "openai-completions",
+			async fetchDynamicModels(key) {
+				if (key === "fixture-a") {
+					startedA.resolve();
+					await releaseA.promise;
+				}
+				return [
+					{
+						id: `model-${key}`,
+						name: `Model ${key}`,
+						input: ["text"],
+						cost: ZERO_COST,
+						contextWindow: 4096,
+						maxTokens: 512,
+						headers: { "x-fixture-account": key ?? "none" },
+					},
+				];
+			},
+		});
+		const connect = (key: string) => authStorage.credentials.set(id, { type: "api_key", key, source: "login" });
+		await connect("fixture-a");
+		const old = registry.refreshDiscoverableProviders([id], "online");
+		await startedA.promise;
+		try {
+			await connect("fixture-b");
+			await registry.refreshIfStale();
+			expect(providerIds(registry, id)).toEqual([]);
+			await registry.refreshDiscoverableProviders([id], "online");
+			expect(providerIds(registry, id)).toEqual(["model-fixture-b"]);
+		} finally {
+			releaseA.resolve();
+			await old;
+		}
+		await registry.refreshIfStale();
+		expect(providerIds(registry, id)).toEqual(["model-fixture-b"]);
+		const headers = await registry.find(id, "model-fixture-b")?.resolveHeaders?.();
+		expect(new Headers(headers).get("x-fixture-account")).toBe("fixture-b");
+	});
+
+	test("configured discovery under account B does not join account A's pending fetch", async () => {
+		const id = "configured-account";
+		const baseUrl = "https://account.fixture/v1";
+		const startedA = Promise.withResolvers<void>();
+		const releaseA = Promise.withResolvers<void>();
+		writeRawModelsJson({ [id]: provider(baseUrl, "openai-models-list", { auth: "apiKey" }) });
+		const fetch = routes({
+			[`${baseUrl}/models`]: async call => {
+				const auth = call.headers.get("authorization");
+				if (auth === "Bearer fixture-a") {
+					startedA.resolve();
+					await releaseA.promise;
+					return Response.json({ data: [{ id: "account-a-roster" }] });
+				}
+				expect(auth).toBe("Bearer fixture-b");
+				return Response.json({ data: [{ id: "account-b-roster" }] });
+			},
+		});
+		const registry = newRegistry(fetch);
+		const connect = (key: string) => authStorage.credentials.set(id, { type: "api_key", key, source: "login" });
+		await connect("fixture-a");
+		const old = registry.refreshDiscoverableProviders([id], "online");
+		await startedA.promise;
+		try {
+			await connect("fixture-b");
+			// Start this before A finishes and before polling any invalidation.
+			await registry.refreshDiscoverableProviders([id], "online");
+			expect(providerIds(registry, id)).toEqual(["account-b-roster"]);
+		} finally {
+			releaseA.resolve();
+			await old;
+		}
+		await registry.refreshIfStale();
+		expect(providerIds(registry, id)).toEqual(["account-b-roster"]);
+		expect(providerIds(newRegistry(offline), id)).toEqual(["account-b-roster"]);
+		expect(fetch.calls).toHaveLength(2);
 	});
 
 	test("refreshIfStale exposes only published Codex account access and never discovers a newly pooled account", async () => {
