@@ -10,7 +10,6 @@ import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-comple
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
 import { buildModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/reference";
@@ -19,7 +18,6 @@ import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
 	cursorModelManagerOptions,
-	openrouterModelManagerOptions,
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
@@ -206,6 +204,7 @@ describe("ModelRegistry runtime discovery", () => {
 	let modelsJsonPath: string;
 	let cacheDbPath: string;
 	let authStorage: AuthStorage;
+	let externalWriter: AuthStorage | undefined;
 	let savedEnv: [string, string | undefined][];
 
 	beforeEach(async () => {
@@ -226,6 +225,8 @@ describe("ModelRegistry runtime discovery", () => {
 		resetSettingsForTest();
 		for (const [name, value] of savedEnv) setEnv(name, value);
 		authStorage.close();
+		externalWriter?.close();
+		externalWriter = undefined;
 		if (tempDir && fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
 	});
 
@@ -247,11 +248,6 @@ describe("ModelRegistry runtime discovery", () => {
 
 	function cacheModels(cacheProviderId: string, models: Model[], updatedAt = Date.now()) {
 		writeModelCache(cacheProviderId, updatedAt, models, true, "", cacheDbPath);
-	}
-
-	function keylessCache(namespace: string, baseUrl: string, api: Api = "openai-completions"): string {
-		const route = new URL(baseUrl);
-		return `${namespace}:keyless-v1:${Bun.hash(JSON.stringify([route.origin, route.pathname.replace(/\/+$/, ""), api, undefined])).toString(36)}`;
 	}
 
 	function providerIds(registry: ModelRegistry, providerId: string) {
@@ -415,6 +411,129 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("gw", "old-model")).toBeUndefined();
 	});
 
+	test("external login replaces only its roster, rejects stale cache after failure, and retries", async () => {
+		authStorage.close();
+		const credentialsPath = path.join(tempDir, "credentials.db");
+		authStorage = await AuthStorage.create(credentialsPath);
+		const writer = (externalWriter = await AuthStorage.create(credentialsPath));
+		await writer.credentials.set("gw", { type: "api_key", key: "fixture-first" });
+		await authStorage.credentials.poll();
+
+		const unrelatedUrl = "http://127.0.0.1:9989";
+		writeRawModelsJson({
+			gw: { baseUrl: GW, api: "openai-completions", discovery: { type: "openai-models-list" } },
+			unrelated: provider(unrelatedUrl, "openai-models-list", { headers: { "X-Fixture-Live-Route": "route-a" } }),
+		});
+		let rejectSecond = true;
+		const fetch = routes({
+			[`${GW}/v1/models`]: call => {
+				const first = call.headers.get("authorization") === "Bearer fixture-first";
+				if (!first && rejectSecond) return new Response("", { status: 503 });
+				return { data: [{ id: first ? "first-model" : "second-model" }] };
+			},
+			[`${unrelatedUrl}/v1/models`]: { data: [{ id: "keep-model" }] },
+		});
+		const registry = newRegistry(fetch);
+		await registry.refresh("online");
+		expect(registry.find("gw", "first-model")).toBeDefined();
+		const unrelated = registry.find("unrelated", "keep-model");
+		expect(unrelated && (await registry.resolveModelHeaders(unrelated))?.["X-Fixture-Live-Route"]).toBe("route-a");
+
+		await writer.credentials.set("gw", { type: "api_key", key: "fixture-second" });
+		// Inference or another auth consumer can consume the edge before the picker.
+		await authStorage.credentials.poll();
+		await registry.refreshIfStale("unrelated");
+		expect(fetch.to(`${GW}/v1/models`)).toHaveLength(1);
+		await registry.refreshIfStale("gw");
+		expect(registry.find("gw", "first-model")).toBeUndefined();
+		expect(registry.find("gw", "second-model")).toBeUndefined();
+
+		rejectSecond = false;
+		await registry.refreshIfStale("gw");
+		expect(registry.find("gw", "second-model")).toBeDefined();
+		const retained = registry.find("unrelated", "keep-model");
+		expect(retained && (await registry.resolveModelHeaders(retained))?.["X-Fixture-Live-Route"]).toBe("route-a");
+
+		await writer.credentials.remove("gw");
+		await registry.refreshIfStale("gw");
+		expect(registry.find("gw", "second-model")).toBeUndefined();
+		expect(fetch.to(`${unrelatedUrl}/v1/models`)).toHaveLength(1);
+		expect(auth(fetch.to(`${GW}/v1/models`))).toEqual([
+			"Bearer fixture-first",
+			"Bearer fixture-second",
+			"Bearer fixture-second",
+		]);
+	});
+
+	test("a later refresh reads the login process's native credential-scoped catalog after an outage", async () => {
+		authStorage.close();
+		const credentialsPath = path.join(tempDir, "credentials.db");
+		authStorage = await AuthStorage.create(credentialsPath);
+		const writer = (externalWriter = await AuthStorage.create(credentialsPath));
+		const providerId = "openrouter";
+		const chatUrl = "https://openrouter.ai/api/v1/models";
+		const fetch = routes({
+			"https://openrouter.ai/*": () => new Response(null, { status: 503 }),
+		});
+		const registry = newRegistry(fetch);
+		await writer.credentials.set(providerId, { type: "api_key", key: "fixture-openrouter" });
+
+		await registry.refreshIfStale(providerId);
+		expect(registry.find(providerId, "fixture/account-only")).toBeUndefined();
+		const failedCalls = fetch.to(chatUrl).length;
+		expect(failedCalls).toBeGreaterThan(0);
+
+		const publisher = new ModelRegistry(writer, modelsJsonPath, {
+			fetch: routes({
+				[chatUrl]: {
+					data: [{ id: "fixture/account-only", name: "Account Model", supported_parameters: ["tools"] }],
+				},
+				"https://openrouter.ai/*": { data: [] },
+			}),
+		});
+		await publisher.refreshDiscoverableProviders([providerId], "online");
+		await registry.refreshIfStale(providerId);
+		expect(registry.find(providerId, "fixture/account-only")?.name).toBe("Account Model");
+		expect(fetch.to(chatUrl)).toHaveLength(failedCalls);
+	});
+
+	test("a discovery started before a credential change cannot land after reconciliation", async () => {
+		authStorage.close();
+		const credentialsPath = path.join(tempDir, "credentials.db");
+		authStorage = await AuthStorage.create(credentialsPath);
+		const writer = (externalWriter = await AuthStorage.create(credentialsPath));
+		await writer.credentials.set("gw", { type: "api_key", key: "fixture-first" });
+		await authStorage.credentials.poll();
+		writeRawModelsJson({ gw: { baseUrl: GW, api: "openai-completions", discovery: { type: "openai-models-list" } } });
+		const oldStarted = Promise.withResolvers<void>();
+		const releaseOld = Promise.withResolvers<void>();
+		const fetch = routes({
+			[`${GW}/v1/models`]: async call => {
+				if (call.headers.get("authorization") === "Bearer fixture-first") {
+					oldStarted.resolve();
+					await releaseOld.promise;
+					return { data: [{ id: "old-account-model" }] };
+				}
+				return { data: [{ id: "new-account-model" }] };
+			},
+		});
+		const registry = newRegistry(fetch);
+		const oldDiscovery = registry.refreshDiscoverableProviders(new Set(["gw"]), "online");
+		try {
+			await oldStarted.promise;
+			await writer.credentials.set("gw", { type: "api_key", key: "fixture-second" });
+			await authStorage.credentials.poll();
+			const fresh = registry.refreshIfStale("gw");
+			releaseOld.resolve();
+			await fresh;
+			await oldDiscovery;
+			expect(providerIds(registry, "gw")).toEqual(["new-account-model"]);
+		} finally {
+			releaseOld.resolve();
+			await oldDiscovery;
+		}
+	});
+
 	test("refreshIfStale rebuilds only after models config changes on disk", async () => {
 		const gateway = (ids: string[]) => ({
 			gw: { baseUrl: GW, api: "openai-completions", auth: "none", models: ids.map(id => ({ id })) },
@@ -565,8 +684,8 @@ describe("ModelRegistry runtime discovery", () => {
 		}
 	});
 
-	test("refreshIfStale adopts logins and external discovery without replacing unrelated live models", async () => {
-		writeRawModelsJson({ gw: { ...provider(GW, "openai-models-list"), models: [{ id: "pinned-model" }] } });
+	test("refreshIfStale picks up models another process discovered once the catalog is a TTL old", async () => {
+		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
 		let served = ["old-model"];
 		const fetch = routes({ [`${GW}/v1/models`]: () => ({ data: served.map(id => ({ id })) }) });
 		const startedAt = Date.now();
@@ -574,553 +693,44 @@ describe("ModelRegistry runtime discovery", () => {
 		try {
 			setSystemTime(new Date(startedAt));
 			const session = newRegistry(fetch);
-			const runtimeProvider = "runtime-headers";
-			const input: ["text"] = ["text"];
-			const modelSpec = { input, cost: ZERO_COST, contextWindow: 4096, maxTokens: 512 };
-			session.registerProvider(runtimeProvider, {
-				baseUrl: GW,
-				api: "openai-completions",
-				apiKey: "fixture-key",
-				fetchDynamicModels: async () => [
-					{ ...modelSpec, id: "plain", name: "Plain model" },
-					{ ...modelSpec, id: "with-header", name: "Header model", headers: { "X-Fixture-Route": "fixture" } },
-				],
-			});
 			await session.refresh("online-if-uncached");
-			const expectLiveHeader = async () => {
-				const headers = await session.find(runtimeProvider, "with-header")?.resolveHeaders?.();
-				expect(Object.keys(headers ?? {}).some(name => name.toLowerCase() === "x-fixture-route")).toBe(true);
-			};
-			await expectLiveHeader();
-			expect(await session.refreshIfStale()).toBe(false);
-			await authStorage.credentials.set("anthropic", { type: "api_key", key: "login-fixture", source: "login" });
-			expect(await session.refreshIfStale()).toBe(true);
-			await expectLiveHeader();
 
-			setSystemTime(new Date(startedAt + 3 * hour));
-			expect(await session.refreshIfStale()).toBe(false);
-			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(1);
-			await expectLiveHeader();
-			served = ["new-model"];
-			await newRegistry(fetch).refreshDiscoverableProviders(["gw"], "online");
-			// A legacy session publishes through SQLite without tagging the originating process.
-			using db = new Database(cacheDbPath);
-			db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id LIKE 'gw:%'");
+			// A later process (`omp models refresh`, a new session) sees the provider's new model.
+			served = ["old-model", "new-model"];
+			await newRegistry(fetch).refresh("online");
 
+			setSystemTime(new Date(startedAt + 2 * hour - 1));
+			expect(await session.refreshIfStale()).toBe(false);
 			expect(session.find("gw", "new-model")).toBeUndefined();
-			session.suppressSelector("gw/user-suppressed", startedAt + 4 * hour);
+
+			setSystemTime(new Date(startedAt + 2 * hour));
+			session.suppressSelector("gw/old-model", startedAt + 3 * hour);
 			expect(await session.refreshIfStale()).toBe(true);
 			expect(session.find("gw", "new-model")).toBeDefined();
-			expect(session.find("gw", "old-model")).toBeUndefined();
-			expect(session.find("gw", "pinned-model")).toBeDefined();
-			expect(session.isSelectorSuppressed("gw/user-suppressed")).toBe(true);
-			await expectLiveHeader();
-			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(2);
-			expect(await session.refreshIfStale()).toBe(false);
+			expect(session.isSelectorSuppressed("gw/old-model")).toBe(true);
 		} finally {
 			setSystemTime();
 		}
 	});
 
-	test("refreshIfStale accepts the new keyless route's publication in the same window as a models.yml change", async () => {
-		const providerId = "gw";
-		const oldRoute = "https://route-a.fixture/v1";
-		const newRoute = "https://route-b.fixture/v1";
-		const config = (baseUrl: string) => ({ [providerId]: provider(baseUrl, "openai-models-list") });
-		writeRawModelsJson({});
-		const retained = newRegistry(offline);
-		expect(providerIds(retained, providerId)).toEqual([]);
-		const fetch = routes({
-			[`${oldRoute}/models`]: { data: [{ id: "old-route-roster" }] },
-			[`${newRoute}/models`]: { data: [{ id: "new-route-roster" }] },
-		});
-		rewriteModelsJson(config(oldRoute));
-		const old = newRegistry(fetch);
-		await old.refreshDiscoverableProviders([providerId], "online");
-		rewriteModelsJson(config(newRoute));
-		await newRegistry(fetch).refreshDiscoverableProviders([providerId], "online");
-		// Both routes publish between the same two observer reads.
-		using db = new Database(cacheDbPath);
-		db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id LIKE 'gw:%'");
-		await retained.refreshIfStale();
-		expect(providerIds(retained, providerId)).toEqual(["new-route-roster"]);
-		expect(retained.find(providerId, "new-route-roster")?.baseUrl).toBe(newRoute);
-		const namespaces = db
-			.query<{ provider_id: string }, []>(
-				"SELECT provider_id FROM model_cache WHERE provider_id LIKE 'gw:%' ORDER BY provider_id",
-			)
-			.all()
-			.map(row => row.provider_id);
-		expect(namespaces).toHaveLength(2);
-		expect(namespaces.every(key => /^gw:openai-models-list-context-v10:keyless-v1:[0-9a-z]+$/.test(key))).toBe(true);
-		expect(fetch.calls).toHaveLength(2);
-	});
-
-	test.each(["native", "extension"] as const)(
-		"refreshIfStale keeps the live registered roster when %s discovery finishes first",
-		async first => {
-			const providerId = "kiro";
-			const baseUrl = "https://q.us-east-1.amazonaws.com";
-			const nativeStarted = Promise.withResolvers<void>();
-			const extensionStarted = Promise.withResolvers<void>();
-			const finishNative = Promise.withResolvers<void>();
-			const finishExtension = Promise.withResolvers<void>();
-			const fetch = routes({
-				"https://management.us-east-1.kiro.dev/*": async () => {
-					nativeStarted.resolve();
-					await finishNative.promise;
-					return new Response(null, { status: 503 });
-				},
-			});
+	test("refreshIfStale refetches a configured discovery provider once its catalog is past the TTL", async () => {
+		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
+		let served = ["old-model"];
+		const fetch = routes({ [`${GW}/v1/models`]: () => ({ data: served.map(id => ({ id })) }) });
+		const startedAt = Date.now();
+		try {
+			setSystemTime(new Date(startedAt));
 			const session = newRegistry(fetch);
-			const fetchDynamicModels = vi.fn(async () => {
-				extensionStarted.resolve();
-				await finishExtension.promise;
-				return [
-					{
-						id: "live-header-roster",
-						name: "Live Header Roster",
-						input: ["text"] as ["text"],
-						cost: ZERO_COST,
-						contextWindow: 4096,
-						maxTokens: 512,
-						headers: { "x-fixture-route": "extension" },
-					},
-				];
-			});
-			session.registerProvider(providerId, { api: "kiro-api", baseUrl, fetchDynamicModels });
-			const key = encodeKiroCredential({ kind: "api_key", token: "ksk_sibling", region: "us-east-1" });
-			await authStorage.credentials.set(providerId, { type: "api_key", key, source: "login" });
-			const refresh = session.refreshProvider(providerId, "online");
-			await Promise.all([nativeStarted.promise, extensionStarted.promise]);
-			if (first === "native") {
-				finishNative.resolve();
-				await new Promise<void>(resolve => setImmediate(resolve));
-				finishExtension.resolve();
-			} else {
-				finishExtension.resolve();
-				await new Promise<void>(resolve => setImmediate(resolve));
-				finishNative.resolve();
-			}
-			await refresh;
-			await session.refreshIfStale();
-			const headers = await session.find(providerId, "live-header-roster")?.resolveHeaders?.();
-			expect(new Headers(headers).get("x-fixture-route")).toBe("extension");
-			expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
-			expect(fetch.calls).toHaveLength(1);
-		},
-	);
+			await session.refresh("online-if-uncached");
 
-	test("refreshIfStale adopts an existing scoped cache when only models config changes", async () => {
-		const providerId = "openrouter";
-		const baseUrl = "https://openrouter.ai/api/v1";
-		const keyA = "sk-or-v1-fixture-a";
-		const keyB = "sk-or-v1-fixture-b";
-		const config = (apiKey: string) => ({ [providerId]: { baseUrl, apiKey, api: "openai-completions" } });
-		for (const [apiKey, id] of [
-			[keyA, "fixture/account-a"],
-			[keyB, "fixture/account-b"],
-		] as const) {
-			const manager = openrouterModelManagerOptions({ apiKey, baseUrl });
-			writeModelCache(
-				manager.cacheProviderId!,
-				Date.now(),
-				[localModel(providerId, id, { api: "openai-completions", baseUrl })],
-				true,
-				fingerprintStaticModels(manager.staticModels ?? [], { authoritative: true }),
-				cacheDbPath,
-			);
-		}
-		writeRawModelsJson(config(keyA));
-		const session = newRegistry(offline);
-		await session.refresh("offline");
-		expect(providerIds(session, providerId).filter(id => id.startsWith("fixture/"))).toEqual(["fixture/account-a"]);
-
-		rewriteModelsJson(config(keyB));
-		await session.refreshIfStale();
-		expect(providerIds(session, providerId).filter(id => id.startsWith("fixture/"))).toEqual(["fixture/account-b"]);
-	});
-
-	test("refreshIfStale preserves sibling extension headers when a native Kiro namespace is published", async () => {
-		const providerId = "kiro";
-		const baseUrl = "https://q.us-east-1.amazonaws.com";
-		const apiKey = encodeKiroCredential({ kind: "api_key", token: "ksk_sibling", region: "us-east-1" });
-		await authStorage.credentials.set(providerId, { type: "api_key", key: apiKey, source: "login" });
-		const namespace = resolveModelCacheProviderId(providerId, { apiKey });
-		const publish = (id: string) =>
-			writeModelCache(
-				namespace,
-				Date.now(),
-				[localModel(providerId, id, { api: "kiro-api", baseUrl })],
-				true,
-				fingerprintStaticModels([], { authoritative: true }),
-				cacheDbPath,
-			);
-		publish("native-original");
-		const session = newRegistry(offline);
-		const sharedSpec = { input: ["text"] as ["text"], cost: ZERO_COST, contextWindow: 4096, maxTokens: 512 };
-		const fetchDynamicModels = vi.fn(async () => [
-			{ ...sharedSpec, id: "extension-live", name: "Extension Live", headers: { "x-fixture-route": "extension" } },
-			{ ...sharedSpec, id: "extension-persisted", name: "Extension Persisted" },
-		]);
-		const registration = { baseUrl, api: "kiro-api" as const, fetchDynamicModels };
-		session.registerProvider(providerId, registration);
-		await session.refreshRuntimeProviders("online-if-uncached");
-		expect(providerIds(session, providerId)).toEqual(["extension-live", "extension-persisted", "native-original"]);
-
-		publish("native-published");
-		using db = new Database(cacheDbPath);
-		db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id = ?", [namespace]);
-		await session.refreshIfStale();
-
-		expect(providerIds(session, providerId)).toEqual(["extension-live", "extension-persisted", "native-published"]);
-		const headers = await session.find(providerId, "extension-live")?.resolveHeaders?.();
-		expect(new Headers(headers).get("x-fixture-route")).toBe("extension");
-		expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
-
-		// No identity is available for this extension hook's authenticated
-		// roster, so another process cannot reuse any of its rows.
-		const second = newRegistry(offline);
-		second.registerProvider(providerId, registration);
-		await second.refreshRuntimeProviders("offline");
-		expect(providerIds(second, providerId)).toEqual(["native-published"]);
-		expect(db.query("SELECT provider_id FROM model_cache WHERE provider_id LIKE 'kiro:extension%'").all()).toEqual(
-			[],
-		);
-		expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
-
-		await authStorage.credentials.set(providerId, {
-			type: "api_key",
-			key: encodeKiroCredential({ kind: "api_key", token: "ksk_sibling_rotated", region: "us-east-1" }),
-			source: "login",
-		});
-		await session.refreshIfStale();
-		expect(providerIds(session, providerId)).toEqual([]);
-		expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
-	});
-
-	test("public registered models are reused offline by a second registry", async () => {
-		const id = "public-roster";
-		const config = {
-			baseUrl: "https://public.fixture/v1",
-			api: "openai-completions" as const,
-			fetchDynamicModels: vi.fn(async () => [
-				{
-					id: "public-model",
-					name: "Public Model",
-					input: ["text"] as ["text"],
-					cost: ZERO_COST,
-					contextWindow: 4096,
-					maxTokens: 512,
-				},
-			]),
-		};
-		const first = newRegistry(offline);
-		first.registerProvider(id, config, "fixture-owner");
-		await first.refreshProvider(id, "online");
-		const reopened = newRegistry(offline);
-		reopened.registerProvider(id, config, "fixture-owner");
-		await reopened.refreshProvider(id, "offline");
-		expect(providerIds(reopened, id)).toEqual(["public-model"]);
-		expect(config.fetchDynamicModels).toHaveBeenCalledTimes(1);
-	});
-
-	test("a registered account-A roster cannot land after the account-B picker replay", async () => {
-		const id = "account-bound-extension";
-		const startedA = Promise.withResolvers<void>();
-		const releaseA = Promise.withResolvers<void>();
-		const registry = newRegistry(offline);
-		registry.registerProvider(id, {
-			baseUrl: "https://extension.fixture/v1",
-			api: "openai-completions",
-			async fetchDynamicModels(key) {
-				if (key === "fixture-a") {
-					startedA.resolve();
-					await releaseA.promise;
-				}
-				return [
-					{
-						id: `model-${key}`,
-						name: `Model ${key}`,
-						input: ["text"],
-						cost: ZERO_COST,
-						contextWindow: 4096,
-						maxTokens: 512,
-						headers: { "x-fixture-account": key ?? "none" },
-					},
-				];
-			},
-		});
-		const connect = (key: string) => authStorage.credentials.set(id, { type: "api_key", key, source: "login" });
-		await connect("fixture-a");
-		const old = registry.refreshDiscoverableProviders([id], "online");
-		await startedA.promise;
-		try {
-			await connect("fixture-b");
-			await registry.refreshIfStale();
-			expect(providerIds(registry, id)).toEqual([]);
-			await registry.refreshDiscoverableProviders([id], "online");
-			expect(providerIds(registry, id)).toEqual(["model-fixture-b"]);
+			served = ["old-model", "new-model"];
+			setSystemTime(new Date(startedAt + 3 * 60 * 60 * 1000));
+			expect(await session.refreshIfStale()).toBe(true);
+			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(2);
+			expect(session.find("gw", "new-model")).toBeDefined();
 		} finally {
-			releaseA.resolve();
-			await old;
+			setSystemTime();
 		}
-		await registry.refreshIfStale();
-		expect(providerIds(registry, id)).toEqual(["model-fixture-b"]);
-		const headers = await registry.find(id, "model-fixture-b")?.resolveHeaders?.();
-		expect(new Headers(headers).get("x-fixture-account")).toBe("fixture-b");
-	});
-
-	test("configured discovery under account B does not join account A's pending fetch", async () => {
-		const id = "configured-account";
-		const baseUrl = "https://account.fixture/v1";
-		const startedA = Promise.withResolvers<void>();
-		const releaseA = Promise.withResolvers<void>();
-		writeRawModelsJson({ [id]: provider(baseUrl, "openai-models-list", { auth: "apiKey" }) });
-		const fetch = routes({
-			[`${baseUrl}/models`]: async call => {
-				const auth = call.headers.get("authorization");
-				if (auth === "Bearer fixture-a") {
-					startedA.resolve();
-					await releaseA.promise;
-					return Response.json({ data: [{ id: "account-a-roster" }] });
-				}
-				expect(auth).toBe("Bearer fixture-b");
-				return Response.json({ data: [{ id: "account-b-roster" }] });
-			},
-		});
-		const registry = newRegistry(fetch);
-		const connect = (key: string) => authStorage.credentials.set(id, { type: "api_key", key, source: "login" });
-		await connect("fixture-a");
-		const old = registry.refreshDiscoverableProviders([id], "online");
-		await startedA.promise;
-		try {
-			await connect("fixture-b");
-			// Start this before A finishes and before polling any invalidation.
-			await registry.refreshDiscoverableProviders([id], "online");
-			expect(providerIds(registry, id)).toEqual(["account-b-roster"]);
-		} finally {
-			releaseA.resolve();
-			await old;
-		}
-		await registry.refreshIfStale();
-		expect(providerIds(registry, id)).toEqual(["account-b-roster"]);
-		expect(providerIds(newRegistry(offline), id)).toEqual(["account-b-roster"]);
-		expect(fetch.calls).toHaveLength(2);
-	});
-
-	test("refreshIfStale exposes only published Codex account access and never discovers a newly pooled account", async () => {
-		const providerId = "openai-codex";
-		const authPath = path.join(tempDir, "shared-auth.db");
-		authStorage.close();
-		authStorage = await AuthStorage.create(authPath);
-		const writer = await AuthStorage.create(authPath);
-		try {
-			const modelId = "fixture-codex-account-model";
-			const login = (accountId: string) => ({
-				type: "oauth" as const,
-				accountId,
-				access: `fixture-access-${accountId}`,
-				refresh: `fixture-refresh-${accountId}`,
-				expires: Date.now() + 3_600_000,
-			});
-			await authStorage.credentials.upsert(providerId, login("account-a"));
-			const fetch = routes({ [`${CODEX_MODELS}*`]: codexRoster(modelId) });
-			const session = newRegistry(fetch);
-			await session.refreshDiscoverableProviders([providerId], "online");
-			expect(session.find(providerId, modelId)?.accountAccess).toHaveProperty("account-a");
-
-			await writer.credentials.upsert(providerId, login("account-b"));
-			await session.refreshIfStale();
-			expect(session.find(providerId, modelId)?.accountAccess).not.toHaveProperty("account-b");
-			expect(fetch.to(CODEX_MODELS)).toHaveLength(1);
-
-			await writer.credentials.remove(providerId);
-			await writer.credentials.upsert(providerId, login("account-b"));
-			await session.refreshIfStale();
-			expect(session.find(providerId, modelId)).toBeUndefined();
-			expect(fetch.to(CODEX_MODELS)).toHaveLength(1);
-
-			await new ModelRegistry(writer, modelsJsonPath, { fetch }).refreshDiscoverableProviders(
-				[providerId],
-				"online",
-			);
-			using db = new Database(cacheDbPath);
-			db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id LIKE 'openai-codex:%'");
-			await session.refreshIfStale();
-			expect(session.find(providerId, modelId)?.accountAccess).toHaveProperty("account-b");
-			expect(session.find(providerId, modelId)?.accountAccess).not.toHaveProperty("account-a");
-			expect(fetch.to(CODEX_MODELS)).toHaveLength(2);
-		} finally {
-			writer.close();
-		}
-	});
-
-	test("refreshIfStale keeps the configured roster published by the local post-login refresh", async () => {
-		const providerId = "configured-login";
-		writeRawModelsJson({ [providerId]: provider(GW, "openai-models-list", { auth: undefined }) });
-		const fetch = routes({
-			[`${GW}/v1/models`]: call => {
-				if (call.headers.get("authorization") !== "Bearer fixture-token")
-					return new Response(null, { status: 401 });
-				return { data: [{ id: "authenticated-roster" }] };
-			},
-		});
-		const session = newRegistry(fetch);
-		expect(providerIds(session, providerId)).toEqual([]);
-		await authStorage.credentials.set(providerId, { type: "api_key", key: "fixture-token", source: "login" });
-		await session.refreshProvider(providerId, "online");
-		await session.refreshIfStale();
-		expect(providerIds(session, providerId)).toEqual(["authenticated-roster"]);
-		expect(fetch.to(`${GW}/v1/models`)).toHaveLength(1);
-	});
-
-	test("refreshIfStale takes an untagged Codex pi-native roster from its gateway, not the direct OAuth pool", async () => {
-		const providerId = "openai-codex";
-		const transport = "pi-native";
-		writeRawModelsJson({ [providerId]: { baseUrl: GW, apiKey: "gateway-key", transport } });
-		let id = "old-gateway-catalog";
-		const fetch = routes({
-			[`${GW}/v1/pi/models`]: () => ({
-				models: [toPiNativeModelSpec(localModel(providerId, id, { api: "openai-codex-responses", baseUrl: GW }))],
-			}),
-		});
-		const session = newRegistry(fetch);
-		await session.refreshProvider(providerId, "online");
-		expect(providerIds(session, providerId)).toEqual([id]);
-		id = "new-gateway-catalog";
-		await newRegistry(fetch).refreshProvider(providerId, "online");
-		using db = new Database(cacheDbPath);
-		db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id LIKE 'openai-codex:pi-native-%'");
-		await session.refreshIfStale();
-		expect(providerIds(session, providerId)).toEqual([id]);
-		expect(session.find(providerId, id)?.transport).toBe(transport);
-		expect(fetch.to(`${GW}/v1/pi/models`)).toHaveLength(2);
-	});
-
-	test("refreshIfStale prunes removed Codex accounts and their exclusive tier from a shared model", async () => {
-		const providerId = "openai-codex";
-		const modelId = "fixture-tier-roster";
-		const account = (accountId: string) => ({
-			type: "oauth" as const,
-			accountId,
-			access: `fixture-access-${accountId}`,
-			refresh: `fixture-refresh-${accountId}`,
-			expires: Date.now() + 3_600_000,
-		});
-		const a = account("account-a");
-		const b = account("account-b");
-		await authStorage.credentials.set(providerId, [a, b]);
-		const fetch = routes({
-			[`${CODEX_MODELS}*`]: call => ({
-				models: [
-					{
-						...codexRoster(modelId).models[0],
-						service_tiers: (call.headers.get("authorization") === `Bearer ${b.access}`
-							? ["priority", "ultrafast"]
-							: ["priority"]
-						).map(id => ({ id, name: id })),
-					},
-				],
-			}),
-		});
-		const session = newRegistry(fetch);
-		await session.refreshProvider(providerId, "online");
-		expect(session.find(providerId, modelId)?.serviceTiers).toContain("ultrafast");
-		await authStorage.credentials.set(providerId, [a]);
-		await session.refreshIfStale();
-		expect(session.find(providerId, modelId)).toMatchObject({
-			accountAccess: { "account-a": { serviceTiers: ["priority"] } },
-			serviceTiers: ["priority"],
-		});
-		expect(session.find(providerId, modelId)?.accountAccess).not.toHaveProperty("account-b");
-		expect(fetch.to(CODEX_MODELS)).toHaveLength(2);
-	});
-
-	test("refreshIfStale removes the materialized GitLab Duo Agent workspace roster on key rotation and logout", async () => {
-		const providerId = "gitlab-duo-agent";
-		const baseUrl = "https://gitlab.example.test";
-		using _namespace = withEnv("GITLAB_DUO_NAMESPACE_ID", "gid://gitlab/Group/123");
-		const apiKeyA = "glpat_fixture_a";
-		const apiKeyC = "glpat_fixture_c";
-		const login = (key: string) => authStorage.credentials.set(providerId, { type: "api_key", key, source: "login" });
-		const fetch = routes({
-			[`${baseUrl}/api/graphql`]: call => {
-				const ref = call.headers.get("authorization") === `Bearer ${apiKeyA}` ? "workspace-a" : "workspace-c";
-				return { data: { aiChatAvailableModels: { defaultModel: { name: ref, ref } } } };
-			},
-		});
-		writeRawModelsJson({ [providerId]: { baseUrl } });
-		await login(apiKeyA);
-		const session = newRegistry(fetch);
-		await session.refreshDiscoverableProviders([providerId], "online");
-		expect(providerIds(session, providerId)).toContain("workspace-a");
-		expect(session.find(providerId, "workspace-a")?.gitlabDuoWorkflowRootNamespaceId).toBe("gid://gitlab/Group/123");
-
-		await login("glpat_fixture_b");
-		await session.refreshIfStale();
-		expect(providerIds(session, providerId)).not.toContain("workspace-a");
-
-		await login(apiKeyC);
-		await newRegistry(fetch).refreshDiscoverableProviders([providerId], "online");
-		await session.refreshIfStale();
-		expect(providerIds(session, providerId)).toContain("workspace-c");
-		await authStorage.credentials.remove(providerId);
-		await session.refreshIfStale();
-		expect(providerIds(session, providerId)).not.toContain("workspace-c");
-	});
-
-	test("refreshIfStale replays a prepublished account catalog and drops that scope on key rotation and logout", async () => {
-		const providerId = "kiro";
-		const session = newRegistry(offline);
-		const keyFor = (token: string) => encodeKiroCredential({ kind: "api_key", token, region: "us-east-1" });
-		const keyA = keyFor("ksk_account_a");
-		const keyB = keyFor("ksk_account_b");
-		const login = (key: string) => authStorage.credentials.set(providerId, { type: "api_key", key, source: "login" });
-		const publish = (key: string, id: string) => {
-			const namespace = resolveModelCacheProviderId(providerId, { apiKey: key });
-			const model = buildModel({
-				provider: providerId,
-				id,
-				name: id,
-				api: "kiro-api",
-				baseUrl: "https://q.us-east-1.amazonaws.com",
-				reasoning: false,
-				input: ["text"],
-				cost: ZERO_COST,
-				contextWindow: 4096,
-				maxTokens: 512,
-			});
-			writeModelCache(
-				namespace,
-				Date.now(),
-				[model],
-				true,
-				fingerprintStaticModels([], { authoritative: true }),
-				cacheDbPath,
-			);
-			using db = new Database(cacheDbPath);
-			db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id = ?", [namespace]);
-		};
-
-		publish(keyA, "account-a");
-		expect(await session.refreshIfStale()).toBe(true);
-		expect(session.find(providerId, "account-a")).toBeUndefined();
-		await login(keyA);
-		await session.refreshIfStale();
-		expect(providerIds(session, providerId)).toEqual(["account-a"]);
-
-		await login(keyB);
-		await session.refreshIfStale();
-		expect(session.find(providerId, "account-a")).toBeUndefined();
-		publish(keyB, "account-b");
-		await session.refreshIfStale();
-		expect(session.find(providerId, "account-b")?.id).toBe("account-b");
-		expect(session.find(providerId, "account-a")).toBeUndefined();
-
-		await authStorage.credentials.remove(providerId);
-		await session.refreshIfStale();
-		expect(session.find(providerId, "account-b")).toBeUndefined();
 	});
 
 	test("refreshProvider online refreshes only the target's expired OAuth before model discovery", async () => {
@@ -1746,7 +1356,7 @@ describe("ModelRegistry runtime discovery", () => {
 
 	test("normalizes cached ollama completions rows to responses on load", () => {
 		writeRawModelsJson({ ollama: provider(`${OLLAMA}/v1`, "ollama", { api: "openai-responses" }) });
-		cacheModels(keylessCache(resolveOllamaModelCacheProviderId("ollama"), `${OLLAMA}/v1`, "openai-responses"), [
+		cacheModels(resolveOllamaModelCacheProviderId("ollama"), [
 			localModel("ollama", "phi4-mini", { api: "openai-completions", baseUrl: `${OLLAMA}/v1` }),
 		]);
 
@@ -2129,7 +1739,7 @@ describe("ModelRegistry runtime discovery", () => {
 	test("cached custom llama.cpp rows regain discovery policy without a successful probe", async () => {
 		writeRawModelsJson({ "custom-llama": provider("http://remote:8080", "llama.cpp", { api: "openai-responses" }) });
 		const id = "prismml/Bonsai-2-27B-Q4_K_M.gguf";
-		cacheModels(keylessCache("custom-llama", "http://remote:8080", "openai-responses"), [
+		cacheModels("custom-llama", [
 			localModel("custom-llama", id, { baseUrl: "http://remote:8080", contextWindow: 32_768, maxTokens: 4096 }),
 		]);
 		const registry = newRegistry(async () => Response.json({}, { status: 503 }));
@@ -2333,9 +1943,7 @@ describe("ModelRegistry runtime discovery", () => {
 				modelOverrides: { bounded: { contextWindow: 128000 } },
 			}),
 		});
-		cacheModels(keylessCache("llama.cpp", LLAMA, "openai-responses"), [
-			localModel("llama.cpp", "bounded", { contextWindow: 262144 }),
-		]);
+		cacheModels("llama.cpp", [localModel("llama.cpp", "bounded", { contextWindow: 262144 })]);
 		const registry = newRegistry(
 			routes(llamaRoutes([{ id: "bounded", meta: { n_ctx: 262144 } }], { n_ctx: 262144, params: UNLIMITED })),
 		);
@@ -2453,10 +2061,9 @@ describe("ModelRegistry runtime discovery", () => {
 		const baseUrl = "https://proxy.example/v1";
 		writeRawModelsJson({ "cached-proxy": provider(baseUrl, { type: "proxy", advertisedReasoning }) });
 		const bundled = getBundledModels("openai")[0];
-		cacheModels(
-			keylessCache(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v8`, baseUrl),
-			[{ ...bundled, provider: "cached-proxy", baseUrl, id: "offline-only" }],
-		);
+		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v8`, [
+			{ ...bundled, provider: "cached-proxy", baseUrl, id: "offline-only" },
+		]);
 		expect(newRegistry().find("cached-proxy", "offline-only")?.baseUrl).toBe(baseUrl);
 	});
 

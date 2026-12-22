@@ -8,11 +8,6 @@ import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { authService } from "../../src/thread/services/auth";
 import { RemoteSlowModeLane } from "../../src/thread/services/auth-remote";
 
-interface CredentialGenerationEvent {
-	generation: number;
-	changedProviders?: readonly string[];
-}
-
 /** Worker-side operations the test drives; each crosses to main as an async function. */
 export interface AuthProbe {
 	key(provider: string, sessionId: string): Promise<string | undefined>;
@@ -22,7 +17,7 @@ export interface AuthProbe {
 	unrestrict(provider: string, sessionId: string, handle: number): Promise<void>;
 	sameStorage(storage: AuthStorage): Promise<boolean>;
 	watchGenerations(): Promise<void>;
-	generations(): Promise<CredentialGenerationEvent[]>;
+	generations(): Promise<number[]>;
 	unwatchGenerations(): Promise<void>;
 	credentialBlocks(provider: string, modelId: string): Promise<CredentialBlockStatus[]>;
 	/** `keys.source(provider)?.kind` of each provider, read through the worker's storage. */
@@ -34,6 +29,7 @@ export interface AuthProbe {
 		hasModel: boolean;
 		apiKey: string | undefined;
 	}>;
+	refreshRoster(registry: ModelRegistry, provider: string, modelId: string): Promise<boolean>;
 	observeWrapUp(lane: string): Promise<{ remoteLane: boolean; stage: string | undefined }>;
 }
 
@@ -54,7 +50,7 @@ function isTestGlobals(value: unknown): value is AuthTestGlobals {
 
 function buildProbe(storage: AuthStorage): AuthProbe {
 	const leases: SessionRestrictionLease[] = [];
-	const seen: CredentialGenerationEvent[] = [];
+	const seen: number[] = [];
 	let unwatch: (() => void) | undefined;
 	let firstRegistry: ModelRegistry | undefined;
 	return {
@@ -80,8 +76,8 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 		},
 		sameStorage: async other => other === storage,
 		watchGenerations: async () => {
-			unwatch = storage.credentials.onGeneration((generation, changedProviders) => {
-				seen.push({ generation, changedProviders });
+			unwatch = storage.credentials.onGeneration(generation => {
+				seen.push(generation);
 			});
 		},
 		generations: async () => [...seen],
@@ -100,6 +96,10 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 				hasModel: registry.find("unit-mirror", "mirror-model") !== undefined,
 				apiKey: await registry.getApiKeyForProvider("unit-mirror"),
 			};
+		},
+		refreshRoster: async (registry, provider, modelId) => {
+			await registry.refreshIfStale(provider);
+			return registry.find(provider, modelId) !== undefined;
 		},
 		observeWrapUp: async lane => {
 			const nowSec = Math.floor(Date.now() / 1000);

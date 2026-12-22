@@ -1101,17 +1101,19 @@ describe("ModelRegistry runtime provider registration", () => {
 		const fakeKey = "gated-fake-credential-abc123";
 		const gatedModel = spec("gated-model");
 
-		test("provider-scoped online refresh after login replaces the unauthenticated result", async () => {
+		test("provider-scoped online refresh after login re-runs discovery past a fresh empty cache", async () => {
 			register(provider, {
 				baseUrl: runtimeUrl,
 				api: "openai-completions",
 				authHeader: true,
 				fetchDynamicModels: async (apiKey?: string) => (apiKey ? [gatedModel] : []),
 			});
+			// Unauthenticated refresh stores a fresh, authoritative empty cache entry.
 			await registry.refreshRuntimeProviders();
 			expect(registry.find(provider, "gated-model")).toBeUndefined();
 
 			await authStorage.credentials.set(provider, { type: "api_key", key: fakeKey });
+			// Login flows run a provider-scoped online refresh that must bypass the fresh empty row.
 			await registry.refreshProvider(provider, "online");
 			expect(registry.find(provider, "gated-model")).toBeDefined();
 		});

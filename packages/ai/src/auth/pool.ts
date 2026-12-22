@@ -45,8 +45,6 @@ export function redactCredentialForWire(credential: AuthCredential): SnapshotCre
 /** One stored credential row as cached in memory. */
 export type StoredCredential = { id: number; credential: AuthCredential };
 
-type CredentialGenerationListener = Parameters<CredentialsApi["onGeneration"]>[0];
-
 /** {@link CredentialDisabledEvent} for a torn-down row, carrying the account identity it was signed in as. */
 export function credentialDisabledEvent(
 	provider: string,
@@ -125,7 +123,7 @@ export class CredentialPool implements CredentialsApi {
 	 */
 	#pendingDisabledEvents: CredentialDisabledEvent[] = [];
 	#generation = 1;
-	#generationListeners: Set<CredentialGenerationListener> = new Set();
+	#generationListeners: Set<(generation: number, externalProvider?: string) => void> = new Set();
 	#closed = false;
 	/** The reload a {@link CredentialPool.poll} started for an external commit, joined by concurrent polls. */
 	#externalReload: Promise<boolean> | undefined;
@@ -207,7 +205,7 @@ export class CredentialPool implements CredentialsApi {
 
 	async #reloadExternalCommit(): Promise<boolean> {
 		const previousGeneration = this.#generation;
-		await this.reload();
+		await this.reload(true);
 		if (this.#generation === previousGeneration) this.bump("external-store");
 		return true;
 	}
@@ -245,40 +243,29 @@ export class CredentialPool implements CredentialsApi {
 	/**
 	 * Take over the subscribers, buffered disable events, and generation counter of
 	 * the pool this one replaces (store swap). Listener sets are shared, so
-	 * unsubscribe functions handed out by `previous` keep working. Report which
-	 * provider pools changed; the new pool was loaded before the store swap.
+	 * unsubscribe functions handed out by `previous` keep working.
 	 */
-	adoptSubscribers(previous: CredentialPool): string[] {
-		this.#syncPause();
-		previous.#syncPause();
+	adoptSubscribers(previous: CredentialPool): void {
 		this.#credentialDisabledListeners = previous.#credentialDisabledListeners;
 		this.#generationListeners = previous.#generationListeners;
 		this.#pendingDisabledEvents = previous.#pendingDisabledEvents;
 		previous.#pendingDisabledEvents = [];
 		this.#generation = previous.#generation;
-		const changedProviders: string[] = [];
-		for (const [provider, entries] of this.#data) {
-			if (!storedCredentialArraysEqual(previous.#data.get(provider) ?? [], entries)) changedProviders.push(provider);
-		}
-		for (const provider of previous.#data.keys()) {
-			if (!this.#data.has(provider)) changedProviders.push(provider);
-		}
-		return changedProviders;
 	}
 
-	onGeneration(listener: CredentialGenerationListener): () => void {
+	onGeneration(listener: (generation: number, externalProvider?: string) => void): () => void {
 		this.#generationListeners.add(listener);
 		return () => {
 			this.#generationListeners.delete(listener);
 		};
 	}
 
-	bump(reason: string, localMutation = true, changedProviders?: readonly string[]): void {
-		const generation = ++this.#generation;
+	bump(reason: string, localMutation = true, externalProvider?: string): void {
+		this.#generation += 1;
 		if (localMutation) this.#store.acknowledgeLocalChanges?.();
 		for (const listener of Array.from(this.#generationListeners)) {
 			try {
-				listener(generation, changedProviders);
+				listener(this.#generation, externalProvider);
 			} catch (error) {
 				logger.debug("AuthStorage generation listener failed", {
 					reason,
@@ -324,7 +311,7 @@ export class CredentialPool implements CredentialsApi {
 	/**
 	 * Reload credentials from storage.
 	 */
-	async reload(): Promise<void> {
+	async reload(external = false): Promise<void> {
 		let records: StoredAuthCredential[];
 		try {
 			records = this.#store.listAuthCredentials();
@@ -357,11 +344,11 @@ export class CredentialPool implements CredentialsApi {
 		// Reload only adopts persisted rows. pruneDuplicates acknowledges its own deletes.
 		const removedProviders = new Set(this.#loaded.keys());
 		for (const [provider, entries] of dedupedGrouped) {
-			this.replace(provider, entries, false);
+			this.replace(provider, entries, false, external);
 			removedProviders.delete(provider);
 		}
 		for (const provider of removedProviders) {
-			this.replace(provider, [], false);
+			this.replace(provider, [], false, external);
 		}
 	}
 
@@ -385,13 +372,13 @@ export class CredentialPool implements CredentialsApi {
 	 * @param provider - Provider name (e.g., "anthropic", "openai")
 	 * @param stored - Array of stored credentials to cache
 	 */
-	replace(provider: string, stored: StoredCredential[], localMutation = true): void {
+	replace(provider: string, stored: StoredCredential[], localMutation = true, external = false): void {
 		if (stored.length === 0) {
 			this.#loaded.delete(provider);
 		} else {
 			this.#loaded.set(provider, stored);
 		}
-		this.#cache(provider, stored, localMutation);
+		this.#cache(provider, stored, localMutation, external);
 	}
 
 	/**
@@ -407,7 +394,7 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	/** Caches `stored` for `provider` unless it is paused, bumping the generation on change. */
-	#cache(provider: string, stored: StoredCredential[], localMutation = true): void {
+	#cache(provider: string, stored: StoredCredential[], localMutation = true, external = false): void {
 		const credentials = providerPauseReason(provider) === undefined ? stored : [];
 		const current = this.#data.get(provider) ?? [];
 		if (storedCredentialArraysEqual(current, credentials)) return;
@@ -426,7 +413,7 @@ export class CredentialPool implements CredentialsApi {
 		} else {
 			this.#data.set(provider, credentials);
 		}
-		this.bump("credentials", localMutation, [provider]);
+		this.bump("credentials", localMutation, external ? provider : undefined);
 	}
 
 	noteBearer(provider: string, bearer: string, credentialId: number | undefined): void {

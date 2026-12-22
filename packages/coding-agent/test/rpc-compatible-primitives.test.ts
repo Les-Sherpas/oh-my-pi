@@ -1,10 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as path from "node:path";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
-import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
-import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import { AUTH_EXPORT_VERSION, type AuthExport } from "@oh-my-pi/pi-coding-agent/commands/auth";
 import {
 	pageRpcEntries,
@@ -18,7 +13,7 @@ import type { TextPrediction } from "@oh-my-pi/pi-coding-agent/predict/client";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getModelDbPath, isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 import { userMessage } from "./helpers/agent-session-8";
 
 const chain = (count: number): SessionEntry[] =>
@@ -230,7 +225,6 @@ type RpcFrame = Record<string, unknown>;
  * they cannot steal another command's correlation slot.
  */
 interface RpcServer {
-	modelsDbPath: string;
 	send(frame: object): void;
 	sendRaw(line: string): void;
 	next(): Promise<RpcFrame>;
@@ -243,9 +237,9 @@ interface RpcServer {
  * @param sessionArgs CLI flags choosing the session; defaults to no persisted session.
  * @returns The server handle.
  */
-async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise<RpcServer> {
+async function startRpcServer(sessionArgs: string[] = ["--no-session"], preload?: string): Promise<RpcServer> {
 	const temp = await TempDir.create("rpc-compatible-primitives-");
-	const cli = [process.execPath, path.join(import.meta.dir, "..", "src", "cli.ts")];
+	const cliPath = path.join(import.meta.dir, "..", "src", "cli.ts");
 	const context = {
 		cwd: temp.path(),
 		env: {
@@ -263,12 +257,14 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 	};
 	const child = Bun.spawn(
 		[
-			...cli,
+			process.execPath,
+			...(preload ? ["--preload", preload] : []),
+			cliPath,
 			"--mode",
 			"rpc",
 			"--no-extensions",
 			"--no-skills",
-			...(sessionArgs.includes("--trusted-extension") ? [] : ["--no-tools"]),
+			"--no-tools",
 			...sessionArgs,
 			"--provider",
 			"anthropic",
@@ -284,7 +280,6 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 		void child.stdin.flush();
 	};
 	return {
-		modelsDbPath: getModelDbPath(context.env.PI_CODING_AGENT_DIR),
 		send: frame => sendRaw(JSON.stringify(frame)),
 		sendRaw,
 		next: async () => {
@@ -295,8 +290,7 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 			}
 		},
 		importCredentials: async data => {
-			// Model an external login with a synthetic credential and no provider requests.
-			const writer = Bun.spawn([...cli, "auth", "import", "-"], {
+			const writer = Bun.spawn([process.execPath, cliPath, "auth", "import", "-"], {
 				...context,
 				stdin: new Blob([JSON.stringify(data)]),
 				stdout: "ignore",
@@ -313,197 +307,55 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 	};
 }
 
-test("RPC selects a known model while another provider's startup discovery is pending", async () => {
-	const started = Promise.withResolvers<void>();
-	const finishDiscovery = Promise.withResolvers<void>();
-	using discovery = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		fetch: async () => {
-			started.resolve();
-			await finishDiscovery.promise;
-			return Response.json([]);
-		},
-	});
-	await using temp = await TempDir.create("rpc-pending-catalog-");
-	const extensionPath = temp.join("discovery.mjs");
-	await Bun.write(
-		extensionPath,
-		`export default function(pi) {
-			pi.registerProvider("pending-discovery", {
-				api: "openai-completions",
-				baseUrl: ${JSON.stringify(discovery.url.href)},
-				apiKey: "fixture",
-				fetchDynamicModels: async () => (await fetch(${JSON.stringify(discovery.url.href)})).json(),
-			});
-		}`,
-	);
-	const server = await startRpcServer(["--no-session", "--api-key", "fixture", "--trusted-extension", extensionPath]);
-	const deadline = AbortSignal.timeout(8_000);
-	const timedOut = new Promise<never>((_, reject) => {
-		deadline.addEventListener(
-			"abort",
-			() =>
-				reject(
-					new Error(`Known model fixture timed out ${discovery.pendingRequests ? "during" : "before"} discovery`),
-				),
-			{ once: true },
-		);
-	});
-	try {
-		await Promise.race([started.promise, timedOut]);
-		server.send({ id: "known", type: "set_model", provider: "anthropic", modelId: "claude-sonnet-4-5" });
-		expect(await Promise.race([server.next(), timedOut])).toMatchObject({ id: "known", success: true });
-	} finally {
-		finishDiscovery.resolve();
-		await server.close();
-	}
-}, 12_000);
-
 test("RPC picks and switches model and effort after another process stores a login", async () => {
 	const provider = "openrouter";
 	const modelId = "anthropic/claude-sonnet-4.5";
-	const query = `${provider}/${modelId}`;
-	const server = await startRpcServer(["--no-session", "--offline", "--api-key", "fixture-initial-key"]);
+	await using temp = await TempDir.create("rpc-provider-catalog-");
+	const preload = temp.join("fetch.mjs");
+	await Bun.write(
+		preload,
+		`globalThis.fetch = async (input, init) => {
+			const url = new URL(String(input));
+			if (url.hostname !== "openrouter.ai") return new Response(null, { status: 404 });
+			const headers = new Headers(init?.headers);
+			if (headers.get("authorization") !== "Bearer fixture-key") return new Response(null, { status: 401 });
+			return Response.json({ data: url.pathname === "/api/v1/models" ? [{
+				id: ${JSON.stringify(modelId)}, name: "Fixture Sonnet", context_length: 200000,
+				supported_parameters: ["tools", "reasoning", "include_reasoning"]
+			}] : [] });
+		};`,
+	);
+	const server = await startRpcServer(["--no-session", "--offline", "--api-key", "fixture-initial-key"], preload);
 	try {
 		const request = (frame: object) => {
 			server.send(frame);
 			return server.next();
 		};
-		const pick = (id: string) => request({ id, type: "get_model_picker", query });
-		expect(await pick("before")).toMatchObject({ success: true, data: { rows: [] } });
+		const pick = () => request({ type: "get_model_picker", query: `${provider}/${modelId}` });
+		expect(await pick()).toMatchObject({ success: true, data: { rows: [] } });
 		await server.importCredentials({
 			version: AUTH_EXPORT_VERSION,
 			credentials: [{ provider, credential: { type: "api_key", key: "fixture-key", source: "login" } }],
 		});
-		expect(await pick("after")).toMatchObject({
+		expect(await pick()).toMatchObject({
 			success: true,
 			data: {
-				rows: expect.arrayContaining([
-					expect.objectContaining({ provider, id: modelId, thinking: expect.arrayContaining(["high"]) }),
-				]),
+				rows: [
+					expect.objectContaining({
+						provider,
+						id: modelId,
+						thinking: ["auto", "off", "minimal", "low", "medium", "high"],
+					}),
+				],
 			},
 		});
-		expect(
-			await request({ id: "switch", type: "set_model", provider, modelId, thinkingLevel: "high" }),
-		).toMatchObject({ success: true, data: { provider, id: modelId } });
-		expect(await request({ id: "state", type: "get_state" })).toMatchObject({
-			success: true,
-			data: { model: { provider, id: modelId }, configuredThinkingLevel: "high" },
-		});
-	} finally {
-		await server.close();
-	}
-}, 30_000);
-
-test("RPC keeps the live registered roster and native efforts after signing in on the same connection", async () => {
-	const provider = "fixture-native-login";
-	const modelId = "fixture-reasoner";
-	const query = `${provider}/${modelId}`;
-	await using temp = await TempDir.create("rpc-native-login-");
-	const extensionPath = temp.join("login.mjs");
-	await Bun.write(
-		extensionPath,
-		`export default function(pi) {
-			pi.registerProvider(${JSON.stringify(provider)}, {
-				api: "openai-completions",
-				baseUrl: "https://fixture.invalid",
-				oauth: { name: "Fixture", login: async () => "fixture-token" },
-				fetchDynamicModels: async apiKey => {
-					if (apiKey !== "fixture-token") return [];
-					return [{
-						id: ${JSON.stringify(modelId)}, name: "Fixture Reasoner", reasoning: true,
-						input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-						contextWindow: 16384, maxTokens: 4096, headers: { "X-Fixture-Live-Route": "route-a" },
-					}];
-				},
-			});
-		}`,
-	);
-	const server = await startRpcServer([
-		"--no-session",
-		"--offline",
-		"--api-key",
-		"fixture",
-		"--trusted-extension",
-		extensionPath,
-	]);
-	try {
-		const request = (frame: object) => {
-			server.send(frame);
-			return server.next();
-		};
-		const pick = (id: string) => request({ id, type: "get_model_picker", query });
-		expect(await pick("before")).toMatchObject({ success: true, data: { rows: [] } });
-		expect(await request({ id: "login", type: "login", providerId: provider })).toMatchObject({
-			id: "login",
-			success: true,
-			data: { providerId: provider },
-		});
-		expect(await pick("after")).toMatchObject({
-			success: true,
-			data: {
-				rows: [expect.objectContaining({ provider, id: modelId, thinking: expect.arrayContaining(["high"]) })],
-			},
-		});
-		expect(
-			await request({ id: "choose", type: "set_model", provider, modelId, thinkingLevel: "high" }),
-		).toMatchObject({
+		expect(await request({ type: "set_model", provider, modelId, thinkingLevel: "high" })).toMatchObject({
 			success: true,
 			data: { provider, id: modelId },
 		});
-		expect(await pick("again")).toMatchObject({
+		expect(await request({ type: "get_state" })).toMatchObject({
 			success: true,
-			data: { rows: [expect.objectContaining({ id: modelId })] },
-		});
-	} finally {
-		await server.close();
-	}
-}, 30_000);
-
-test("RPC picks a discovery-only model when login publishes its catalog after the credential", async () => {
-	const provider = "kiro";
-	const modelId = "discovered-kiro-fixture";
-	const key = encodeKiroCredential({ kind: "api_key", token: "ksk_fixture", region: "us-east-1" });
-	const server = await startRpcServer(["--no-session", "--offline", "--api-key", "fixture-initial-key"]);
-	try {
-		const pick = (id: string) => {
-			server.send({ id, type: "get_model_picker", query: `${provider}/${modelId}` });
-			return server.next();
-		};
-		expect(await pick("before")).toMatchObject({ success: true, data: { rows: [] } });
-		await server.importCredentials({
-			version: AUTH_EXPORT_VERSION,
-			credentials: [{ provider, credential: { type: "api_key", key, source: "login" } }],
-		});
-		expect(await pick("during")).toMatchObject({ success: true, data: { rows: [] } });
-
-		// The RPC process has already seen the credential. Only the cache changes now.
-		const model = buildModel({
-			provider,
-			id: modelId,
-			name: "Discovered Kiro fixture",
-			api: "kiro-api",
-			baseUrl: "https://q.us-east-1.amazonaws.com",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128_000,
-			maxTokens: 4096,
-		});
-		expect(
-			writeModelCache(
-				resolveModelCacheProviderId(provider, { apiKey: key }),
-				Date.now(),
-				[model],
-				true,
-				fingerprintStaticModels([], { authoritative: true }),
-				server.modelsDbPath,
-			),
-		).toBe("written");
-		expect(await pick("after")).toMatchObject({
-			success: true,
-			data: { rows: [expect.objectContaining({ provider, id: modelId })] },
+			data: { model: { provider, id: modelId }, configuredThinkingLevel: "high" },
 		});
 	} finally {
 		await server.close();
