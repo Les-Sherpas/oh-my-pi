@@ -6,6 +6,8 @@ import { selectorCandidates, stdioModelResolver } from "@oh-my-pi/pi-coding-agen
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { sse, textEvents, toolEvents } from "../../ai/test/fixtures/openai-responses-server";
+import { createCodexTestToken } from "../../ai/test/helpers/tai5";
+import { readSse } from "../../ai/test/helpers/tai7";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 
@@ -98,6 +100,167 @@ describe("auth-gateway stdio model resolver", () => {
 });
 
 describe.skipIf(process.platform === "win32")("auth-gateway stdio process", () => {
+	it.each(["json", "sse"])(
+		"replays same-model Codex %s output across exact Responses stdio invocations",
+		async format => {
+			using dir = TempDir.createSync("omp-gw-codex-replay-");
+			const token = createCodexTestToken();
+			const reasoning = {
+				type: "reasoning",
+				id: "rs_opaque",
+				summary: [],
+				encrypted_content: "opaque-fixture+/=",
+			};
+			const call = {
+				type: "function_call",
+				id: "fc_lookup",
+				call_id: "call_lookup",
+				name: "lookup",
+				arguments: "{}",
+				status: "completed",
+			};
+			const seen: { token: string | null; body: Record<string, unknown> }[] = [];
+			using server = Bun.serve({
+				port: 0,
+				hostname: "127.0.0.1",
+				async fetch(req) {
+					if (req.method === "GET") return Response.json({ data: [] });
+					const body = await req.json();
+					if (!isRecord(body)) return new Response(null, { status: 400 });
+					seen.push({ token: req.headers.get("authorization"), body });
+					return sse(
+						seen.length === 1
+							? [
+									{
+										type: "response.output_item.added",
+										output_index: 0,
+										item: { ...reasoning, encrypted_content: undefined },
+									},
+									{ type: "response.output_item.done", output_index: 0, item: reasoning },
+									{
+										type: "response.output_item.added",
+										output_index: 1,
+										item: { ...call, arguments: "", status: "in_progress" },
+									},
+									{ type: "response.output_item.done", output_index: 1, item: call },
+									{ type: "response.completed", response: { id: "resp_lookup", status: "completed" } },
+								]
+							: textEvents("Done", "resp_done"),
+					);
+				},
+			});
+			await Bun.write(
+				dir.join("models.yml"),
+				JSON.stringify({
+					providers: {
+						replay: {
+							api: "openai-codex-responses",
+							baseUrl: `${server.url.href}v1`,
+							apiKey: token,
+							models: ["primary", "other"].map(id => ({
+								id,
+								name: id,
+								reasoning: true,
+								input: ["text"],
+								contextWindow: 128_000,
+								maxTokens: 8192,
+								thinking: { mode: "effort", efforts: ["low", "high"] },
+							})),
+						},
+					},
+				}),
+			);
+			const tools = [{ type: "function", name: call.name, parameters: { type: "object", properties: {} } }];
+			const invoke = async (selector: string, input: unknown[], stream = false) => {
+				const proc = Bun.spawn([process.execPath, cliEntry, "auth-gateway", "stdio", "--exact-model"], {
+					cwd: dir.path(),
+					env: {
+						PATH: process.env.PATH,
+						HOME: dir.path(),
+						PI_CODING_AGENT_DIR: dir.path(),
+						OMP_DAEMON_DIR: dir.join("daemon"),
+					},
+					stdin: new Blob([
+						`${JSON.stringify({
+							id: 1,
+							path: "/v1/responses",
+							body: { model: selector, input, tools, reasoning: { effort: "low" }, stream },
+						})}\n`,
+					]),
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				const [stdout, stderr, status] = await Promise.all([
+					new Response(proc.stdout).text(),
+					new Response(proc.stderr).text(),
+					proc.exited,
+				]);
+				expect(status, stderr).toBe(0);
+				const [, reply] = Bun.JSONL.parse(stdout.trim()) as [
+					unknown,
+					{ status: number; body: string | { output: Record<string, unknown>[] } },
+				];
+				expect(reply.status, JSON.stringify(reply.body)).toBe(200);
+				if (typeof reply.body !== "string") return reply.body.output;
+				const frames = await readSse(new Response(reply.body).body!);
+				const terminal = frames.find(frame => frame.event === "response.completed");
+				const completed = terminal?.data.response as { output: Record<string, unknown>[] } | undefined;
+				expect(completed?.output).toEqual([reasoning, call]);
+				return frames.filter(frame => frame.event === "response.output_item.done").map(frame => frame.data.item);
+			};
+			const user = { role: "user", content: "Look up the fixture" };
+			const output = await invoke("replay/primary:high", [user], format === "sse");
+			expect(output).toMatchObject([
+				{ type: "reasoning", id: reasoning.id, encrypted_content: reasoning.encrypted_content },
+				{ type: "function_call", call_id: call.call_id, name: call.name },
+			]);
+			const result = { type: "function_call_output", call_id: call.call_id, output: "lookup result" };
+			const history = [user, ...output, result];
+			await invoke("replay/primary:high", history);
+			expect(seen[1]).toMatchObject({
+				token: `Bearer ${token}`,
+				body: {
+					model: "primary",
+					reasoning: { effort: "high" },
+					input: [
+						expect.objectContaining({ role: "user" }),
+						// Codex's store:false request transformer intentionally strips stored item IDs.
+						{ type: "reasoning", summary: [], encrypted_content: reasoning.encrypted_content },
+						{
+							type: "function_call",
+							call_id: call.call_id,
+							name: call.name,
+							arguments: call.arguments,
+							status: call.status,
+						},
+						result,
+					],
+				},
+			});
+
+			expect(output).toEqual([reasoning, call]);
+			if (format === "sse") return;
+
+			const normalized = [
+				expect.objectContaining({ role: "user" }),
+				{ type: "function_call", call_id: call.call_id, name: call.name, arguments: "{}" },
+				result,
+			];
+			await invoke("replay/other", history);
+			expect(seen[2]?.body).toMatchObject({ model: "other", reasoning: { effort: "low" } });
+			expect(seen[2]?.body.input).toEqual(normalized);
+
+			await invoke("replay/primary:high", [
+				user,
+				{ ...reasoning, encrypted_content: "not-an-issued-item" },
+				call,
+				result,
+			]);
+			expect(seen[3]?.body.input).toEqual(normalized);
+		},
+		15_000,
+	);
+
 	it("uses the chosen credential and strict tool without executing tools or falling back", async () => {
 		using dir = TempDir.createSync("omp-gw-exact-");
 		const seen: { token: string | null; body: Record<string, unknown> }[] = [];
