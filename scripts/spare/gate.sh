@@ -57,6 +57,7 @@ gate_ts() {
     scripts/hermetic-test-env.test.ts \
     packages/ai/test/auth-broker-disabled-credentials.test.ts \
     packages/ai/test/auth-broker-local-providers.test.ts \
+    packages/coding-agent/test/auth-gateway-stdio.test.ts \
     scripts/spare/spare.test.ts
 }
 
