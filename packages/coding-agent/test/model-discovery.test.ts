@@ -457,6 +457,8 @@ describe("ModelRegistry runtime discovery", () => {
 		rejectSecond = false;
 		await registry.refreshDiscoverableProviders(["gw"]);
 		expect(registry.find("gw", "second-model")).toBeDefined();
+		await registry.refresh("offline");
+		expect(registry.find("gw", "second-model")).toBeDefined();
 
 		await writer.credentials.remove("gw");
 		await registry.refreshIfStale("gw");

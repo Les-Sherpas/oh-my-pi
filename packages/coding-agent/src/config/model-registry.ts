@@ -1607,6 +1607,15 @@ export class ModelRegistry {
 		);
 	}
 
+	#hasCurrentDiscoveryResult(provider: string): boolean {
+		const state = this.#providerDiscoveryStates.get(provider);
+		return (
+			state?.source === "provider" ||
+			(state?.source === "cache" && !state.stale) ||
+			(state?.source === "models.dev" && !state.stale && state.status !== "unavailable")
+		);
+	}
+
 	#canReadCredentialScopedCache(provider: string): boolean {
 		return (
 			isCredentialScopedModelCacheProvider(provider) &&
@@ -1678,13 +1687,7 @@ export class ModelRegistry {
 			) {
 				continue;
 			}
-			const state = this.#providerDiscoveryStates.get(provider);
-			if (
-				!state ||
-				state.source === "provider" ||
-				(state.source === "cache" && !state.stale) ||
-				(state.source === "models.dev" && !state.stale && state.status !== "unavailable")
-			) {
+			if (!this.#providerDiscoveryStates.has(provider) || this.#hasCurrentDiscoveryResult(provider)) {
 				this.#externalCredentialChanges.delete(provider);
 			} else if (!retryingOffline) {
 				change.retryAt = Date.now() + DISCOVERY_RETRY_INTERVAL_MS;
@@ -3418,10 +3421,34 @@ export class ModelRegistry {
 		}
 		// Read provider endpoint overrides before a discovery pass resolves keys.
 		this.#reloadChangedDiscoveryConfig();
-		const pass = this.#runRuntimeDiscoveries(strategy, providerFilter, credentialScoped, forceLocalProbe);
+		const configMtime = this.#lastStaticLoadMtime;
+		const affected = new Map<string, { generation: number; retryAt: number }>();
+		for (const [provider, change] of this.#externalCredentialChanges) {
+			if ((!providerFilter || providerFilter.has(provider)) && this.#hasCredentialChange(provider)) {
+				affected.set(provider, change);
+			}
+		}
+		const pass = this.#runRuntimeDiscoveries(strategy, providerFilter, credentialScoped, forceLocalProbe, affected);
 		this.#runtimeDiscoveryPasses.set(pass, providerFilter);
 		try {
 			await pass;
+			if (
+				!reconcileCredential &&
+				strategy !== "offline" &&
+				affected.size > 0 &&
+				configMtime === this.#modelsConfigFile.getMtimeMs()
+			) {
+				// A normal retry can recover before the picker retries. Its own
+				// current result is authoritative for the next offline refresh.
+				for (const [provider, change] of affected) {
+					if (
+						this.#externalCredentialChanges.get(provider) === change &&
+						this.#hasCurrentDiscoveryResult(provider)
+					) {
+						this.#externalCredentialChanges.delete(provider);
+					}
+				}
+			}
 		} finally {
 			this.#runtimeDiscoveryPasses.delete(pass);
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
@@ -3509,13 +3536,9 @@ export class ModelRegistry {
 		providerFilter: ReadonlySet<string> | undefined,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 		forceLocalProbe: boolean,
+		affected: ReadonlyMap<string, unknown>,
 	): Promise<void> {
-		const affected = new Set(
-			[...this.#externalCredentialChanges.keys()].filter(
-				provider => (!providerFilter || providerFilter.has(provider)) && this.#hasCredentialChange(provider),
-			),
-		);
-		for (const provider of affected) {
+		for (const provider of affected.keys()) {
 			if (strategy !== "offline") this.#providerDiscoveryStates.delete(provider);
 		}
 		// Credential-scoped hydration composes a separate runtime layer. It may
@@ -3552,7 +3575,7 @@ export class ModelRegistry {
 			this.#discoverBuiltInProviderModels(strategy, providerFilter, credentialScoped, affected),
 		]);
 		// Logout need not have a discovery manager left to replace its old roster.
-		for (const provider of affected) builtInDiscovery.replaceRuntimeProviders.add(provider);
+		for (const provider of affected.keys()) builtInDiscovery.replaceRuntimeProviders.add(provider);
 		if (
 			startup &&
 			configuredDiscoveryResults.length === 0 &&
@@ -4192,7 +4215,7 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
-		affected: ReadonlySet<string>,
+		affected: Pick<ReadonlySet<string>, "has">,
 	): Promise<BuiltInDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#discoverableProviders.map(p => p.provider));
