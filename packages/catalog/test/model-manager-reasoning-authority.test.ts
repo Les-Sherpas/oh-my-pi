@@ -62,36 +62,43 @@ test("models.dev alone cannot replace a newly published provider roster", async 
 	});
 });
 
-test("models.dev alone preserves an expired provider roster and the usual discovery retry interval", async () => {
-	const providerId = "custom";
-	const live = spec("openai-completions", providerId, "provider-only");
-	const fallback = spec("openai-completions", providerId, "fallback-only");
-	await withTempDir(async dir => {
-		const cacheDbPath = path.join(dir, "models.db");
-		const time = Date.now();
-		let now = time;
-		let calls = 0;
-		const options = {
-			providerId,
-			cacheDbPath,
-			now: () => now,
-			dynamicModelsAuthoritative: true,
-			staticModels: [],
-			fetchDynamicModels: async () => (++calls === 1 ? [live] : null),
-			modelsDev: { fetch: async () => ({}), map: () => [fallback] },
-		};
-		await resolveProviderModels(options, "online");
-		now = time + 3 * 60 * 60 * 1000;
-		expect((await resolveProviderModels(options, "online-if-uncached")).models.map(model => model.id)).toEqual([
-			live.id,
-		]);
-		expect(readModelCache(providerId, 120_000, () => now, cacheDbPath)).toMatchObject({
-			fresh: true,
-			authoritative: false,
+test.each(["unchanged", "changed"] as const)(
+	"models.dev alone preserves the roster and retry interval with %s static models",
+	async staticCatalog => {
+		const providerId = "custom";
+		const live = spec("openai-completions", providerId, "provider-only");
+		const fallback = spec("openai-completions", providerId, "fallback-only");
+		await withTempDir(async dir => {
+			const cacheDbPath = path.join(dir, "models.db");
+			const time = Date.now();
+			let now = time;
+			let calls = 0;
+			const options = {
+				providerId,
+				cacheDbPath,
+				now: () => now,
+				dynamicModelsAuthoritative: true,
+				staticModels: [spec("openai-completions", providerId, "bundled-before")],
+				fetchDynamicModels: async () => (++calls === 1 ? [live] : null),
+				modelsDev: { fetch: async () => ({}), map: () => [fallback] },
+			};
+			await resolveProviderModels(options, "online");
+			const current =
+				staticCatalog === "unchanged"
+					? options
+					: { ...options, staticModels: [spec("openai-completions", providerId, "bundled-after")] };
+			now = time + 3 * 60 * 60 * 1000;
+			expect((await resolveProviderModels(current, "online-if-uncached")).models.map(model => model.id)).toEqual([
+				live.id,
+			]);
+			expect(readModelCache(providerId, 120_000, () => now, cacheDbPath)).toMatchObject({
+				fresh: true,
+				authoritative: false,
+			});
+			const retry = (await resolveProviderModels(current, "online-if-uncached")).models.map(model => model.id);
+			expect(retry).toContain(live.id);
+			expect(retry).not.toContain(fallback.id);
+			expect(calls).toBe(2);
 		});
-		expect((await resolveProviderModels(options, "online-if-uncached")).models.map(model => model.id)).toEqual([
-			live.id,
-		]);
-		expect(calls).toBe(2);
-	});
-});
+	},
+);
