@@ -425,7 +425,7 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 
 	test("refreshIfStale adopts logins and external discovery without replacing unrelated live models", async () => {
-		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
+		writeRawModelsJson({ gw: { ...provider(GW, "openai-models-list"), models: [{ id: "pinned-model" }] } });
 		let served = ["old-model"];
 		const fetch = routes({ [`${GW}/v1/models`]: () => ({ data: served.map(id => ({ id })) }) });
 		const startedAt = Date.now();
@@ -456,18 +456,23 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(await session.refreshIfStale()).toBe(true);
 			await expectLiveHeader();
 
-			served = ["old-model", "new-model"];
-			await newRegistry(fetch).refresh("online");
+			setSystemTime(new Date(startedAt + 3 * hour));
+			expect(await session.refreshIfStale()).toBe(false);
+			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(1);
+			await expectLiveHeader();
+			served = ["new-model"];
+			await newRegistry(fetch).refreshDiscoverableProviders(["gw"], "online");
 			// A legacy session publishes through SQLite without tagging the originating process.
 			using db = new Database(cacheDbPath);
 			db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id LIKE 'gw:%'");
 
-			setSystemTime(new Date(startedAt + 3 * hour));
 			expect(session.find("gw", "new-model")).toBeUndefined();
-			session.suppressSelector("gw/old-model", startedAt + 4 * hour);
+			session.suppressSelector("gw/user-suppressed", startedAt + 4 * hour);
 			expect(await session.refreshIfStale()).toBe(true);
 			expect(session.find("gw", "new-model")).toBeDefined();
-			expect(session.isSelectorSuppressed("gw/old-model")).toBe(true);
+			expect(session.find("gw", "old-model")).toBeUndefined();
+			expect(session.find("gw", "pinned-model")).toBeDefined();
+			expect(session.isSelectorSuppressed("gw/user-suppressed")).toBe(true);
 			await expectLiveHeader();
 			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(2);
 			expect(await session.refreshIfStale()).toBe(false);
@@ -523,29 +528,42 @@ describe("ModelRegistry runtime discovery", () => {
 			);
 		publish("native-original");
 		const session = newRegistry(offline);
+		const sharedSpec = { input: ["text"] as ["text"], cost: ZERO_COST, contextWindow: 4096, maxTokens: 512 };
 		const fetchDynamicModels = vi.fn(async () => [
-			{
-				id: "extension-live",
-				name: "Extension Live",
-				input: ["text"] as ["text"],
-				cost: ZERO_COST,
-				contextWindow: 4096,
-				maxTokens: 512,
-				headers: { "x-fixture-route": "extension" },
-			},
+			{ ...sharedSpec, id: "extension-live", name: "Extension Live", headers: { "x-fixture-route": "extension" } },
+			{ ...sharedSpec, id: "extension-persisted", name: "Extension Persisted" },
 		]);
-		session.registerProvider(providerId, { baseUrl, api: "kiro-api", fetchDynamicModels });
+		const registration = { baseUrl, api: "kiro-api" as const, fetchDynamicModels };
+		session.registerProvider(providerId, registration);
 		await session.refreshRuntimeProviders("online-if-uncached");
-		expect(providerIds(session, providerId)).toEqual(["extension-live", "native-original"]);
+		expect(providerIds(session, providerId)).toEqual(["extension-live", "extension-persisted", "native-original"]);
 
 		publish("native-published");
 		using db = new Database(cacheDbPath);
 		db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id = ?", [namespace]);
 		await session.refreshIfStale();
 
-		expect(providerIds(session, providerId)).toEqual(["extension-live", "native-published"]);
+		expect(providerIds(session, providerId)).toEqual(["extension-live", "extension-persisted", "native-published"]);
 		const headers = await session.find(providerId, "extension-live")?.resolveHeaders?.();
 		expect(new Headers(headers).get("x-fixture-route")).toBe("extension");
+		expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
+
+		// A second view can restore the cacheable extension row under this key,
+		// but not the row whose live headers cannot be persisted.
+		const second = newRegistry(offline);
+		second.registerProvider(providerId, registration);
+		await second.refreshRuntimeProviders("offline");
+		expect(providerIds(second, providerId)).toEqual(["extension-persisted", "native-published"]);
+
+		const publisher = newRegistry(offline);
+		publisher.registerProvider(providerId, {
+			...registration,
+			fetchDynamicModels: async () => [{ ...sharedSpec, id: "extension-published", name: "Extension Published" }],
+		});
+		await publisher.refreshRuntimeProviders("online");
+		db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id LIKE 'kiro:extension-v1:%'");
+		await session.refreshIfStale();
+		expect(providerIds(session, providerId)).toEqual(["extension-published", "native-published"]);
 		expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
 
 		await authStorage.credentials.set(providerId, {
@@ -556,6 +574,53 @@ describe("ModelRegistry runtime discovery", () => {
 		await session.refreshIfStale();
 		expect(providerIds(session, providerId)).toEqual([]);
 		expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
+	});
+
+	test("refreshIfStale exposes only published Codex account access and never discovers a newly pooled account", async () => {
+		const providerId = "openai-codex";
+		const authPath = path.join(tempDir, "shared-auth.db");
+		authStorage.close();
+		authStorage = await AuthStorage.create(authPath);
+		const writer = await AuthStorage.create(authPath);
+		try {
+			const modelId = "fixture-codex-account-model";
+			const login = (accountId: string) => ({
+				type: "oauth" as const,
+				accountId,
+				access: `fixture-access-${accountId}`,
+				refresh: `fixture-refresh-${accountId}`,
+				expires: Date.now() + 3_600_000,
+			});
+			await authStorage.credentials.upsert(providerId, login("account-a"));
+			const fetch = routes({ [`${CODEX_MODELS}*`]: codexRoster(modelId) });
+			const session = newRegistry(fetch);
+			await session.refreshDiscoverableProviders([providerId], "online");
+			expect(session.find(providerId, modelId)?.accountAccess).toHaveProperty("account-a");
+
+			await writer.credentials.upsert(providerId, login("account-b"));
+			await session.refreshIfStale();
+			expect(session.find(providerId, modelId)?.accountAccess).not.toHaveProperty("account-b");
+			expect(fetch.to(CODEX_MODELS)).toHaveLength(1);
+
+			await writer.credentials.remove(providerId);
+			await writer.credentials.upsert(providerId, login("account-b"));
+			await session.refreshIfStale();
+			expect(session.find(providerId, modelId)).toBeUndefined();
+			expect(fetch.to(CODEX_MODELS)).toHaveLength(1);
+
+			await new ModelRegistry(writer, modelsJsonPath, { fetch }).refreshDiscoverableProviders(
+				[providerId],
+				"online",
+			);
+			using db = new Database(cacheDbPath);
+			db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id LIKE 'openai-codex:%'");
+			await session.refreshIfStale();
+			expect(session.find(providerId, modelId)?.accountAccess).toHaveProperty("account-b");
+			expect(session.find(providerId, modelId)?.accountAccess).not.toHaveProperty("account-a");
+			expect(fetch.to(CODEX_MODELS)).toHaveLength(2);
+		} finally {
+			writer.close();
+		}
 	});
 
 	test("refreshIfStale removes the materialized GitLab Duo Agent workspace roster on key rotation and logout", async () => {
