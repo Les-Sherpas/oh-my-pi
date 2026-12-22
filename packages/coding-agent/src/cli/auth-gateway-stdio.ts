@@ -173,18 +173,17 @@ export async function runAuthGatewayStdio(exactModel = false): Promise<void> {
 		if (exact && Array.isArray(body.tools) && body.tools.length > 0) {
 			const compat = exact.model.compat;
 			const rejectsToolChoice = compat && "supportsToolChoice" in compat && compat.supportsToolChoice === false;
-			const toolChoice = body.tool_choice;
-			if (
-				exact.model.supportsTools === false ||
-				(rejectsToolChoice && toolChoice !== undefined && toolChoice !== "auto")
-			) {
+			// Only Responses has this string choice; other routes keep their own wire format and prior guard.
+			const automaticResponsesChoice =
+				path === "/v1/responses" && (body.tool_choice === undefined || body.tool_choice === "auto");
+			if (exact.model.supportsTools === false || (rejectsToolChoice && !automaticResponsesChoice)) {
 				return Response.json(
 					{ error: { message: `Model "${selector}" does not support tool calls`, type: "invalid_request_error" } },
 					{ status: 400 },
 				);
 			}
 			// These models can choose tools by default but cannot accept an explicit choice.
-			if (rejectsToolChoice && toolChoice === "auto") delete body.tool_choice;
+			if (rejectsToolChoice && body.tool_choice === "auto") delete body.tool_choice;
 		}
 		const reasoning = exact?.effort
 			? { ...(isRecord(body.reasoning) ? body.reasoning : {}), effort: exact.effort }

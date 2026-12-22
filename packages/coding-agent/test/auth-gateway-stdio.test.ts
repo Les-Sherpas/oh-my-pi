@@ -217,6 +217,19 @@ describe.skipIf(process.platform === "win32")("auth-gateway stdio process", () =
 				}),
 			);
 		}
+		requests.push(
+			JSON.stringify({
+				id: "messages-string-choice",
+				path: "/v1/messages",
+				body: {
+					model: nativeModel,
+					messages: [{ role: "user", content: "Synthetic ticket" }],
+					tools: [{ name: "ticket_state", input_schema: parameters }],
+					tool_choice: "auto",
+					max_tokens: 4096,
+				},
+			}),
+		);
 		const proc = Bun.spawn([process.execPath, cliEntry, "auth-gateway", "stdio", "--exact-model"], {
 			cwd: dir.path(),
 			env: {
@@ -272,6 +285,7 @@ describe.skipIf(process.platform === "win32")("auth-gateway stdio process", () =
 				body: { error: { message: `Model "${nativeModel}" does not support tool calls` } },
 			});
 		}
+		expect(byId.get("messages-string-choice")?.status).toBe(400);
 		expect(byId.get("native-empty")).toMatchObject({
 			status: 200,
 			body: { model: nativeModel, status: "completed", output: [{ type: "message" }] },
