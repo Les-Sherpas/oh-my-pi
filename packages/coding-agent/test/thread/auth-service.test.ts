@@ -138,11 +138,22 @@ describe("auth thread service", () => {
 		await probe.watchGenerations();
 		await storeAccounts();
 		// Frames to the worker are ordered: the listener call lands before this read.
-		expect((await probe.generations()).at(-1)).toBe(storage.credentials.generation);
+		expect((await probe.generations()).at(-1)).toEqual({
+			generation: storage.credentials.generation,
+			changedProviders: [PROVIDER],
+		});
+
+		const replacement = await SqliteAuthCredentialStore.open(":memory:");
+		await replacement.upsertAuthCredential("replacement-provider", { type: "api_key", key: "fixture" });
+		await storage.replaceStore(replacement);
+		expect((await probe.generations()).at(-1)).toEqual({
+			generation: storage.credentials.generation,
+			changedProviders: ["replacement-provider", PROVIDER],
+		});
 
 		await probe.unwatchGenerations();
 		const seen = (await probe.generations()).length;
-		await storage.credentials.remove(PROVIDER);
+		await storage.credentials.remove("replacement-provider");
 		expect((await probe.generations()).length).toBe(seen);
 	});
 
