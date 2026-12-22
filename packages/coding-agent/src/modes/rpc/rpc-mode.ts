@@ -109,7 +109,7 @@ import { startMcpReauth, testMcpServers } from "./rpc-mcp";
 import { RpcComposerPredictions } from "./rpc-composer-prediction";
 import { RpcGoalController } from "./rpc-goal";
 import { RpcPlanController } from "./rpc-plan";
-import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
+import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker, type RpcModelPickerResult } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
 import { RpcOutputWriter, streamDeltaOf } from "./rpc-output";
@@ -1089,7 +1089,38 @@ export async function openRpcSession(
 	};
 }
 
-type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels" | "modelRegistry">;
+type RpcModelRefreshSession = Pick<AgentSession, "refreshScopedModels"> & {
+	modelRegistry: Pick<AgentSession["modelRegistry"], "refreshIfStale" | "availableCatalogRevision">;
+};
+type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels" | "modelRegistry" | "refreshScopedModels">;
+
+const rpcModelCatalogRevisions = new WeakMap<RpcModelRefreshSession, object>();
+
+async function reconcileRpcModelScope(session: RpcModelRefreshSession): Promise<void> {
+	const revision = session.modelRegistry.availableCatalogRevision;
+	if (revision !== undefined && rpcModelCatalogRevisions.get(session) === revision) return;
+	await session.refreshScopedModels();
+	if (revision !== undefined && session.modelRegistry.availableCatalogRevision === revision) {
+		rpcModelCatalogRevisions.set(session, revision);
+	}
+}
+
+async function refreshRpcModelScope(session: RpcModelRefreshSession, provider?: string): Promise<boolean> {
+	const changed = await session.modelRegistry.refreshIfStale(provider);
+	await reconcileRpcModelScope(session);
+	return changed;
+}
+
+/** Query the native picker after reconciling its catalog and configured scope. */
+export async function queryRpcModelPicker(
+	session: RpcModelRefreshSession,
+	picker: Pick<RpcModelPicker, "query">,
+	query: string,
+	limit: number,
+): Promise<RpcModelPickerResult> {
+	await refreshRpcModelScope(session);
+	return picker.query(query, limit);
+}
 
 /**
  * The available model with exactly this provider and id. Models missing from
@@ -1099,10 +1130,12 @@ type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels" | "modelReg
  * stalled behind unrelated discovery.
  */
 async function findRpcModel(session: RpcModelLookupSession, provider: string, modelId: string) {
+	const refreshed = await refreshRpcModelScope(session, provider);
 	const find = () => session.getAvailableModels().find(m => m.provider === provider && m.id === modelId);
 	const model = find();
-	if (model) return model;
+	if (model || refreshed) return model;
 	await session.modelRegistry.awaitBackgroundRefresh();
+	await refreshRpcModelScope(session, provider);
 	return find();
 }
 
@@ -2743,6 +2776,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "get_state": {
 				// A goal exit triggered by the last turn restores tools asynchronously; report after it.
 				await goalController.settled();
+				await reconcileRpcModelScope(session);
 				const queuedMessages = session.getQueuedMessages();
 				const advisorOverview = session.getAdvisorStatusOverview();
 				const state: RpcSessionState = {
@@ -3043,6 +3077,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "cycle_model": {
+				await refreshRpcModelScope(session);
 				const result = await session.cycleModel();
 				if (!result) {
 					return success(id, "cycle_model", null);
@@ -3051,7 +3086,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_available_models": {
-				await session.modelRegistry.awaitBackgroundRefresh();
+				await refreshRpcModelScope(session);
 				const models = session.getAvailableModels();
 				return success(id, "get_available_models", { models });
 			}
@@ -3061,8 +3096,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!Number.isInteger(limit) || limit < 1) {
 					return error(id, "get_model_picker", "`limit` must be a positive integer.");
 				}
-				await session.modelRegistry.awaitBackgroundRefresh();
-				return success(id, "get_model_picker", modelPicker.query(command.query ?? "", limit));
+				return success(
+					id,
+					"get_model_picker",
+					await queryRpcModelPicker(session, modelPicker, command.query ?? "", limit),
+				);
 			}
 
 			// =================================================================
@@ -3070,11 +3108,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "set_thinking_level": {
+				await reconcileRpcModelScope(session);
 				session.setThinkingLevel(command.level);
 				return success(id, "set_thinking_level");
 			}
 
 			case "cycle_thinking_level": {
+				await reconcileRpcModelScope(session);
 				const level = session.cycleThinkingLevel();
 				if (!level) {
 					return success(id, "cycle_thinking_level", null);
@@ -3083,6 +3123,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_available_thinking_levels": {
+				await reconcileRpcModelScope(session);
 				// Pi-compatible discovery: the selectable levels for the live model,
 				// including `off` (which `set_thinking_level` accepts but the
 				// effort-only helper excludes). OMP-only `auto`/`inherit` are

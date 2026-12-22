@@ -155,7 +155,10 @@ export type WireRedeemResetCreditOptions = Omit<RedeemResetCreditOptions, "baseU
 export type AuthStorageProtocol = {
 	"credentials.generation": RpcMethod<[], number>;
 	/** Returns a sync unsubscribe (`rpcSync`). */
-	"credentials.onGeneration": RpcMethod<[listener: (generation: number) => void], () => void>;
+	"credentials.onGeneration": RpcMethod<
+		[listener: (generation: number, externalProvider?: string) => void],
+		() => void
+	>;
 	/** Returns a sync unsubscribe (`rpcSync`). */
 	"credentials.onDisabled": RpcMethod<
 		[listener: (event: CredentialDisabledEvent) => void | Promise<void>],
@@ -440,7 +443,7 @@ export type ModelRegistryProtocol = {
 	/** Sync. */
 	isBackgroundRefreshPending: RpcMethod<[], boolean>;
 	awaitBackgroundRefresh: RpcMethod<[], void>;
-	refreshIfStale: RpcMethod<[], boolean>;
+	refreshIfStale: RpcMethod<[provider?: string], boolean>;
 	awaitInitialBackgroundRefresh: RpcMethod<[signal?: AbortSignal], void>;
 };
 

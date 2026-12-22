@@ -4,7 +4,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
 import type { BlockStoreHealth } from "./blocks";
 import type { AccountPolicies } from "./policy";
-import type { CredentialSources } from "./sources";
+import { type CredentialSources, isLentId } from "./sources";
 import type { AuthCredentialStore } from "./store";
 import { REMOTE_REFRESH_SENTINEL } from "./types";
 import type {
@@ -80,9 +80,22 @@ export function authCredentialEquals(left: AuthCredential, right: AuthCredential
 	);
 }
 
-function storedCredentialArraysEqual(left: StoredCredential[], right: StoredCredential[]): boolean {
-	if (left.length !== right.length) return false;
-	for (let index = 0; index < left.length; index += 1) {
+/** The sourced store appends lent rows after the durable rows. */
+function persistedCredentialCount(entries: StoredCredential[]): number {
+	let count = entries.length;
+	while (count > 0 && isLentId(entries[count - 1].id)) count--;
+	return count;
+}
+
+function storedCredentialArraysEqual(
+	left: StoredCredential[],
+	right: StoredCredential[],
+	persistedOnly = false,
+): boolean {
+	const leftLength = persistedOnly ? persistedCredentialCount(left) : left.length;
+	const rightLength = persistedOnly ? persistedCredentialCount(right) : right.length;
+	if (leftLength !== rightLength) return false;
+	for (let index = 0; index < leftLength; index += 1) {
 		const leftEntry = left[index];
 		const rightEntry = right[index];
 		if (!leftEntry || !rightEntry) return false;
@@ -123,10 +136,12 @@ export class CredentialPool implements CredentialsApi {
 	 */
 	#pendingDisabledEvents: CredentialDisabledEvent[] = [];
 	#generation = 1;
-	#generationListeners: Set<(generation: number) => void> = new Set();
+	#generationListeners: Set<(generation: number, externalProvider?: string) => void> = new Set();
 	#closed = false;
-	/** The reload a {@link CredentialPool.poll} started for an external commit, joined by concurrent polls. */
-	#externalReload: Promise<boolean> | undefined;
+	/** The current snapshot read; resolves to whether it adopted a peer revision. */
+	#snapshotReload: Promise<boolean> | undefined;
+	/** A consumed peer revision stays pending until its snapshot is installed. */
+	#externalReloadPending = false;
 
 	#store: AuthCredentialStore;
 	#options: CredentialPoolOptions;
@@ -182,32 +197,32 @@ export class CredentialPool implements CredentialsApi {
 	 * Reload state after another process commits to the backing store, then
 	 * notify snapshot consumers even when only credential blocks changed.
 	 *
-	 * The store reports a commit once, to the first poll that asks. A poll made
-	 * while that poll is still reloading waits for its reload (and then polls
-	 * again) instead of returning `false` over a half-reloaded pool.
+	 * The store reports each commit only once. Wait for any snapshot read that
+	 * may already have observed it, then check for commits made during that read.
 	 */
 	async poll(): Promise<boolean> {
-		const inFlight = this.#externalReload;
+		const inFlight = this.#snapshotReload;
 		if (inFlight) {
 			const reloaded = await inFlight;
 			return (await this.poll()) || reloaded;
 		}
-		const pollExternalChanges = this.#store.pollExternalChanges?.bind(this.#store);
-		if (!pollExternalChanges?.()) return false;
-		const reload = this.#reloadExternalCommit();
-		this.#externalReload = reload;
-		try {
-			return await reload;
-		} finally {
-			if (this.#externalReload === reload) this.#externalReload = undefined;
-		}
+		if (!this.#externalReloadPending && !this.#consumeExternalRevision()) return false;
+		return this.#startReload();
 	}
 
-	async #reloadExternalCommit(): Promise<boolean> {
-		const previousGeneration = this.#generation;
-		await this.reload();
-		if (this.#generation === previousGeneration) this.bump("external-store");
+	#consumeExternalRevision(): boolean {
+		if (!this.#store.pollExternalChanges?.()) return false;
+		this.#externalReloadPending = true;
 		return true;
+	}
+
+	#startReload(): Promise<boolean> {
+		this.#snapshotReload = Promise.resolve()
+			.then(() => this.#reloadSnapshot())
+			.finally(() => {
+				this.#snapshotReload = undefined;
+			});
+		return this.#snapshotReload;
 	}
 
 	/**
@@ -253,19 +268,19 @@ export class CredentialPool implements CredentialsApi {
 		this.#generation = previous.#generation;
 	}
 
-	onGeneration(listener: (generation: number) => void): () => void {
+	onGeneration(listener: (generation: number, externalProvider?: string) => void): () => void {
 		this.#generationListeners.add(listener);
 		return () => {
 			this.#generationListeners.delete(listener);
 		};
 	}
 
-	bump(reason: string, localMutation = true): void {
+	bump(reason: string, localMutation = true, externalProvider?: string): void {
 		this.#generation += 1;
 		if (localMutation) this.#store.acknowledgeLocalChanges?.();
 		for (const listener of Array.from(this.#generationListeners)) {
 			try {
-				listener(this.#generation);
+				listener(this.#generation, externalProvider);
 			} catch (error) {
 				logger.debug("AuthStorage generation listener failed", {
 					reason,
@@ -309,12 +324,24 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	/**
-	 * Reload credentials from storage.
+	 * Reload credentials from storage, reporting peer writes even if a poll has
+	 * not discovered them yet.
 	 */
 	async reload(): Promise<void> {
+		while (this.#snapshotReload) await this.#snapshotReload;
+		await this.#startReload();
+	}
+
+	async #reloadSnapshot(): Promise<boolean> {
+		const previousGeneration = this.#generation;
 		let records: StoredAuthCredential[];
 		try {
-			records = this.#store.listAuthCredentials();
+			if (!this.#externalReloadPending) this.#consumeExternalRevision();
+			// A peer may commit on either side of the list's snapshot. If the
+			// revision advances during the read, list again before publishing.
+			do {
+				records = this.#store.listAuthCredentials();
+			} while (this.#consumeExternalRevision());
 		} catch (err) {
 			// Latch + surface repair guidance on corruption, but still fail the
 			// reload: silently continuing with zero credentials would log the
@@ -342,14 +369,19 @@ export class CredentialPool implements CredentialsApi {
 		}
 
 		// Reload only adopts persisted rows. pruneDuplicates acknowledges its own deletes.
+		const external = this.#externalReloadPending;
 		const removedProviders = new Set(this.#loaded.keys());
 		for (const [provider, entries] of dedupedGrouped) {
-			this.replace(provider, entries, false);
+			this.replace(provider, entries, false, external);
 			removedProviders.delete(provider);
 		}
 		for (const provider of removedProviders) {
-			this.replace(provider, [], false);
+			this.replace(provider, [], false, external);
 		}
+		// Blocks can change the store revision without changing any provider's rows.
+		if (external && this.#generation === previousGeneration) this.bump("external-store", false);
+		this.#externalReloadPending = false;
+		return external;
 	}
 
 	/**
@@ -372,13 +404,16 @@ export class CredentialPool implements CredentialsApi {
 	 * @param provider - Provider name (e.g., "anthropic", "openai")
 	 * @param stored - Array of stored credentials to cache
 	 */
-	replace(provider: string, stored: StoredCredential[], localMutation = true): void {
+	replace(provider: string, stored: StoredCredential[], localMutation = true, external = false): void {
+		// Compare durable rows before updating the snapshot: a pause or lent login
+		// can change the visible cache without any persisted change to this provider.
+		const externalChange = external && !storedCredentialArraysEqual(this.#loaded.get(provider) ?? [], stored, true);
 		if (stored.length === 0) {
 			this.#loaded.delete(provider);
 		} else {
 			this.#loaded.set(provider, stored);
 		}
-		this.#cache(provider, stored, localMutation);
+		this.#cache(provider, stored, localMutation, externalChange);
 	}
 
 	/**
@@ -394,7 +429,7 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	/** Caches `stored` for `provider` unless it is paused, bumping the generation on change. */
-	#cache(provider: string, stored: StoredCredential[], localMutation = true): void {
+	#cache(provider: string, stored: StoredCredential[], localMutation = true, external = false): void {
 		const credentials = providerPauseReason(provider) === undefined ? stored : [];
 		const current = this.#data.get(provider) ?? [];
 		if (storedCredentialArraysEqual(current, credentials)) return;
@@ -413,7 +448,7 @@ export class CredentialPool implements CredentialsApi {
 		} else {
 			this.#data.set(provider, credentials);
 		}
-		this.bump("credentials", localMutation);
+		this.bump("credentials", localMutation, external ? provider : undefined);
 	}
 
 	noteBearer(provider: string, bearer: string, credentialId: number | undefined): void {

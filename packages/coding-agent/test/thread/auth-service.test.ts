@@ -134,6 +134,39 @@ describe("auth thread service", () => {
 		expect(storage.sessions.permits(PROVIDER, "orphan", a)).toBe(true);
 	});
 
+	it("reconciles an external login when the worker requests that provider's roster", async () => {
+		const modelsPath = path.join(tempDir, "external-models.json");
+		await Bun.write(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					"unit-dynamic": {
+						baseUrl: "https://unit-dynamic.example.invalid",
+						api: "openai-completions",
+						discovery: { type: "openai-models-list" },
+					},
+				},
+			}),
+		);
+		const owner = new ModelRegistry(storage, modelsPath, {
+			cacheDbPath: path.join(tempDir, "dynamic.db"),
+			fetch: async (_input, init) =>
+				new Headers(init?.headers).get("authorization") === "Bearer fixture-key"
+					? Response.json({ data: [{ id: "unit-live" }] })
+					: new Response(null, { status: 401 }),
+		});
+		expect(await probe.refreshRoster(owner, "unit-dynamic", "unit-live")).toBe(false);
+		const writer = await AuthStorage.create(path.join(tempDir, "agent.db"));
+		try {
+			await writer.credentials.set("unit-dynamic", { type: "api_key", key: "fixture-key" });
+			expect(await probe.refreshRoster(owner, "unrelated", "unit-live")).toBe(false);
+			expect(owner.find("unit-dynamic", "unit-live")).toBeUndefined();
+			expect(await probe.refreshRoster(owner, "unit-dynamic", "unit-live")).toBe(true);
+		} finally {
+			writer.close();
+		}
+	});
+
 	it("delivers main credential events to worker listeners until they unsubscribe", async () => {
 		await probe.watchGenerations();
 		await storeAccounts();

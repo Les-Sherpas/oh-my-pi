@@ -1,5 +1,11 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { mkdir } from "node:fs/promises";
 import * as path from "node:path";
+import { Effort, type Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { AUTH_EXPORT_VERSION, type AuthExport } from "@oh-my-pi/pi-coding-agent/commands/auth";
+import { rebuildScopedModels } from "@oh-my-pi/pi-coding-agent/main";
 import {
 	pageRpcEntries,
 	RpcEntriesPageError,
@@ -7,13 +13,14 @@ import {
 	selectRpcEntries,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
 import { encodeRpcFrame, MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
-import { RpcWordPredictor } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { queryRpcModelPicker, RpcWordPredictor } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { RpcModelPicker } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import type { TextPrediction } from "@oh-my-pi/pi-coding-agent/predict/client";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
-import { userMessage } from "./helpers/agent-session-8";
+import { sonnet, userMessage, useSessionHarness } from "./helpers/agent-session-8";
 
 const chain = (count: number): SessionEntry[] =>
 	Array.from({ length: count }, (_, index) => ({
@@ -216,6 +223,56 @@ describe("RPC durable history (persisted SessionManager)", () => {
 	});
 });
 
+describe("RPC model picker scope", () => {
+	const harness = useSessionHarness();
+
+	test("reconciles each RPC scope and active effort after discovery already finished", async () => {
+		const initial: Model = {
+			...sonnet(),
+			thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
+		};
+		const replacement: Model = { ...initial, thinking: { mode: "effort", efforts: [Effort.Low] } };
+		const other = getBundledModel("anthropic", "claude-opus-4-5");
+		if (!other) throw new Error("Missing fallback fixture model");
+		let catalog = [initial, other];
+		spyOn(harness.modelRegistry, "getAvailable").mockImplementation(() => catalog);
+		spyOn(harness.modelRegistry, "find").mockImplementation((provider, id) => {
+			return catalog.find(model => model.provider === provider && model.id === id);
+		});
+		Object.defineProperty(harness.modelRegistry, "availableCatalogRevision", {
+			configurable: true,
+			get: () => catalog,
+		});
+		spyOn(harness.modelRegistry, "refreshIfStale").mockResolvedValue(false);
+		const parsed = parseArgs(["--models", `anthropic/${initial.id}`]);
+		const scopedSession = (level: Effort.High | "auto") => {
+			const { session, settings } = harness.create({
+				model: initial,
+				config: { scopedModels: [{ model: initial }] },
+			});
+			session.setScopedModelsRefresher(async () => {
+				await rebuildScopedModels(session, parsed, session.modelRegistry, settings);
+			});
+			session.setThinkingLevel(level);
+			const picker = new RpcModelPicker(session);
+			return { session, pick: () => queryRpcModelPicker(session, picker, "", 100) };
+		};
+		const fixed = scopedSession(Effort.High);
+		const automatic = scopedSession("auto");
+
+		for (const { pick } of [fixed, automatic]) {
+			expect((await pick()).rows).toMatchObject([{ id: initial.id, thinking: ["auto", "off", "low", "high"] }]);
+		}
+		catalog = [replacement, other];
+		for (const { session, pick } of [fixed, automatic]) {
+			expect((await pick()).rows).toMatchObject([{ id: initial.id, thinking: ["auto", "off", "low"] }]);
+			expect(session.model?.thinking).toEqual(replacement.thinking);
+		}
+		expect(fixed.session.configuredThinkingLevel()).toBe(Effort.Low);
+		expect(automatic.session.configuredThinkingLevel()).toBe("auto");
+	});
+});
+
 type RpcFrame = Record<string, unknown>;
 
 /**
@@ -227,6 +284,7 @@ interface RpcServer {
 	send(frame: object): void;
 	sendRaw(line: string): void;
 	next(): Promise<RpcFrame>;
+	importCredentials(data: AuthExport): Promise<void>;
 	close(): Promise<void>;
 }
 
@@ -235,12 +293,37 @@ interface RpcServer {
  * @param sessionArgs CLI flags choosing the session; defaults to no persisted session.
  * @returns The server handle.
  */
-async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise<RpcServer> {
+async function startRpcServer(
+	sessionArgs: string[] = ["--no-session"],
+	discovery?: { preload: string; models: string },
+): Promise<RpcServer> {
 	const temp = await TempDir.create("rpc-compatible-primitives-");
+	const cliPath = path.join(import.meta.dir, "..", "src", "cli.ts");
+	if (discovery) {
+		await mkdir(temp.join("agent"));
+		await Bun.write(temp.join("agent", "models.yml"), discovery.models);
+	}
+	const preloadArgs = discovery ? ["--preload", discovery.preload] : [];
+	const context = {
+		cwd: temp.path(),
+		env: {
+			PATH: Bun.env.PATH,
+			HOME: temp.join("home"),
+			PI_CODING_AGENT_DIR: temp.join("agent"),
+			XDG_CONFIG_HOME: temp.join("config"),
+			XDG_DATA_HOME: temp.join("data"),
+			XDG_CACHE_HOME: temp.join("cache"),
+			CI: "true",
+			PI_NO_TITLE: "1",
+			// NODE_ENV isolates the credential vault without disabling registry discovery in CLI entrypoints.
+			...(discovery ? { NODE_ENV: "test" } : { PI_TEST_RUNTIME: "1" }),
+		},
+	};
 	const child = Bun.spawn(
 		[
 			process.execPath,
-			path.join(import.meta.dir, "..", "src", "cli.ts"),
+			...preloadArgs,
+			cliPath,
 			"--mode",
 			"rpc",
 			"--no-extensions",
@@ -252,24 +335,7 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 			"--model",
 			"claude-sonnet-4-5",
 		],
-		{
-			cwd: temp.path(),
-			env: {
-				PATH: Bun.env.PATH,
-				HOME: temp.join("home"),
-				PI_CODING_AGENT_DIR: temp.join("agent"),
-				XDG_CONFIG_HOME: temp.join("config"),
-				XDG_DATA_HOME: temp.join("data"),
-				XDG_CACHE_HOME: temp.join("cache"),
-				CI: "true",
-				PI_NO_TITLE: "1",
-				// Test runtime: keeps the child off the OS keychain.
-				PI_TEST_RUNTIME: "1",
-			},
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "pipe",
-		},
+		{ ...context, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
 	);
 	const stderr = new Response(child.stderr).text().catch(() => "");
 	const frames = readJsonl<unknown>(child.stdout)[Symbol.asyncIterator]();
@@ -287,6 +353,16 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 				if (isRecord(value) && value.type === "response") return value;
 			}
 		},
+		importCredentials: async data => {
+			const writer = Bun.spawn([process.execPath, ...preloadArgs, cliPath, "auth", "import", "-"], {
+				...context,
+				stdin: new Blob([JSON.stringify(data)]),
+				stdout: "ignore",
+				stderr: "pipe",
+			});
+			const [code, error] = await Promise.all([writer.exited, new Response(writer.stderr).text()]);
+			if (code !== 0) throw new Error(`Writing fixture credentials failed (${code}): ${error}`);
+		},
 		close: async () => {
 			child.kill();
 			await child.exited.catch(() => {});
@@ -294,6 +370,111 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 		},
 	};
 }
+
+test("RPC picks and switches model and effort after another process stores a login", async () => {
+	const provider = "openrouter";
+	const modelId = "fixture/rpc-login-only";
+	let chatCatalogRequested = false;
+	using catalog = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			const authorization = request.headers.get("authorization");
+			if (authorization !== "Bearer fixture-key" && authorization !== "Bearer fixture-less-effort") {
+				return new Response(null, { status: 401 });
+			}
+			const url = new URL(request.url);
+			if (url.pathname !== "/api/v1/models" || url.search) return Response.json({ data: [] });
+			chatCatalogRequested = true;
+			return Response.json({
+				data: [
+					{
+						id: modelId,
+						name: "RPC login fixture",
+						context_length: 200_000,
+						supported_parameters: ["tools", "reasoning"],
+						reasoning: { supported_efforts: authorization === "Bearer fixture-key" ? ["low", "high"] : ["low"] },
+					},
+				],
+			});
+		},
+	});
+	const baseUrl = new URL("/api/v1", catalog.url).href;
+	await using temp = await TempDir.create("rpc-provider-catalog-");
+	const preload = temp.join("fetch.mjs");
+	await Bun.write(
+		preload,
+		`const fetchLoopback = globalThis.fetch;
+		globalThis.fetch = (input, init) => {
+			const url = new URL(input instanceof Request ? input.url : String(input));
+			if (url.origin !== ${JSON.stringify(catalog.url.origin)}) {
+				return Promise.reject(new Error("RPC fixture blocked non-loopback fetch"));
+			}
+			return fetchLoopback(input, { ...init, redirect: "error" });
+		};`,
+	);
+	const server = await startRpcServer(["--no-session", "--offline", "--api-key", "fixture-initial-key"], {
+		preload,
+		models: `providers:\n  openrouter:\n    baseUrl: ${baseUrl}\n`,
+	});
+	try {
+		const request = (frame: object) => {
+			server.send(frame);
+			return server.next();
+		};
+		const pick = () => request({ type: "get_model_picker", query: `${provider}/${modelId}` });
+		expect(await pick()).toMatchObject({ success: true, data: { rows: [] } });
+		await server.importCredentials({
+			version: AUTH_EXPORT_VERSION,
+			credentials: [{ provider, credential: { type: "api_key", key: "fixture-key", source: "login" } }],
+		});
+		expect(await pick()).toMatchObject({
+			success: true,
+			data: {
+				rows: [
+					expect.objectContaining({
+						provider,
+						id: modelId,
+						name: "RPC login fixture",
+						thinking: ["auto", "off", "low", "high"],
+					}),
+				],
+			},
+		});
+		expect(chatCatalogRequested).toBe(true);
+		expect(await request({ type: "set_model", provider, modelId, thinkingLevel: "high" })).toMatchObject({
+			success: true,
+			data: { provider, id: modelId, baseUrl },
+		});
+		expect(await request({ type: "get_state" })).toMatchObject({
+			success: true,
+			data: { model: { provider, id: modelId }, configuredThinkingLevel: "high" },
+		});
+
+		await server.importCredentials({
+			version: AUTH_EXPORT_VERSION,
+			credentials: [{ provider, credential: { type: "api_key", key: "fixture-less-effort", source: "login" } }],
+		});
+		expect(await pick()).toMatchObject({
+			success: true,
+			data: { rows: [{ provider, id: modelId, thinking: ["auto", "off", "low"] }] },
+		});
+		expect(await request({ type: "get_available_thinking_levels" })).toMatchObject({
+			success: true,
+			data: { levels: ["off", "low"] },
+		});
+		expect(await request({ type: "get_state" })).toMatchObject({
+			success: true,
+			data: {
+				model: { provider, id: modelId },
+				configuredThinkingLevel: "low",
+				thinkingLevels: ["off", "auto", "low"],
+			},
+		});
+	} finally {
+		await server.close();
+	}
+}, 30_000);
 
 describe("RPC local handoff (live server)", () => {
 	test("saves the brief of a persisted session and returns its path without changing the session", async () => {

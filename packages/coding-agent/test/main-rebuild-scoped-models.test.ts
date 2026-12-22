@@ -116,6 +116,16 @@ describe("watchScopedModelSettings", () => {
 		expect(routed()).toEqual([target]);
 	});
 
+	it("restores the unconfigured fallback when enabledModels is cleared", async () => {
+		const settings = Settings.isolated();
+		cfgEnabledModels.set(settings, ["prov/a"]);
+		const registry = new FakeRegistry([model("a"), model("b")]);
+		const session = new FakeSession(await startupScope(["prov/a"], registry, settings));
+
+		await watch(session, registry, settings, () => cfgEnabledModels.set(settings, []));
+		expect(ids(session)).toEqual([]);
+	});
+
 	it("re-resolves an enabledModels role alias when the role is reassigned", async () => {
 		const settings = Settings.isolated({ enabledModels: ["@slow"] });
 		settings.setModelRole("slow", "prov/a");
@@ -214,6 +224,25 @@ describe("rebuilding the scope once more models are available", () => {
 			if (rebuild === discovery) expect(session.setCalls).toBe(setCalls);
 		},
 	);
+});
+
+it("rebuilds the scope when discovery replaces the effort ladder under an unchanged model ID", async () => {
+	const settings = Settings.isolated();
+	const parsed = parseArgs(["--models", "prov/a:high"]);
+	const before = {
+		...model("a"),
+		reasoning: true,
+		thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] } as const,
+	};
+	const registry = new FakeRegistry([before]);
+	const session = new FakeSession(await startupScope(["prov/a:high"], registry, settings));
+	expect(session.scopedModels[0]?.thinkingLevel).toBe(Effort.High);
+
+	const after: Model = { ...before, thinking: { mode: "effort", efforts: [Effort.Low] } };
+	registry.available = [after];
+	await rebuildScopedModels(session, parsed, registry, settings);
+	expect(session.scopedModels[0]?.model.thinking).toEqual(after.thinking);
+	expect(session.scopedModels[0]?.thinkingLevel).toBe(Effort.Low);
 });
 
 it("resolveScopedModels refreshes a collapsed all-discovery --models scope before session model selection", async () => {

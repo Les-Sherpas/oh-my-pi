@@ -1244,17 +1244,14 @@ export interface ScopedModelSink {
 	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>): void;
 }
 
-/** Pushes `mapped` into the session unless it holds the same model set (order-independent). */
+/** Compare in cycle order, including metadata and effort, not just the routed model IDs. */
 function updateScopedModels(
 	session: ScopedModelSink,
 	mapped: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>,
 ): boolean {
-	const current = session.scopedModels;
-	const same =
-		current.length === mapped.length &&
-		current.every(entry => mapped.some(other => routedModelsAreEqual(entry.model, other.model)));
-	if (!same) session.setScopedModels(mapped);
-	return !same;
+	if (Bun.deepEquals(session.scopedModels, mapped)) return false;
+	session.setScopedModels(mapped);
+	return true;
 }
 
 /**
