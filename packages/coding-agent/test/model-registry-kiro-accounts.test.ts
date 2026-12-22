@@ -45,6 +45,34 @@ test("Kiro discovery lists every login's models and routes each to a login servi
 	expect(await kiro.getApiKey(opus, "kiro-opus-session")).toContain('"token":"token-pro"');
 });
 
+test("refreshIfStale prunes a removed Kiro account without fetching the surviving account's roster", async () => {
+	const account = (plan: string): OAuthCredential => ({
+		type: "oauth",
+		access: `token-${plan}`,
+		refresh: `refresh-${plan}`,
+		expires: Date.now() + 3_600_000,
+		accountId: `login-${plan}`,
+		region: "us-east-1",
+	});
+	const free = account("free");
+	await fx.auth.credentials.set("kiro", [free, account("pro")]);
+	let requests = 0;
+	const retained = registry(async (_input, init) => {
+		requests++;
+		const models = ROSTERS[new Headers(init?.headers).get("authorization") ?? ""];
+		return models ? Response.json({ models }) : new Response("Unauthorized", { status: 401 });
+	});
+	await retained.refreshProvider("kiro", "online");
+	const shared = "auto";
+	expect(retained.find("kiro", "claude-opus-5.5")).toBeDefined();
+	expect(retained.find("kiro", shared)?.accountAccess).toEqual({ "login-free": {}, "login-pro": {} });
+	await fx.auth.credentials.set("kiro", [free]);
+	await retained.refreshIfStale();
+	expect(retained.find("kiro", "claude-opus-5.5")).toBeUndefined();
+	expect(retained.find("kiro", shared)?.accountAccess).toEqual({ "login-free": {} });
+	expect(requests).toBe(2);
+});
+
 test("an offline ModelRegistry restores only the Kiro cache keyed by the stored login", async () => {
 	const cacheDbPath = fx.dir.join("models.db");
 	const apiKey = (region: string) => encodeKiroCredential({ kind: "api_key", token: "ksk_key", region });

@@ -329,6 +329,22 @@ interface SiblingManagerDiscoveries {
 	extension?: BuiltInDiscoveryResult;
 }
 
+type ManagerReplayScope = "bound" | ReadonlySet<string>;
+
+function reconcilePooledModel(model: Model<Api>, accounts: ReadonlySet<string>): Model<Api> | undefined {
+	if (!model.accountAccess) return undefined;
+	const access = Object.entries(model.accountAccess);
+	const remaining = access.filter(([id]) => accounts.has(id));
+	if (remaining.length === 0) return undefined;
+	if (remaining.length === access.length) return model;
+	const tiers = new Set(remaining.flatMap(([, account]) => account.serviceTiers ?? []));
+	return {
+		...model,
+		accountAccess: Object.fromEntries(remaining),
+		serviceTiers: tiers.size ? [...tiers] : undefined,
+	};
+}
+
 /** The manager namespace covers the credential and route; no fetch closure or bearer is retained. */
 function startupModelCacheInput(options: ModelManagerOptions<Api>): string {
 	return JSON.stringify([
@@ -3455,6 +3471,7 @@ export class ModelRegistry {
 		// (and may write) its row, which would otherwise reopen the database each time.
 		using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
+		const credentialGeneration = this.authStorage.credentials.generation;
 		const configuredDiscoveries: Promise<ConfiguredDiscoveryPassResult>[] = [];
 		for (const provider of this.#discoverableProviders) {
 			const id = provider.provider;
@@ -3490,9 +3507,27 @@ export class ModelRegistry {
 			const pending = this.#prepareRuntimeDiscoveryLanding(configuredDiscoveryResults, discovery, references);
 			return { discovery, pending };
 		};
+		const land = (discovery: BuiltInDiscoveryResult) => {
+			this.#landRuntimeDiscoveries(configuredDiscoveryResults, discovery, fullRefresh, references, startup);
+			if (strategy === "offline" || this.#changedCredentialProviders.size === 0) return;
+			// A live roster covers the generation it ran against; a later credential
+			// change still needs to invalidate it on the next passive read.
+			const acknowledge = (provider: string) => {
+				const changedAt = this.#changedCredentialProviders.get(provider);
+				if (changedAt !== undefined && changedAt <= credentialGeneration) {
+					this.#changedCredentialProviders.delete(provider);
+				}
+			};
+			for (const { provider, replaceRuntimeModels } of configuredDiscoveryResults) {
+				if (replaceRuntimeModels && this.#discoverableProviders.includes(provider)) acknowledge(provider.provider);
+			}
+			for (const provider of discovery.replaceRuntimeProviders) {
+				if (this.#providerDiscoveryStates.get(provider)?.source === "provider") acknowledge(provider);
+			}
+		};
 		const ready = precedingLanding ? undefined : prepare();
 		if (ready && !ready.pending) {
-			this.#landRuntimeDiscoveries(configuredDiscoveryResults, ready.discovery, fullRefresh, references, startup);
+			land(ready.discovery);
 			return;
 		}
 		const { promise: landing, resolve: landed } = Promise.withResolvers<void>();
@@ -3501,7 +3536,7 @@ export class ModelRegistry {
 			if (precedingLanding) await precedingLanding;
 			const { discovery, pending } = ready ?? prepare();
 			if (pending) await pending;
-			this.#landRuntimeDiscoveries(configuredDiscoveryResults, discovery, fullRefresh, references, startup);
+			land(discovery);
 		} finally {
 			if (this.#discoveryLandingTail === landing) this.#discoveryLandingTail = undefined;
 			landed();
@@ -4089,7 +4124,11 @@ export class ModelRegistry {
 	): Promise<() => BuiltInDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#discoverableProviders.map(p => p.provider));
-		const { options: collectedOptions, registeredOwners } = await this.#collectBuiltInModelManagerOptions(
+		const {
+			options: collectedOptions,
+			registeredOwners,
+			replayScopes,
+		} = await this.#collectBuiltInModelManagerOptions(
 			strategy,
 			providerFilter,
 			configuredDiscoveryProviders,
@@ -4099,13 +4138,6 @@ export class ModelRegistry {
 		const replaceRuntimeProviders = new Set<string>();
 		const boundToInputs = (provider: string) =>
 			isCredentialScopedModelCacheProvider(provider) || provider === "gitlab-duo-agent";
-		// Codex publishes a single pool roster. Account tags in that payload, not its
-		// endpoint-only namespace, prove which rows and tiers still belong to this pool.
-		const codexAccounts =
-			replay &&
-			collectedOptions.some(options => options.providerId === "openai-codex" && !registeredOwners?.has(options))
-				? new Set(getOAuthCredentialsForProvider(this.authStorage, "openai-codex").map(oauthAccountKey))
-				: undefined;
 		const managerOptions = replay
 			? collectedOptions.filter(options => {
 					const { providerId, cacheProviderId } = options;
@@ -4113,11 +4145,7 @@ export class ModelRegistry {
 						replay,
 						providerId,
 						cacheProviderId ?? providerId,
-						registeredOwners?.has(options) ||
-							boundToInputs(providerId) ||
-							(providerId === "openai-codex" && codexAccounts?.size)
-							? "bound"
-							: "shared",
+						replayScopes?.has(options) ? "bound" : "shared",
 					);
 					if (action !== "keep") replaceRuntimeProviders.add(providerId);
 					return action === "replace";
@@ -4185,15 +4213,16 @@ export class ModelRegistry {
 			? pending.map(options => this.#runtimeModelManagers.get(options.providerId))
 			: undefined;
 		const discoveries = await Promise.all(
-			pending.map(options =>
-				this.#discoverWithModelManager(
+			pending.map(options => {
+				const scope = replayScopes?.get(options);
+				return this.#discoverWithModelManager(
 					options,
 					strategy,
 					snapshots,
 					launchPass && tracksLaunchHit(options) ? launchPass : undefined,
-					options.providerId === "openai-codex" && !registeredOwners?.has(options) ? codexAccounts : undefined,
-				),
-			),
+					typeof scope === "object" ? scope : undefined,
+				);
+			}),
 		);
 		const writesAfter = getModelCacheWriteStats();
 		const rewrittenRows = writesAfter.payloadWrites - writesBefore.payloadWrites;
@@ -4352,6 +4381,7 @@ export class ModelRegistry {
 	): Promise<{
 		options: ModelManagerOptions<Api>[];
 		registeredOwners?: ReadonlyMap<ModelManagerOptions<Api>, RuntimeDiscoveryManager>;
+		replayScopes?: ReadonlyMap<ModelManagerOptions<Api>, ManagerReplayScope>;
 	}> {
 		const specialProviderDescriptors: Array<{
 			providerId: string;
@@ -4448,11 +4478,22 @@ export class ModelRegistry {
 			),
 		);
 		const options: ModelManagerOptions<Api>[] = [];
+		const replayScopes = replay ? new Map<ModelManagerOptions<Api>, ManagerReplayScope>() : undefined;
+		const add = (manager: ModelManagerOptions<Api>, scope?: ManagerReplayScope) => {
+			options.push(manager);
+			if (scope !== undefined) replayScopes?.set(manager, scope);
+		};
 		for (let i = 0; i < standardProviderDescriptors.length; i++) {
 			const descriptor = standardProviderDescriptors[i];
 			const apiKey = standardProviderKeys[i];
 			if (isAuthenticated(apiKey) || this.#canUseDescriptorWithoutAuth(descriptor)) {
-				options.push(this.#createDescriptorModelManagerOptions(descriptor, apiKey));
+				add(
+					this.#createDescriptorModelManagerOptions(descriptor, apiKey),
+					isCredentialScopedModelCacheProvider(descriptor.providerId) ||
+						descriptor.providerId === "gitlab-duo-agent"
+						? "bound"
+						: undefined,
+				);
 			}
 		}
 
@@ -4462,7 +4503,26 @@ export class ModelRegistry {
 			if (!isAuthenticated(key)) {
 				continue;
 			}
-			options.push(this.#withRuntimeDiscovery(descriptor.createOptions(key, specialKeys[i]), key));
+			const provider = descriptor.providerId;
+			const manager = this.#withRuntimeDiscovery(descriptor.createOptions(key, specialKeys[i]), key);
+			let scope: ManagerReplayScope | undefined = provider === "kiro" ? "bound" : undefined;
+			if (replay && (provider === "kiro" || provider === "openai-codex")) {
+				const credentials = getOAuthCredentialsForProvider(this.authStorage, provider);
+				const directCodexPool =
+					provider === "openai-codex" &&
+					(key === getEnvApiKey(provider) ||
+						credentials.some(credential => credential.access === key) ||
+						isOfficialCodexApiUrl(this.#descriptorBaseUrl(provider)));
+				if ((provider === "kiro" || directCodexPool) && credentials.length > 0) {
+					const accounts = new Set<string>();
+					for (const credential of credentials) {
+						const account = provider === "kiro" ? oauthAccountKey(credential) : credential.accountId;
+						if (account !== undefined) accounts.add(account);
+					}
+					scope = accounts;
+				}
+			}
+			add(manager, scope);
 		}
 
 		// A pi-native provider's roster is its gateway's: the gateway lists what it
@@ -4477,7 +4537,7 @@ export class ModelRegistry {
 			// Stencil's gateway roster includes workspace entitlements. Resolve the
 			// bearer before naming its cache, just like direct pass discovery.
 			const apiKey = await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, configuredScope, true);
-			options.push(
+			add(
 				piNativeModelManagerOptions({
 					providerId,
 					baseUrl: gateway.baseUrl,
@@ -4487,6 +4547,7 @@ export class ModelRegistry {
 						resolvePiNativeModelCacheProviderId(providerId, { baseUrl: gateway.baseUrl, apiKey }),
 					fetch: this.#discoveryFetch(providerId),
 				}),
+				"bound",
 			);
 		}
 
@@ -4524,9 +4585,9 @@ export class ModelRegistry {
 			const apiKey = await this.#peekApiKeyForProvider(providerId);
 			const manager = registration.optionsFor(isAuthenticated(apiKey) ? apiKey : undefined);
 			(registeredOwners ??= new Map()).set(manager, registration);
-			options.push(manager);
+			add(manager, "bound");
 		}
-		return { options, registeredOwners };
+		return { options, registeredOwners, replayScopes };
 	}
 
 	/**
@@ -4577,7 +4638,7 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		snapshots: ReadonlyMap<string, CacheEntry<Api>> | undefined,
 		startup: StartupModelCachePass | undefined,
-		codexAccounts?: ReadonlySet<string | undefined>,
+		pooledAccounts?: ReadonlySet<string>,
 	): Promise<BuiltInDiscoveryResult> {
 		const runtimeManager = startup ? this.#runtimeModelManagers.get(options.providerId) : undefined;
 		let failure: string | undefined;
@@ -4586,15 +4647,13 @@ export class ModelRegistry {
 				resolveProviderModels({ ...options, cacheDbPath: this.#cacheDbPath }, strategy, snapshots, signal),
 			);
 			const models: Model<Api>[] = [];
-			for (let model of result.models) {
-				if (codexAccounts && result.source === "cache") {
-					const accountAccess = Object.entries(model.accountAccess ?? {}).filter(([id]) => codexAccounts.has(id));
-					if (accountAccess.length === 0) continue;
-					if (accountAccess.length !== Object.keys(model.accountAccess!).length) {
-						model = { ...model, accountAccess: Object.fromEntries(accountAccess) };
-					}
-				}
-				models.push(model.provider === options.providerId ? model : { ...model, provider: options.providerId });
+			for (const candidate of result.models) {
+				const model =
+					pooledAccounts && result.source === "cache"
+						? reconcilePooledModel(candidate, pooledAccounts)
+						: candidate;
+				if (model)
+					models.push(model.provider === options.providerId ? model : { ...model, provider: options.providerId });
 			}
 			// An offline pass only reads the cache: a missing row means "not fetched
 			// yet" (a cold, credential-scoped namespace), not an unreachable provider.
@@ -4622,7 +4681,7 @@ export class ModelRegistry {
 			};
 			this.#providerDiscoveryStates.set(options.providerId, state);
 			const authoritativeProviders = new Set<string>();
-			if (options.dynamicModelsAuthoritative && !result.stale && (!codexAccounts || models.length > 0)) {
+			if (options.dynamicModelsAuthoritative && !result.stale && (!pooledAccounts || models.length > 0)) {
 				authoritativeProviders.add(options.providerId);
 			}
 			const replaceRuntimeProviders = new Set<string>();
