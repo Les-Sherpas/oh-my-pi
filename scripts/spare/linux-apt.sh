@@ -228,6 +228,6 @@ aws cloudfront wait invalidation-completed --distribution-id "$APT_DISTRIBUTION_
 # Only now, with no cached index naming them, do the debs pruned above leave the bucket: exactly those keys, so a deb a
 # concurrent publish added survives.
 while IFS= read -r -d '' name; do
-  aws s3 rm --no-progress "s3://$APT_BUCKET/pool/$suite/$name"
+  aws s3 rm "s3://$APT_BUCKET/pool/$suite/$name"
 done < "$pruned"
 echo "published $package $version to $suite"
