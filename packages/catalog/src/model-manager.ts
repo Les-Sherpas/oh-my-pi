@@ -525,8 +525,8 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			if (fallbackRestoredCache.unresolvedModelIds.size === 0) {
 				let fallbackSnapshotModels = fallbackRestoredCache.models;
 				let fallbackFingerprint = fallbackCache?.staticFingerprint ?? staticFingerprint;
-				if (!modelsDevFetchSucceeded) {
-					const matchesStatic = fallbackCache?.staticFingerprint === staticFingerprint;
+				const matchesStatic = fallbackFingerprint === staticFingerprint;
+				if (!modelsDevFetchSucceeded || !matchesStatic) {
 					const authoritativeRoster = dynamicModelsAuthoritative && fallbackCache?.payloadAuthoritative;
 					const preparedFallbackModels = prepareCacheModelsForStaticMismatch(
 						fallbackSnapshotModels,
