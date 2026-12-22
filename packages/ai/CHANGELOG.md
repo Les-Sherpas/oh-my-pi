@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Codex tool continuations through the auth gateway’s Responses endpoint now preserve the original replay items for the same model.
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

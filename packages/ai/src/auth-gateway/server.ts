@@ -73,6 +73,7 @@ import {
 	resolveClientIdentity,
 	withCors,
 } from "./http";
+import { CodexResponsesReplayStore } from "./responses-replay";
 import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
@@ -495,6 +496,7 @@ async function handleFormatEndpoint(
 	req: Request,
 	peer: string,
 	sessionStates: AuthGatewaySessionStateStore,
+	responsesReplay: CodexResponsesReplayStore,
 ): Promise<Response> {
 	const begun = await beginGatewayJsonRequest(req, route.module.formatError);
 	if (begun instanceof Response) return begun;
@@ -518,6 +520,10 @@ async function handleFormatEndpoint(
 	const kindRejection = chatRouteRejection(model);
 	if (kindRejection) return route.module.formatError(400, "invalid_request_error", kindRejection);
 	const client = resolveClientIdentity(req.headers);
+	const replay =
+		route.module === openaiResponses && model.api === "openai-codex-responses"
+			? responsesReplay.forModel(model, bootOpts.client?.name)
+			: undefined;
 
 	// Parse the wire-format request BEFORE resolving the credential so we
 	// have a stable per-conversation `sessionId` to thread into AuthStorage.
@@ -527,7 +533,9 @@ async function handleFormatEndpoint(
 	// credential it last handed out to that session).
 	let parsed: ParsedFormatRequest;
 	try {
-		parsed = route.module.parseRequest(body, req.headers);
+		parsed = replay
+			? openaiResponses.parseRequest(body, req.headers, replay)
+			: route.module.parseRequest(body, req.headers);
 		if (route.module === openaiChat) openaiChat.adoptReplayedGeminiSignatures(parsed.context, model);
 	} catch (error) {
 		if (controller.signal.aborted) return clientClosedResponse(route);
@@ -646,8 +654,14 @@ async function handleFormatEndpoint(
 		wire: {
 			label: route.label,
 			errorResponse: route.module.formatError,
-			encodeResponse: message => route.module.encodeResponse(message, parsed.modelId),
-			encodeStream: (events, control) => route.module.encodeStream(events, parsed.modelId, parsed.options, control),
+			encodeResponse: message =>
+				replay
+					? openaiResponses.encodeResponse(message, parsed.modelId, replay)
+					: route.module.encodeResponse(message, parsed.modelId),
+			encodeStream: (events, control) =>
+				replay
+					? openaiResponses.encodeStream(events, parsed.modelId, parsed.options, control, replay)
+					: route.module.encodeStream(events, parsed.modelId, parsed.options, control),
 		},
 	});
 }
@@ -966,6 +980,7 @@ function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayCli
  */
 export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): AuthGatewayRouter {
 	const sessionStates = new AuthGatewaySessionStateStore();
+	const responsesReplay = new CodexResponsesReplayStore();
 	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
 		const pathname = new URL(req.url).pathname;
 		const opts = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
@@ -989,7 +1004,7 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			// Provider-format dispatch.
 			const formatRoute = FORMAT_ROUTES[pathname];
 			if (formatRoute && req.method === "POST") {
-				return await handleFormatEndpoint(formatRoute, opts, req, peer, sessionStates);
+				return await handleFormatEndpoint(formatRoute, opts, req, peer, sessionStates, responsesReplay);
 			}
 
 			// Pi-native fast path. Same auth + provider plumbing as the
@@ -1073,7 +1088,13 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			return json(500, { error: "internal error" });
 		}
 	};
-	return { route, close: () => sessionStates.close() };
+	return {
+		route,
+		close: () => {
+			sessionStates.close();
+			responsesReplay.close();
+		},
+	};
 }
 
 export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServerHandle {

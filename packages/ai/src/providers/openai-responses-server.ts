@@ -17,6 +17,7 @@ import {
 	openAIErrorResponse,
 	resolvePromptCacheKey,
 } from "../auth-gateway/http";
+import type { CodexResponsesReplay } from "../auth-gateway/responses-replay";
 import type { AuthGatewayStreamControl, AuthGatewayParsedRequest as ParsedRequest } from "../auth-gateway/types";
 import * as AIError from "../error";
 import type {
@@ -348,7 +349,7 @@ function functionOutputContent(output: string | readonly unknown[] | undefined):
 
 // ─── parseRequest ───────────────────────────────────────────────────────────
 
-export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
+export function parseRequest(body: unknown, headers?: Headers, replay?: CodexResponsesReplay): ParsedRequest {
 	// The gateway forwards allow-listed request headers itself, for the gateway
 	// token only (`applyCallerTrust` in `auth-gateway/caller-options.ts`). We
 	// consult `headers` here to populate `options.promptCacheKey` when the
@@ -365,6 +366,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	const now = Date.now();
 	const messages: Message[] = [];
 	const systemPrompt: string[] = [];
+	const assistantItems = replay && new Map<AssistantMessage, Record<string, unknown>[]>();
 
 	if (typeof data.instructions === "string" && data.instructions.length > 0) {
 		systemPrompt.push(data.instructions);
@@ -423,7 +425,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 							id: msg.id,
 							phase: msg.phase,
 						});
-						messages.push({
+						const assistant: AssistantMessage = {
 							role: "assistant",
 							content: parts,
 							api: "openai-responses",
@@ -439,7 +441,9 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 							},
 							stopReason: "stop",
 							timestamp: now,
-						});
+						};
+						messages.push(assistant);
+						assistantItems?.set(assistant, [item as Record<string, unknown>]);
 						break;
 					}
 				}
@@ -454,7 +458,9 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 					thinkingSignature: JSON.stringify(reasoning),
 					...(reasoning.id ? { itemId: reasoning.id } : {}),
 				};
-				ensureAssistantPlaceholder(messages, data.model, now).content.push(thinking);
+				const assistant = ensureAssistantPlaceholder(messages, data.model, now);
+				assistant.content.push(thinking);
+				trackAssistantItem(assistantItems, assistant, item as Record<string, unknown>);
 				continue;
 			}
 			if (effectiveType === "function_call") {
@@ -477,7 +483,9 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 					...(call.namespace ? { namespace: call.namespace } : {}),
 					...(call.id ? { thoughtSignature: call.id } : {}),
 				};
-				ensureAssistantPlaceholder(messages, data.model, now).content.push(toolCall);
+				const assistant = ensureAssistantPlaceholder(messages, data.model, now);
+				assistant.content.push(toolCall);
+				trackAssistantItem(assistantItems, assistant, item as Record<string, unknown>);
 				continue;
 			}
 			if (effectiveType === "custom_tool_call") {
@@ -494,7 +502,9 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 					...(call.namespace ? { namespace: call.namespace } : {}),
 					...(call.id ? { thoughtSignature: call.id } : {}),
 				};
-				ensureAssistantPlaceholder(messages, data.model, now).content.push(toolCall);
+				const assistant = ensureAssistantPlaceholder(messages, data.model, now);
+				assistant.content.push(toolCall);
+				trackAssistantItem(assistantItems, assistant, item as Record<string, unknown>);
 				continue;
 			}
 			if (effectiveType === "computer_call") {
@@ -514,7 +524,9 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 						pendingSafetyChecks: call.pending_safety_checks as ComputerSafetyCheck[],
 					},
 				};
-				ensureAssistantPlaceholder(messages, data.model, now).content.push(toolCall);
+				const assistant = ensureAssistantPlaceholder(messages, data.model, now);
+				assistant.content.push(toolCall);
+				trackAssistantItem(assistantItems, assistant, item as Record<string, unknown>);
 				continue;
 			}
 			if (effectiveType === "function_call_output") {
@@ -573,6 +585,10 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 		}
 	}
 
+	if (assistantItems && replay) {
+		for (const [assistant, items] of assistantItems) replay.restore(assistant, items);
+	}
+
 	const tools = buildTools(data.tools);
 	const context: Context = {
 		...(systemPrompt.length > 0 ? { systemPrompt } : {}),
@@ -619,6 +635,17 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 		stream: data.stream === true,
 		options,
 	};
+}
+
+function trackAssistantItem(
+	turns: Map<AssistantMessage, Record<string, unknown>[]> | undefined,
+	assistant: AssistantMessage,
+	item: Record<string, unknown>,
+): void {
+	if (!turns) return;
+	const items = turns.get(assistant);
+	if (items) items.push(item);
+	else turns.set(assistant, [item]);
 }
 
 function findToolNameById(messages: Message[], callId: string): string {
@@ -701,16 +728,17 @@ function incompleteDetailsForStatus(status: ResponseStatus): { reason: "max_outp
 	return status === "incomplete" ? { reason: "max_output_tokens" } : null;
 }
 
-function buildReasoningItem(part: ThinkingContent, streamedId?: string): ReasoningOutputItem {
+function buildReasoningItem(part: ThinkingContent, streamedId?: string, nativeCodex = false): ReasoningOutputItem {
 	if (part.thinkingSignature) {
 		try {
 			const sigParsed: unknown = JSON.parse(part.thinkingSignature);
 			if (isRecord(sigParsed) && sigParsed.type === "reasoning") {
 				const id = streamedId ?? part.itemId ?? asString(sigParsed.id) ?? makeReasoningId();
-				// Preserve any extra fields (encrypted_content, …) the original carried,
-				// but normalize the summary into the canonical `{type, text}[]` shape.
+				// Codex replays the original item at the next tool turn, including its summary.
 				const merged: Record<string, unknown> = { ...sigParsed, type: "reasoning", id };
-				merged.summary = [{ type: "summary_text", text: part.thinking }];
+				if (!nativeCodex || !Array.isArray(merged.summary)) {
+					merged.summary = [{ type: "summary_text", text: part.thinking }];
+				}
 				// `content[]` is the encrypted/raw side-channel; leave whatever was
 				// already there. If absent, omit — real OpenAI only emits `content[]`
 				// when `include=['reasoning.encrypted_content']` is set.
@@ -752,6 +780,13 @@ function reasoningItemId(part: ThinkingContent): string {
 function wireCallId(id: string): string {
 	const sep = id.indexOf("|");
 	return sep >= 0 ? id.slice(0, sep) : id;
+}
+
+/** Codex carries its Responses item ID in the composite call ID, not in the signature slot. */
+function wireToolItemId(call: ToolCall, message: AssistantMessage): string | undefined {
+	if (call.thoughtSignature || message.api !== "openai-codex-responses") return call.thoughtSignature;
+	const sep = call.id.indexOf("|");
+	return sep >= 0 && sep + 1 < call.id.length ? call.id.slice(sep + 1) : undefined;
 }
 
 /**
@@ -807,7 +842,7 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
 			pendingMessage.content.push({ type: "output_text", text: part.text, annotations: [] });
 		} else if (part.type === "thinking") {
 			flushMessage();
-			out.push(buildReasoningItem(part, streamedId("reasoning")));
+			out.push(buildReasoningItem(part, streamedId("reasoning"), message.api === "openai-codex-responses"));
 		} else if (part.type === "toolCall") {
 			flushMessage();
 			const finished = streamedCalls.get(wireCallId(part.id))?.shift();
@@ -826,12 +861,13 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
 				});
 				continue;
 			}
+			const itemId = wireToolItemId(part, message);
 			if (part.customWireName) {
 				const input = part.arguments?.input;
 				const rawInput = typeof input === "string" ? input : "";
 				out.push({
 					type: "custom_tool_call",
-					id: part.thoughtSignature ?? makeCustomCallId(),
+					id: itemId ?? makeCustomCallId(),
 					call_id: wireCallId(part.id),
 					name: part.customWireName,
 					...(part.namespace ? { namespace: part.namespace } : {}),
@@ -841,7 +877,7 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
 			} else {
 				out.push({
 					type: "function_call",
-					id: part.thoughtSignature ?? makeFuncCallId(),
+					id: itemId ?? makeFuncCallId(),
 					call_id: wireCallId(part.id),
 					name: part.name,
 					...(part.namespace ? { namespace: part.namespace } : {}),
@@ -892,8 +928,13 @@ function buildResponseEnvelope(
 
 // ─── encodeResponse (non-streaming) ─────────────────────────────────────────
 
-export function encodeResponse(message: AssistantMessage, requestedModelId: string): Record<string, unknown> {
+export function encodeResponse(
+	message: AssistantMessage,
+	requestedModelId: string,
+	replay?: CodexResponsesReplay,
+): Record<string, unknown> {
 	const items = buildOutputItems(message);
+	replay?.record(message, items);
 	return buildResponseEnvelope(
 		message,
 		requestedModelId,
@@ -959,6 +1000,7 @@ export function encodeStream(
 	requestedModelId: string,
 	_options?: ParsedRequest["options"],
 	control?: AuthGatewayStreamControl,
+	replay?: CodexResponsesReplay,
 ): ReadableStream<Uint8Array> {
 	const encoder = new TextEncoder();
 	const responseId = makeRespId();
@@ -1090,7 +1132,8 @@ export function encodeStream(
 						? tc.customWireName
 						: undefined;
 				const isCustom = customWireName !== undefined;
-				const itemId = isCustom ? makeCustomCallId() : makeFuncCallId();
+				const nativeId = tc && partial.api === "openai-codex-responses" ? wireToolItemId(tc, partial) : undefined;
+				const itemId = nativeId ?? (isCustom ? makeCustomCallId() : makeFuncCallId());
 				const callId = wireCallId(tc?.id ?? "");
 				const name = customWireName ?? tc?.name ?? "";
 				const namespace =
@@ -1167,7 +1210,7 @@ export function encodeStream(
 				if (state.open === call) state.open = null;
 			};
 
-			const closeOpen = (target: OpenItem | null = state.open): void => {
+			const closeOpen = (target: OpenItem | null = state.open, thinking?: ThinkingContent): void => {
 				if (!target) return;
 				if (target.kind === "message") {
 					const item = {
@@ -1183,8 +1226,13 @@ export function encodeStream(
 					removeOpenItem(target);
 					if (state.open === target) state.open = null;
 				} else if (target.kind === "reasoning") {
-					const summary = [{ type: "summary_text" as const, text: target.reasoningText ?? "" }];
-					const item = { type: "reasoning" as const, id: target.itemId, summary };
+					const item = thinking
+						? buildReasoningItem(thinking, target.itemId, true)
+						: {
+								type: "reasoning" as const,
+								id: target.itemId,
+								summary: [{ type: "summary_text" as const, text: target.reasoningText ?? "" }],
+							};
 					emit("response.output_item.done", { output_index: target.outputIndex, item });
 					finishedItems[target.outputIndex] = item;
 					removeOpenItem(target);
@@ -1331,7 +1379,11 @@ export function encodeStream(
 								summary_index: 0,
 								part: { type: "summary_text", text },
 							});
-							closeOpen(cur);
+							const part = ev.partial.content[ev.contentIndex];
+							closeOpen(
+								cur,
+								ev.partial.api === "openai-codex-responses" && part?.type === "thinking" ? part : undefined,
+							);
 							break;
 						}
 						case "toolcall_start": {
@@ -1374,8 +1426,8 @@ export function encodeStream(
 							// Promote possibly-late info from the canonical ToolCall.
 							if (tc.customWireName && !cur.customWireName) cur.customWireName = tc.customWireName;
 							if (tc.namespace) cur.namespace = tc.namespace;
-							// A signature can land only now (OpenRouter's encrypted Gemini details).
-							if (tc.thoughtSignature) cur.signature = tc.thoughtSignature;
+							// The provider can finish assigning the call's item id at toolcall_end.
+							cur.signature = wireToolItemId(tc, ev.partial) ?? cur.signature;
 							const itemId = cur.signature ?? cur.itemId;
 							cur.callId = wireCallId(tc.id);
 							cur.name = cur.customWireName ?? tc.name;
@@ -1445,6 +1497,7 @@ export function encodeStream(
 				const items = message ? buildOutputItems(message, finishedItems) : finishedItems;
 				const usage = message ? buildUsage(message) : null;
 				const status = message ? responseStatusForStopReason(message) : "completed";
+				if (message && status !== "failed") replay?.record(message, items);
 				const terminalEvent =
 					status === "incomplete"
 						? "response.incomplete"
