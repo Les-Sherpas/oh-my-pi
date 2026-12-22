@@ -268,7 +268,7 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 			"rpc",
 			"--no-extensions",
 			"--no-skills",
-			"--no-tools",
+			...(sessionArgs.includes("--trusted-extension") ? [] : ["--no-tools"]),
 			...sessionArgs,
 			"--provider",
 			"anthropic",
@@ -312,6 +312,53 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 		},
 	};
 }
+
+test("RPC selects a known model while another provider's startup discovery is pending", async () => {
+	const started = Promise.withResolvers<void>();
+	const finishDiscovery = Promise.withResolvers<void>();
+	using discovery = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch: async () => {
+			started.resolve();
+			await finishDiscovery.promise;
+			return Response.json([]);
+		},
+	});
+	await using temp = await TempDir.create("rpc-pending-catalog-");
+	const extensionPath = temp.join("discovery.mjs");
+	await Bun.write(
+		extensionPath,
+		`export default function(pi) {
+			pi.registerProvider("pending-discovery", {
+				api: "openai-completions",
+				baseUrl: ${JSON.stringify(discovery.url.href)},
+				apiKey: "fixture",
+				fetchDynamicModels: async () => (await fetch(${JSON.stringify(discovery.url.href)})).json(),
+			});
+		}`,
+	);
+	const server = await startRpcServer(["--no-session", "--api-key", "fixture", "--trusted-extension", extensionPath]);
+	const deadline = AbortSignal.timeout(8_000);
+	const timedOut = new Promise<never>((_, reject) => {
+		deadline.addEventListener(
+			"abort",
+			() =>
+				reject(
+					new Error(`Known model fixture timed out ${discovery.pendingRequests ? "during" : "before"} discovery`),
+				),
+			{ once: true },
+		);
+	});
+	try {
+		await Promise.race([started.promise, timedOut]);
+		server.send({ id: "known", type: "set_model", provider: "anthropic", modelId: "claude-sonnet-4-5" });
+		expect(await Promise.race([server.next(), timedOut])).toMatchObject({ id: "known", success: true });
+	} finally {
+		finishDiscovery.resolve();
+		await server.close();
+	}
+}, 12_000);
 
 test("RPC picks and switches model and effort after another process stores a login", async () => {
 	const provider = "openrouter";

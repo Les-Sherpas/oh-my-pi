@@ -392,8 +392,8 @@ function initializeDb(db: Database): void {
 		expires_at INTEGER NOT NULL, checksum TEXT NOT NULL, payload BLOB NOT NULL
 	)`);
 	migrateCacheSchema(db);
-	// Track discovery publications independently of credentials. Triggers also see
-	// writes from an older process and ignore unrelated tables (leases, probes).
+	// Track which discovery namespaces were published independently of credentials.
+	// Older processes can still write; their publications have no writer identity.
 	db.run(`
 		CREATE TABLE IF NOT EXISTS model_cache_revision (
 			slot INTEGER PRIMARY KEY CHECK (slot = 1),
@@ -403,13 +403,24 @@ function initializeDb(db: Database): void {
 	if (db.query("SELECT 1 FROM model_cache_revision WHERE slot = 1").get() === null) {
 		db.run("INSERT OR IGNORE INTO model_cache_revision (slot, revision) VALUES (1, 0)");
 	}
+	db.run(`
+		CREATE TABLE IF NOT EXISTS model_cache_publications (
+			provider_id TEXT PRIMARY KEY,
+			revision INTEGER NOT NULL,
+			writer TEXT
+		)
+	`);
 	for (const table of ["model_cache", "model_cache_freshness"]) {
 		for (const event of ["INSERT", "UPDATE", "DELETE"]) {
+			const row = event === "DELETE" ? "OLD" : "NEW";
 			db.run(`
-				CREATE TRIGGER IF NOT EXISTS ${table}_revision_${event.toLowerCase()}
+				CREATE TRIGGER IF NOT EXISTS ${table}_publication_${event.toLowerCase()}
 				AFTER ${event} ON ${table}
 				BEGIN
 					UPDATE model_cache_revision SET revision = revision + 1 WHERE slot = 1;
+					INSERT INTO model_cache_publications (provider_id, revision)
+					SELECT ${row}.provider_id, revision FROM model_cache_revision WHERE slot = 1
+					ON CONFLICT (provider_id) DO UPDATE SET revision = excluded.revision, writer = NULL;
 				END
 			`);
 		}
@@ -530,15 +541,29 @@ function withModelCacheDb<T>(dbPath: string | undefined, useDb: (db: Database) =
 	return runModelCacheDb(resolvedPath, shared, useDb);
 }
 
-/** Discovery payload and freshness revision shared by every process, without reading model rows. */
-export function readModelCacheRevision(dbPath?: string): number | undefined {
+let cacheWriterId: string | undefined;
+
+/** Exact discovery cache namespaces another process published since `since`, without reading model rows. */
+export function readModelCachePublications(
+	dbPath: string | undefined,
+	since?: number,
+): { revision: number; providers?: ReadonlySet<string> } | undefined {
 	try {
-		return withModelCacheDb(
-			dbPath,
-			db =>
-				db.query<{ revision: number }, []>("SELECT revision FROM model_cache_revision WHERE slot = 1").get()
-					?.revision,
-		);
+		return withModelCacheDb(dbPath, db => {
+			const current = db
+				.query<{ revision: number }, []>("SELECT revision FROM model_cache_revision WHERE slot = 1")
+				.get();
+			if (!current) return undefined;
+			const { revision } = current;
+			if (since === undefined || since === revision) return { revision };
+			const rows = db
+				.query<{ provider_id: string }, [number, number, string | null]>(`
+					SELECT provider_id FROM model_cache_publications
+					WHERE revision > ? AND revision <= ? AND (writer IS NULL OR writer IS NOT ?)
+				`)
+				.all(since > revision ? 0 : since, revision, cacheWriterId ?? null);
+			return { revision, ...(rows.length > 0 ? { providers: new Set(rows.map(row => row.provider_id)) } : {}) };
+		});
 	} catch {
 		return undefined;
 	}
@@ -1489,6 +1514,14 @@ function storedRowUnchanged(db: Database, write: CacheRowWrite): boolean {
 	return stored !== null && storedStateMatches(stored, write);
 }
 
+/** Tag a publication as local before its snapshot transaction commits. */
+function markLocalCachePublication(db: Database, providerId: string): void {
+	db.query("UPDATE model_cache_publications SET writer = ? WHERE provider_id = ?").run(
+		(cacheWriterId ??= crypto.randomUUID()),
+		providerId,
+	);
+}
+
 /**
  * Store `write` inside the caller's write transaction. An unchanged payload
  * only advances `model_cache_freshness`; a changed one replaces the row,
@@ -1511,6 +1544,7 @@ function applyCacheRowWrite(db: Database, write: CacheRowWrite): "skipped" | "re
 				authoritative = excluded.authoritative`,
 			[write.providerId, policy, stored.updated_at, write.updatedAt, authoritativeFlag],
 		);
+		markLocalCachePublication(db, write.providerId);
 		return "refreshed";
 	}
 	db.run(
@@ -1535,6 +1569,7 @@ function applyCacheRowWrite(db: Database, write: CacheRowWrite): "skipped" | "re
 		policy,
 	]);
 	pruneOtherPolicies(db, write.providerId, policy);
+	markLocalCachePublication(db, write.providerId);
 	return "written";
 }
 

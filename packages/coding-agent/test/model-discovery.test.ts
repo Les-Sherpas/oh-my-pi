@@ -558,7 +558,7 @@ describe("ModelRegistry runtime discovery", () => {
 		}
 	});
 
-	test("refreshIfStale picks up another process's discovery without waiting for TTL or refetching", async () => {
+	test("refreshIfStale replays external discovery without refetching or replacing unrelated live models", async () => {
 		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
 		let served = ["old-model"];
 		const fetch = routes({ [`${GW}/v1/models`]: () => ({ data: served.map(id => ({ id })) }) });
@@ -567,10 +567,32 @@ describe("ModelRegistry runtime discovery", () => {
 		try {
 			setSystemTime(new Date(startedAt));
 			const session = newRegistry(fetch);
+			const runtimeProvider = "runtime-headers";
+			const input: ["text"] = ["text"];
+			const modelSpec = { input, cost: ZERO_COST, contextWindow: 4096, maxTokens: 512 };
+			session.registerProvider(runtimeProvider, {
+				baseUrl: GW,
+				api: "openai-completions",
+				apiKey: "fixture-key",
+				fetchDynamicModels: async () => [
+					{ ...modelSpec, id: "plain", name: "Plain model" },
+					{ ...modelSpec, id: "with-header", name: "Header model", headers: { "X-Fixture-Route": "fixture" } },
+				],
+			});
 			await session.refresh("online-if-uncached");
+			const expectLiveHeader = async () => {
+				const headers = await session.find(runtimeProvider, "with-header")?.resolveHeaders?.();
+				expect(Object.keys(headers ?? {}).some(name => name.toLowerCase() === "x-fixture-route")).toBe(true);
+			};
+			await expectLiveHeader();
+			expect(await session.refreshIfStale()).toBe(false);
+			await expectLiveHeader();
 
 			served = ["old-model", "new-model"];
 			await newRegistry(fetch).refresh("online");
+			// A legacy session publishes through SQLite without tagging the originating process.
+			using db = new Database(cacheDbPath);
+			db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id LIKE 'gw:%'");
 
 			setSystemTime(new Date(startedAt + 2 * hour - 1));
 			expect(session.find("gw", "new-model")).toBeUndefined();
@@ -578,6 +600,7 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(await session.refreshIfStale()).toBe(true);
 			expect(session.find("gw", "new-model")).toBeDefined();
 			expect(session.isSelectorSuppressed("gw/old-model")).toBe(true);
+			await expectLiveHeader();
 			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(2);
 			expect(await session.refreshIfStale()).toBe(false);
 		} finally {
