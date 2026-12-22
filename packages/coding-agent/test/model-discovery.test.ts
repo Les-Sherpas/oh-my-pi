@@ -249,6 +249,11 @@ describe("ModelRegistry runtime discovery", () => {
 		writeModelCache(cacheProviderId, updatedAt, models, true, "", cacheDbPath);
 	}
 
+	function keylessCache(namespace: string, baseUrl: string, api: Api = "openai-completions"): string {
+		const route = new URL(baseUrl);
+		return `${namespace}:keyless-v1:${Bun.hash(JSON.stringify([route.origin, route.pathname.replace(/\/+$/, ""), api, undefined])).toString(36)}`;
+	}
+
 	function providerIds(registry: ModelRegistry, providerId: string) {
 		return registry
 			.getAll()
@@ -616,6 +621,95 @@ describe("ModelRegistry runtime discovery", () => {
 			setSystemTime();
 		}
 	});
+
+	test("refreshIfStale accepts the new keyless route's publication in the same window as a models.yml change", async () => {
+		const providerId = "gw";
+		const oldRoute = "https://route-a.fixture/v1";
+		const newRoute = "https://route-b.fixture/v1";
+		const config = (baseUrl: string) => ({ [providerId]: provider(baseUrl, "openai-models-list") });
+		writeRawModelsJson({});
+		const retained = newRegistry(offline);
+		expect(providerIds(retained, providerId)).toEqual([]);
+		const fetch = routes({
+			[`${oldRoute}/models`]: { data: [{ id: "old-route-roster" }] },
+			[`${newRoute}/models`]: { data: [{ id: "new-route-roster" }] },
+		});
+		rewriteModelsJson(config(oldRoute));
+		const old = newRegistry(fetch);
+		await old.refreshDiscoverableProviders([providerId], "online");
+		rewriteModelsJson(config(newRoute));
+		await newRegistry(fetch).refreshDiscoverableProviders([providerId], "online");
+		// Both routes publish between the same two observer reads.
+		using db = new Database(cacheDbPath);
+		db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id LIKE 'gw:%'");
+		await retained.refreshIfStale();
+		expect(providerIds(retained, providerId)).toEqual(["new-route-roster"]);
+		expect(retained.find(providerId, "new-route-roster")?.baseUrl).toBe(newRoute);
+		const namespaces = db
+			.query<{ provider_id: string }, []>(
+				"SELECT provider_id FROM model_cache WHERE provider_id LIKE 'gw:%' ORDER BY provider_id",
+			)
+			.all()
+			.map(row => row.provider_id);
+		expect(namespaces).toHaveLength(2);
+		expect(namespaces.every(key => /^gw:openai-models-list-context-v10:keyless-v1:[0-9a-z]+$/.test(key))).toBe(true);
+		expect(fetch.calls).toHaveLength(2);
+	});
+
+	test.each(["native", "extension"] as const)(
+		"refreshIfStale keeps the live registered roster when %s discovery finishes first",
+		async first => {
+			const providerId = "kiro";
+			const baseUrl = "https://q.us-east-1.amazonaws.com";
+			const nativeStarted = Promise.withResolvers<void>();
+			const extensionStarted = Promise.withResolvers<void>();
+			const finishNative = Promise.withResolvers<void>();
+			const finishExtension = Promise.withResolvers<void>();
+			const fetch = routes({
+				"https://management.us-east-1.kiro.dev/*": async () => {
+					nativeStarted.resolve();
+					await finishNative.promise;
+					return new Response(null, { status: 503 });
+				},
+			});
+			const session = newRegistry(fetch);
+			const fetchDynamicModels = vi.fn(async () => {
+				extensionStarted.resolve();
+				await finishExtension.promise;
+				return [
+					{
+						id: "live-header-roster",
+						name: "Live Header Roster",
+						input: ["text"] as ["text"],
+						cost: ZERO_COST,
+						contextWindow: 4096,
+						maxTokens: 512,
+						headers: { "x-fixture-route": "extension" },
+					},
+				];
+			});
+			session.registerProvider(providerId, { api: "kiro-api", baseUrl, fetchDynamicModels });
+			const key = encodeKiroCredential({ kind: "api_key", token: "ksk_sibling", region: "us-east-1" });
+			await authStorage.credentials.set(providerId, { type: "api_key", key, source: "login" });
+			const refresh = session.refreshProvider(providerId, "online");
+			await Promise.all([nativeStarted.promise, extensionStarted.promise]);
+			if (first === "native") {
+				finishNative.resolve();
+				await new Promise<void>(resolve => setImmediate(resolve));
+				finishExtension.resolve();
+			} else {
+				finishExtension.resolve();
+				await new Promise<void>(resolve => setImmediate(resolve));
+				finishNative.resolve();
+			}
+			await refresh;
+			await session.refreshIfStale();
+			const headers = await session.find(providerId, "live-header-roster")?.resolveHeaders?.();
+			expect(new Headers(headers).get("x-fixture-route")).toBe("extension");
+			expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
+			expect(fetch.calls).toHaveLength(1);
+		},
+	);
 
 	test("refreshIfStale adopts an existing scoped cache when only models config changes", async () => {
 		const providerId = "openrouter";
@@ -1549,7 +1643,7 @@ describe("ModelRegistry runtime discovery", () => {
 
 	test("normalizes cached ollama completions rows to responses on load", () => {
 		writeRawModelsJson({ ollama: provider(`${OLLAMA}/v1`, "ollama", { api: "openai-responses" }) });
-		cacheModels(resolveOllamaModelCacheProviderId("ollama"), [
+		cacheModels(keylessCache(resolveOllamaModelCacheProviderId("ollama"), `${OLLAMA}/v1`, "openai-responses"), [
 			localModel("ollama", "phi4-mini", { api: "openai-completions", baseUrl: `${OLLAMA}/v1` }),
 		]);
 
@@ -1932,7 +2026,7 @@ describe("ModelRegistry runtime discovery", () => {
 	test("cached custom llama.cpp rows regain discovery policy without a successful probe", async () => {
 		writeRawModelsJson({ "custom-llama": provider("http://remote:8080", "llama.cpp", { api: "openai-responses" }) });
 		const id = "prismml/Bonsai-2-27B-Q4_K_M.gguf";
-		cacheModels("custom-llama", [
+		cacheModels(keylessCache("custom-llama", "http://remote:8080", "openai-responses"), [
 			localModel("custom-llama", id, { baseUrl: "http://remote:8080", contextWindow: 32_768, maxTokens: 4096 }),
 		]);
 		const registry = newRegistry(async () => Response.json({}, { status: 503 }));
@@ -2136,7 +2230,9 @@ describe("ModelRegistry runtime discovery", () => {
 				modelOverrides: { bounded: { contextWindow: 128000 } },
 			}),
 		});
-		cacheModels("llama.cpp", [localModel("llama.cpp", "bounded", { contextWindow: 262144 })]);
+		cacheModels(keylessCache("llama.cpp", LLAMA, "openai-responses"), [
+			localModel("llama.cpp", "bounded", { contextWindow: 262144 }),
+		]);
 		const registry = newRegistry(
 			routes(llamaRoutes([{ id: "bounded", meta: { n_ctx: 262144 } }], { n_ctx: 262144, params: UNLIMITED })),
 		);
@@ -2254,9 +2350,10 @@ describe("ModelRegistry runtime discovery", () => {
 		const baseUrl = "https://proxy.example/v1";
 		writeRawModelsJson({ "cached-proxy": provider(baseUrl, { type: "proxy", advertisedReasoning }) });
 		const bundled = getBundledModels("openai")[0];
-		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v8`, [
-			{ ...bundled, provider: "cached-proxy", baseUrl, id: "offline-only" },
-		]);
+		cacheModels(
+			keylessCache(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v8`, baseUrl),
+			[{ ...bundled, provider: "cached-proxy", baseUrl, id: "offline-only" }],
+		);
 		expect(newRegistry().find("cached-proxy", "offline-only")?.baseUrl).toBe(baseUrl);
 	});
 
