@@ -138,8 +138,10 @@ export class CredentialPool implements CredentialsApi {
 	#generation = 1;
 	#generationListeners: Set<(generation: number, externalProvider?: string) => void> = new Set();
 	#closed = false;
-	/** The current snapshot read; resolves to whether it observed a peer commit. */
+	/** The current snapshot read; resolves to whether it adopted a peer revision. */
 	#snapshotReload: Promise<boolean> | undefined;
+	/** A consumed peer revision stays pending until its snapshot is installed. */
+	#externalReloadPending = false;
 
 	#store: AuthCredentialStore;
 	#options: CredentialPoolOptions;
@@ -204,13 +206,19 @@ export class CredentialPool implements CredentialsApi {
 			const reloaded = await inFlight;
 			return (await this.poll()) || reloaded;
 		}
-		if (!this.#store.pollExternalChanges?.()) return false;
-		return this.#startReload(true);
+		if (!this.#externalReloadPending && !this.#consumeExternalRevision()) return false;
+		return this.#startReload();
 	}
 
-	#startReload(external: boolean): Promise<boolean> {
+	#consumeExternalRevision(): boolean {
+		if (!this.#store.pollExternalChanges?.()) return false;
+		this.#externalReloadPending = true;
+		return true;
+	}
+
+	#startReload(): Promise<boolean> {
 		this.#snapshotReload = Promise.resolve()
-			.then(() => this.#reloadSnapshot(external))
+			.then(() => this.#reloadSnapshot())
 			.finally(() => {
 				this.#snapshotReload = undefined;
 			});
@@ -321,15 +329,19 @@ export class CredentialPool implements CredentialsApi {
 	 */
 	async reload(): Promise<void> {
 		while (this.#snapshotReload) await this.#snapshotReload;
-		await this.#startReload(false);
+		await this.#startReload();
 	}
 
-	async #reloadSnapshot(external: boolean): Promise<boolean> {
+	async #reloadSnapshot(): Promise<boolean> {
 		const previousGeneration = this.#generation;
 		let records: StoredAuthCredential[];
 		try {
-			external ||= this.#store.pollExternalChanges?.() === true;
-			records = this.#store.listAuthCredentials();
+			if (!this.#externalReloadPending) this.#consumeExternalRevision();
+			// A peer may commit on either side of the list's snapshot. If the
+			// revision advances during the read, list again before publishing.
+			do {
+				records = this.#store.listAuthCredentials();
+			} while (this.#consumeExternalRevision());
 		} catch (err) {
 			// Latch + surface repair guidance on corruption, but still fail the
 			// reload: silently continuing with zero credentials would log the
@@ -357,6 +369,7 @@ export class CredentialPool implements CredentialsApi {
 		}
 
 		// Reload only adopts persisted rows. pruneDuplicates acknowledges its own deletes.
+		const external = this.#externalReloadPending;
 		const removedProviders = new Set(this.#loaded.keys());
 		for (const [provider, entries] of dedupedGrouped) {
 			this.replace(provider, entries, false, external);
@@ -367,6 +380,7 @@ export class CredentialPool implements CredentialsApi {
 		}
 		// Blocks can change the store revision without changing any provider's rows.
 		if (external && this.#generation === previousGeneration) this.bump("external-store", false);
+		this.#externalReloadPending = false;
 		return external;
 	}
 

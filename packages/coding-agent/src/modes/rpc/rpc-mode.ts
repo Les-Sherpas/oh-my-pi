@@ -1124,27 +1124,35 @@ export async function openRpcSession(
 }
 
 type RpcModelRefreshSession = Pick<AgentSession, "refreshScopedModels"> & {
-	modelRegistry: Pick<AgentSession["modelRegistry"], "refreshIfStale">;
+	modelRegistry: Pick<AgentSession["modelRegistry"], "refreshIfStale" | "availableCatalogRevision">;
 };
 type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels" | "modelRegistry" | "refreshScopedModels">;
 
+const rpcModelCatalogRevisions = new WeakMap<RpcModelRefreshSession, object>();
+
+async function reconcileRpcModelScope(session: RpcModelRefreshSession): Promise<void> {
+	const revision = session.modelRegistry.availableCatalogRevision;
+	if (revision !== undefined && rpcModelCatalogRevisions.get(session) === revision) return;
+	await session.refreshScopedModels();
+	if (revision !== undefined && session.modelRegistry.availableCatalogRevision === revision) {
+		rpcModelCatalogRevisions.set(session, revision);
+	}
+}
+
 async function refreshRpcModelScope(session: RpcModelRefreshSession, provider?: string): Promise<boolean> {
 	const changed = await session.modelRegistry.refreshIfStale(provider);
-	if (changed) await session.refreshScopedModels();
+	await reconcileRpcModelScope(session);
 	return changed;
 }
 
 /** Query the native picker after reconciling its catalog and configured scope. */
 export async function queryRpcModelPicker(
-	session: RpcModelRefreshSession & Pick<AgentSession, "hasModelScope" | "scopedModels">,
+	session: RpcModelRefreshSession,
 	picker: Pick<RpcModelPicker, "query">,
 	query: string,
 	limit: number,
 ): Promise<RpcModelPickerResult> {
 	await refreshRpcModelScope(session);
-	if (!query.startsWith("@") && session.hasModelScope && session.scopedModels.length === 0) {
-		return { rows: [], recent: 0, total: 0 };
-	}
 	return picker.query(query, limit);
 }
 
@@ -2888,6 +2896,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "get_state": {
 				// A goal exit triggered by the last turn restores tools asynchronously; report after it.
 				await goalController.settled();
+				await reconcileRpcModelScope(session);
 				const queuedMessages = session.getQueuedMessages();
 				const advisorOverview = session.getAdvisorStatusOverview();
 				const state: RpcSessionState = {
@@ -3220,11 +3229,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "set_thinking_level": {
+				await reconcileRpcModelScope(session);
 				session.setThinkingLevel(command.level);
 				return success(id, "set_thinking_level");
 			}
 
 			case "cycle_thinking_level": {
+				await reconcileRpcModelScope(session);
 				const level = session.cycleThinkingLevel();
 				if (!level) {
 					return success(id, "cycle_thinking_level", null);
@@ -3233,6 +3244,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_available_thinking_levels": {
+				await reconcileRpcModelScope(session);
 				// Pi-compatible discovery: the selectable levels for the live model,
 				// including `off` where the model can stop thinking (the
 				// effort-only helper excludes it). OMP-only `auto`/`inherit` are

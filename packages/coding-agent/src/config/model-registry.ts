@@ -1252,6 +1252,14 @@ export class ModelRegistry {
 		options?: ModelRegistryRefreshOptions,
 	): Promise<void> {
 		if (this.#owner) return this.#owner.refresh(strategy, options);
+		await this.#refreshModelCatalog(strategy, options);
+	}
+
+	async #refreshModelCatalog(
+		strategy: ModelRefreshStrategy,
+		options?: ModelRegistryRefreshOptions,
+		providerFilter?: ReadonlySet<string>,
+	): Promise<void> {
 		// Credential minting is opt-in. `strategy: "online"` only means "hit the
 		// network for catalogs" — the unscoped model hub opens with that strategy
 		// as a background reconcile, and must not spawn `!command` helpers.
@@ -1261,7 +1269,7 @@ export class ModelRegistry {
 		const probes = strategy === "offline" ? undefined : this.#probeEndpointTypes();
 		await this.#refreshRuntimeDiscoveries(
 			strategy,
-			undefined,
+			providerFilter,
 			undefined,
 			options?.refreshCommandCredentials === true,
 		);
@@ -1492,13 +1500,17 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		options?: ModelRegistryRefreshOptions,
 		hydrateOffline?: () => Promise<void>,
+		providerFilter?: ReadonlySet<string>,
 	): void {
 		const previousRefresh = this.#backgroundRefresh;
 		if (previousRefresh && !hydrateOffline) return;
 		// `refresh()` synchronously reloads static config, which can reset startup
 		// discovery states. Start it on a microtask so a caller can validate
 		// against the hydrated startup catalog right after kicking the refresh off.
-		const refresh = () => this.refresh(strategy, options);
+		const refresh = () =>
+			providerFilter
+				? this.#refreshModelCatalog(strategy, options, providerFilter)
+				: this.refresh(strategy, options);
 		const refreshPromise = (previousRefresh ?? Promise.resolve())
 			.then(
 				hydrateOffline
@@ -1581,12 +1593,30 @@ export class ModelRegistry {
 			await this.#backgroundRefresh;
 			changed = true;
 		}
-		if (await this.#refreshChangedCredentials()) return true;
+		changed = (await this.#refreshChangedCredentials()) || changed;
 		if (this.#lastOnlineRefreshAt !== undefined && Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
 			// Providers whose cache is still fresh (another process refreshed them)
 			// replay it; only expired ones fetch. Opening a picker lifts no
 			// retry-fallback cooldown.
-			this.#startBackgroundRefresh("online-if-uncached", { keepSuppressedSelectors: true });
+			// Credential reconciliation above owns pending providers and their
+			// cooldown; an unavailable account must not block other catalogs.
+			const otherProviders = this.#externalCredentialChanges.size
+				? new Set(
+						[
+							...STARTUP_MODEL_CACHE_PROVIDER_IDS,
+							...this.#discoverableProviders.map(config => config.provider),
+							...this.#providerOverrides.keys(),
+							...this.#runtimeProviderOverrides.keys(),
+							...this.#runtimeModelManagers.keys(),
+						].filter(id => !this.#hasCredentialChange(id)),
+					)
+				: undefined;
+			this.#startBackgroundRefresh(
+				"online-if-uncached",
+				{ keepSuppressedSelectors: true },
+				undefined,
+				otherProviders,
+			);
 			await this.#backgroundRefresh;
 			changed = true;
 		}
@@ -1616,10 +1646,24 @@ export class ModelRegistry {
 		);
 	}
 
+	#hasNativeDiscovery(provider: string): boolean {
+		return (
+			!getDisabledProviderIdsFromSettings(this.#settings).has(provider) &&
+			(STARTUP_MODEL_CACHE_PROVIDER_IDS.includes(provider) ||
+				this.#runtimeModelManagers.has(provider) ||
+				this.#discoverableProviders.some(config => config.provider === provider) ||
+				this.#piNativeGateway(provider) !== undefined)
+		);
+	}
+
 	#canReadCredentialScopedCache(provider: string): boolean {
 		return (
 			isCredentialScopedModelCacheProvider(provider) &&
+			// Kiro names the cache with one credential but lists every account.
+			provider !== "kiro" &&
+			(provider === STENCIL_PROVIDER || !this.#piNativeGateway(provider)) &&
 			!this.#runtimeModelManagers.has(provider) &&
+			!this.#runtimeDiscoveries.has(provider) &&
 			!this.#discoverableProviders.some(config => config.provider === provider)
 		);
 	}
@@ -1687,7 +1731,11 @@ export class ModelRegistry {
 			) {
 				continue;
 			}
-			if (!this.#providerDiscoveryStates.has(provider) || this.#hasCurrentDiscoveryResult(provider)) {
+			if (
+				this.#hasCurrentDiscoveryResult(provider) ||
+				(!this.#providerDiscoveryStates.has(provider) &&
+					(!this.authStorage.credentials.has(provider) || !this.#hasNativeDiscovery(provider)))
+			) {
 				this.#externalCredentialChanges.delete(provider);
 			} else if (!retryingOffline) {
 				change.retryAt = Date.now() + DISCOVERY_RETRY_INTERVAL_MS;
@@ -3411,13 +3459,22 @@ export class ModelRegistry {
 		reconcileCredential = false,
 	): Promise<void> {
 		if (!reconcileCredential && credentialScoped?.startup === undefined) await this.#pollStartupCacheCredentials();
-		while (!reconcileCredential && this.#credentialRefreshes.size > 0) {
-			const overlapping = [];
+		while (!reconcileCredential) {
+			const overlapping = new Set<Promise<void>>();
 			for (const [provider, pass] of this.#credentialRefreshes) {
-				if (!providerFilter || providerFilter.has(provider)) overlapping.push(pass);
+				if (!providerFilter || providerFilter.has(provider)) overlapping.add(pass);
 			}
-			if (overlapping.length === 0) break;
+			// An ordinary retry can settle a credential change too. An older
+			// pass for that provider must finish before this pass can publish.
+			for (const provider of this.#externalCredentialChanges.keys()) {
+				if ((providerFilter && !providerFilter.has(provider)) || !this.#hasCredentialChange(provider)) continue;
+				for (const [pass, providers] of this.#runtimeDiscoveryPasses) {
+					if (!providers || providers.has(provider)) overlapping.add(pass);
+				}
+			}
+			if (overlapping.size === 0) break;
 			await Promise.allSettled(overlapping);
+			await this.#pollStartupCacheCredentials();
 		}
 		// Read provider endpoint overrides before a discovery pass resolves keys.
 		this.#reloadChangedDiscoveryConfig();

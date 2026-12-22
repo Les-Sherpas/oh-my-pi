@@ -80,6 +80,7 @@ describe("credential pool visibility across processes", () => {
 
 	async function setup(ids: number[] = [], options: ConstructorParameters<typeof AuthStorage>[1] = {}) {
 		const db = makeExternallyMutableStore(ids.map(oauthRow));
+		const listRows = db.store.listAuthCredentials.bind(db.store);
 		const list = spyOn(db.store, "listAuthCredentials");
 		const storage = new AuthStorage(db.store, { configValueResolver: async value => value, ...options });
 		storages.push(storage);
@@ -88,6 +89,7 @@ describe("credential pool visibility across processes", () => {
 			...db,
 			storage,
 			list,
+			listRows,
 			key: () => storage.keys.get(provider, session),
 			rotate: () => storage.limits.rotate(provider, session, { error }),
 		};
@@ -140,6 +142,66 @@ describe("credential pool visibility across processes", () => {
 
 		await first;
 		expect(await second).toBe(2);
+		expect(events).toEqual([provider]);
+	});
+
+	it.each(["before", "after"] as const)("reports a peer commit made %s reading the rows", async timing => {
+		const { storage, list, listRows, commitExternally } = await setup();
+		const events: Array<string | undefined> = [];
+		storage.credentials.onGeneration((_generation, externalProvider) => events.push(externalProvider));
+		list.mockImplementationOnce(() => {
+			if (timing === "before") commitExternally(oauthRow(1));
+			const rows = listRows();
+			if (timing === "after") commitExternally(oauthRow(1));
+			return rows;
+		});
+
+		await storage.credentials.reload();
+		expect(storage.credentials.getOAuth(provider)?.accountId).toBe("account-1");
+		expect(await storage.credentials.poll()).toBe(false);
+		expect(events).toEqual([provider]);
+	});
+
+	it.each(["reload", "poll"] as const)("retries a peer revision after %s fails to read the rows", async firstRead => {
+		const { storage, list, commitExternally } = await setup();
+		const { credentials } = storage;
+		const events: Array<string | undefined> = [];
+		credentials.onGeneration((_generation, externalProvider) => events.push(externalProvider));
+		commitExternally(oauthRow(1));
+		const failure = new Error("credential rows temporarily unavailable");
+		list.mockImplementationOnce(() => {
+			throw failure;
+		});
+
+		await expect(credentials[firstRead]()).rejects.toThrow(failure);
+		expect(credentials.has(provider)).toBe(false);
+		expect(events).toEqual([]);
+		expect(await credentials.poll()).toBe(true);
+		expect(credentials.getOAuth(provider)?.accountId).toBe("account-1");
+		expect(await credentials.poll()).toBe(false);
+		expect(events).toEqual([provider]);
+	});
+
+	it("keeps a peer revision pending when the rows fail policy validation", async () => {
+		const email = "shared@example.com";
+		const { storage, list, listRows, commitExternally } = await setup([], {
+			accountPolicies: [{ provider, account: { email }, priority: 1 }],
+		});
+		const row = (id: number): StoredAuthCredential => ({
+			...oauthRow(id),
+			credential: oauthCredential(id, { accountId: `account-${id}`, email, orgId: `org-${id}` }),
+		});
+		const { credentials } = storage;
+		const events: Array<string | undefined> = [];
+		credentials.onGeneration((_generation, externalProvider) => events.push(externalProvider));
+		commitExternally(row(1));
+		list.mockImplementationOnce(() => [...listRows(), row(2)]);
+
+		await expect(credentials.reload()).rejects.toThrow("matches 2 stored OAuth accounts");
+		expect(credentials.has(provider)).toBe(false);
+		expect(events).toEqual([]);
+		expect(await credentials.poll()).toBe(true);
+		expect(credentials.getOAuth(provider)?.accountId).toBe("account-1");
 		expect(events).toEqual([provider]);
 	});
 
