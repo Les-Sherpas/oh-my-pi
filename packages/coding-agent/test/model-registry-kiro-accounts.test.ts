@@ -76,9 +76,37 @@ test.each(["free", "pro"])(
 			survivor === pro ? { "login-pro": {} } : undefined,
 		);
 		expect(retained.find("kiro", shared)?.accountAccess).toEqual({ [survivor.accountId!]: {} });
+		if (removed === "pro") {
+			await retained.refreshDiscoverableProviders(["kiro"], "online-if-uncached");
+			expect(retained.find("kiro", "claude-opus-5.5")).toBeUndefined();
+			expect(retained.find("kiro", shared)?.accountAccess).toEqual({ "login-free": {} });
+		}
 		expect(requests).toBe(2);
 	},
 );
+
+test("a runtime Kiro API key restores untagged cache rows despite unused OAuth logins", async () => {
+	const key = encodeKiroCredential({ kind: "api_key", token: "ksk_override", region: "us-east-1" });
+	await fx.auth.credentials.set("kiro", {
+		type: "oauth",
+		access: "unused-access",
+		refresh: "unused-refresh",
+		expires: Date.now() + 3_600_000,
+		accountId: "unused-oauth",
+		region: "us-east-1",
+	});
+	fx.auth.keys.setRuntime("kiro", key);
+	const online = registry(async (_input, init) => {
+		expect(new Headers(init?.headers).get("authorization")).toBe("Bearer ksk_override");
+		return Response.json({ models: [{ modelId: "override-only", tokenLimits: LIMITS }] });
+	});
+	await online.refreshProvider("kiro", "online");
+	expect(online.find("kiro", "override-only")).toBeDefined();
+	const offline = registry(offlineFetch);
+	await offline.refreshProvider("kiro", "offline");
+	expect(offline.find("kiro", "override-only")).toMatchObject({ id: "override-only" });
+	expect(offline.find("kiro", "override-only")?.accountAccess).toBeUndefined();
+});
 
 test("an offline ModelRegistry restores only the Kiro cache keyed by the stored login", async () => {
 	const cacheDbPath = fx.dir.join("models.db");
