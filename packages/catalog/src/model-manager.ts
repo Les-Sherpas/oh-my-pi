@@ -455,7 +455,9 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
 	if (shouldFetchFromNetwork) {
 		throwIfAborted(signal);
-		if (anyRemoteFetchSucceeded) {
+		// A shared catalog response cannot replace the last authoritative
+		// provider roster when its endpoint failed.
+		if (anyRemoteFetchSucceeded && (dynamicFetchSucceeded || !hasDynamicFetcher || !cache?.payloadAuthoritative)) {
 			await writeModelCacheAsync(
 				cacheProviderId,
 				remoteUpdatedAt!,
@@ -467,7 +469,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				restorableHeaderFallback,
 				signal,
 			);
-		} else if (!options.ignorePriorCache) {
+		} else if (!anyRemoteFetchSucceeded && !options.ignorePriorCache) {
 			// Remote fetch failed. Re-persist any prior catalog as a
 			// non-authoritative snapshot so stale state stays visible while the
 			// retry backoff applies. When there is no prior cache and nothing to
