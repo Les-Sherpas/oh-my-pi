@@ -610,15 +610,38 @@ describe("ModelRegistry runtime discovery", () => {
 		}
 	});
 
-	test("refreshIfStale refetches a configured discovery provider once its catalog is past the TTL", async () => {
-		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
-		let served = ["old-model"];
-		const fetch = routes({ [`${GW}/v1/models`]: () => ({ data: served.map(id => ({ id })) }) });
-		const startedAt = Date.now();
-		try {
-			setSystemTime(new Date(startedAt));
-			const session = newRegistry(fetch);
-			await session.refresh("online-if-uncached");
+	test("refreshIfStale replays a prepublished account catalog and drops that scope on key rotation and logout", async () => {
+		const providerId = "kiro";
+		const session = newRegistry(offline);
+		const keyFor = (token: string) => encodeKiroCredential({ kind: "api_key", token, region: "us-east-1" });
+		const keyA = keyFor("ksk_account_a");
+		const keyB = keyFor("ksk_account_b");
+		const login = (key: string) => authStorage.credentials.set(providerId, { type: "api_key", key, source: "login" });
+		const publish = (key: string, id: string) => {
+			const namespace = resolveModelCacheProviderId(providerId, { apiKey: key });
+			const model = buildModel({
+				provider: providerId,
+				id,
+				name: id,
+				api: "kiro-api",
+				baseUrl: "https://q.us-east-1.amazonaws.com",
+				reasoning: false,
+				input: ["text"],
+				cost: ZERO_COST,
+				contextWindow: 4096,
+				maxTokens: 512,
+			});
+			writeModelCache(
+				namespace,
+				Date.now(),
+				[model],
+				true,
+				fingerprintStaticModels([], { authoritative: true }),
+				cacheDbPath,
+			);
+			using db = new Database(cacheDbPath);
+			db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id = ?", [namespace]);
+		};
 
 		publish(keyA, "account-a");
 		expect(await session.refreshIfStale()).toBe(true);
