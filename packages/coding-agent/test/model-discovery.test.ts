@@ -18,6 +18,7 @@ import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
 	cursorModelManagerOptions,
+	openrouterModelManagerOptions,
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
@@ -473,6 +474,121 @@ describe("ModelRegistry runtime discovery", () => {
 		} finally {
 			setSystemTime();
 		}
+	});
+
+	test("refreshIfStale adopts an existing scoped cache when only models config changes", async () => {
+		const providerId = "openrouter";
+		const baseUrl = "https://openrouter.ai/api/v1";
+		const keyA = "sk-or-v1-fixture-a";
+		const keyB = "sk-or-v1-fixture-b";
+		const config = (apiKey: string) => ({ [providerId]: { baseUrl, apiKey, api: "openai-completions" } });
+		for (const [apiKey, id] of [
+			[keyA, "fixture/account-a"],
+			[keyB, "fixture/account-b"],
+		] as const) {
+			const manager = openrouterModelManagerOptions({ apiKey, baseUrl });
+			writeModelCache(
+				manager.cacheProviderId!,
+				Date.now(),
+				[localModel(providerId, id, { api: "openai-completions", baseUrl })],
+				true,
+				fingerprintStaticModels(manager.staticModels ?? [], { authoritative: true }),
+				cacheDbPath,
+			);
+		}
+		writeRawModelsJson(config(keyA));
+		const session = newRegistry(offline);
+		await session.refresh("offline");
+		expect(providerIds(session, providerId).filter(id => id.startsWith("fixture/"))).toEqual(["fixture/account-a"]);
+
+		rewriteModelsJson(config(keyB));
+		await session.refreshIfStale();
+		expect(providerIds(session, providerId).filter(id => id.startsWith("fixture/"))).toEqual(["fixture/account-b"]);
+	});
+
+	test("refreshIfStale preserves sibling extension headers when a native Kiro namespace is published", async () => {
+		const providerId = "kiro";
+		const baseUrl = "https://q.us-east-1.amazonaws.com";
+		const apiKey = encodeKiroCredential({ kind: "api_key", token: "ksk_sibling", region: "us-east-1" });
+		await authStorage.credentials.set(providerId, { type: "api_key", key: apiKey, source: "login" });
+		const namespace = resolveModelCacheProviderId(providerId, { apiKey });
+		const publish = (id: string) =>
+			writeModelCache(
+				namespace,
+				Date.now(),
+				[localModel(providerId, id, { api: "kiro-api", baseUrl })],
+				true,
+				fingerprintStaticModels([], { authoritative: true }),
+				cacheDbPath,
+			);
+		publish("native-original");
+		const session = newRegistry(offline);
+		const fetchDynamicModels = vi.fn(async () => [
+			{
+				id: "extension-live",
+				name: "Extension Live",
+				input: ["text"] as ["text"],
+				cost: ZERO_COST,
+				contextWindow: 4096,
+				maxTokens: 512,
+				headers: { "x-fixture-route": "extension" },
+			},
+		]);
+		session.registerProvider(providerId, { baseUrl, api: "kiro-api", fetchDynamicModels });
+		await session.refreshRuntimeProviders("online-if-uncached");
+		expect(providerIds(session, providerId)).toEqual(["extension-live", "native-original"]);
+
+		publish("native-published");
+		using db = new Database(cacheDbPath);
+		db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id = ?", [namespace]);
+		await session.refreshIfStale();
+
+		expect(providerIds(session, providerId)).toEqual(["extension-live", "native-published"]);
+		const headers = await session.find(providerId, "extension-live")?.resolveHeaders?.();
+		expect(new Headers(headers).get("x-fixture-route")).toBe("extension");
+		expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
+
+		await authStorage.credentials.set(providerId, {
+			type: "api_key",
+			key: encodeKiroCredential({ kind: "api_key", token: "ksk_sibling_rotated", region: "us-east-1" }),
+			source: "login",
+		});
+		await session.refreshIfStale();
+		expect(providerIds(session, providerId)).toEqual([]);
+		expect(fetchDynamicModels).toHaveBeenCalledTimes(1);
+	});
+
+	test("refreshIfStale removes the materialized GitLab Duo Agent workspace roster on key rotation and logout", async () => {
+		const providerId = "gitlab-duo-agent";
+		const baseUrl = "https://gitlab.example.test";
+		using _namespace = withEnv("GITLAB_DUO_NAMESPACE_ID", "gid://gitlab/Group/123");
+		const apiKeyA = "glpat_fixture_a";
+		const apiKeyC = "glpat_fixture_c";
+		const login = (key: string) => authStorage.credentials.set(providerId, { type: "api_key", key, source: "login" });
+		const fetch = routes({
+			[`${baseUrl}/api/graphql`]: call => {
+				const ref = call.headers.get("authorization") === `Bearer ${apiKeyA}` ? "workspace-a" : "workspace-c";
+				return { data: { aiChatAvailableModels: { defaultModel: { name: ref, ref } } } };
+			},
+		});
+		writeRawModelsJson({ [providerId]: { baseUrl } });
+		await login(apiKeyA);
+		const session = newRegistry(fetch);
+		await session.refreshDiscoverableProviders([providerId], "online");
+		expect(providerIds(session, providerId)).toContain("workspace-a");
+		expect(session.find(providerId, "workspace-a")?.gitlabDuoWorkflowRootNamespaceId).toBe("gid://gitlab/Group/123");
+
+		await login("glpat_fixture_b");
+		await session.refreshIfStale();
+		expect(providerIds(session, providerId)).not.toContain("workspace-a");
+
+		await login(apiKeyC);
+		await newRegistry(fetch).refreshDiscoverableProviders([providerId], "online");
+		await session.refreshIfStale();
+		expect(providerIds(session, providerId)).toContain("workspace-c");
+		await authStorage.credentials.remove(providerId);
+		await session.refreshIfStale();
+		expect(providerIds(session, providerId)).not.toContain("workspace-c");
 	});
 
 	test("refreshIfStale replays a prepublished account catalog and drops that scope on key rotation and logout", async () => {
