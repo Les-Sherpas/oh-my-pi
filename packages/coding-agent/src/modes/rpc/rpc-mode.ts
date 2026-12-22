@@ -1091,17 +1091,26 @@ export async function openRpcSession(
 
 type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels" | "modelRegistry" | "refreshScopedModels">;
 
-async function refreshRpcModelCatalog(session: RpcModelLookupSession): Promise<void> {
-	if (await session.modelRegistry.refreshIfStale()) await session.refreshScopedModels();
+async function refreshRpcModelScope(session: RpcModelLookupSession, provider?: string): Promise<boolean> {
+	const changed = await session.modelRegistry.refreshIfStale(provider);
+	if (changed) await session.refreshScopedModels();
+	return changed;
 }
 
-/** The available model with exactly this provider and id, including after a separate `omp login`. */
+/**
+ * The available model with exactly this provider and id. Models missing from
+ * the current catalog wait for in-flight background discovery first: on cold
+ * start, discovery-backed providers (proxy / ollama / etc.) populate seconds
+ * after session ready. Catalog hits skip the wait, so the RPC queue is not
+ * stalled behind unrelated discovery.
+ */
 async function findRpcModel(session: RpcModelLookupSession, provider: string, modelId: string) {
+	const refreshed = await refreshRpcModelScope(session, provider);
 	const find = () => session.getAvailableModels().find(m => m.provider === provider && m.id === modelId);
-	const available = find();
-	// A known exact selection need not wait for discovery of unrelated providers.
-	if (available) return available;
-	await refreshRpcModelCatalog(session);
+	const model = find();
+	if (model || refreshed) return model;
+	await session.modelRegistry.awaitBackgroundRefresh();
+	await refreshRpcModelScope(session, provider);
 	return find();
 }
 
@@ -3042,6 +3051,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "cycle_model": {
+				await refreshRpcModelScope(session);
 				const result = await session.cycleModel();
 				if (!result) {
 					return success(id, "cycle_model", null);
@@ -3050,7 +3060,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_available_models": {
-				await refreshRpcModelCatalog(session);
+				await refreshRpcModelScope(session);
 				const models = session.getAvailableModels();
 				return success(id, "get_available_models", { models });
 			}
@@ -3060,7 +3070,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!Number.isInteger(limit) || limit < 1) {
 					return error(id, "get_model_picker", "`limit` must be a positive integer.");
 				}
-				await refreshRpcModelCatalog(session);
+				await refreshRpcModelScope(session);
 				return success(id, "get_model_picker", modelPicker.query(command.query ?? "", limit));
 			}
 

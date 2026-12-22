@@ -53,8 +53,8 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	cacheDbPath?: string;
 	/** Optional provider id override for cache namespacing. Defaults to providerId. */
 	cacheProviderId?: string;
-	/** Disable durable reads and writes when the discovery account cannot be identified safely. */
-	persistCache?: boolean;
+	/** Reconcile a changed discovery input without using the previous input's cached rows or failure fallback. */
+	ignorePriorCache?: boolean;
 	/** Maximum cache age in milliseconds before considered stale. Default: 2h (`DEFAULT_CACHE_TTL_MS`). */
 	cacheTtlMs?: number;
 	/** When true, a successful dynamic fetch is the complete provider catalog and prunes static-only models. */
@@ -273,16 +273,15 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const dbPath = options.cacheDbPath;
 	const restorableHeaderFallback = options.restorableHeaderFallback;
 	const staticOverride = options.staticModels ? materializeStaticModels<TApi>(options.staticModels) : undefined;
-	const useCache = options.persistCache !== false;
-	const cache = useCache
-		? readCacheForHeaderRestore<TApi>(
+	const cache = options.ignorePriorCache
+		? null
+		: readCacheForHeaderRestore<TApi>(
 				cacheProviderId,
 				ttlMs,
 				now,
 				dbPath,
 				strategy === "offline" ? offlineSnapshots : undefined,
-			)
-		: null;
+			);
 	// A matching cache needs bundled rows only to restore omitted headers. Use
 	// the generator's digest for the comparison; decode on the merge path instead.
 	const bundledHash =
@@ -454,7 +453,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	);
 	const resolutionAuthoritative = !hasRemoteFetcher || remoteResolutionComplete || shouldUseFreshCacheAsAuthoritative;
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
-	if (shouldFetchFromNetwork && useCache) {
+	if (shouldFetchFromNetwork) {
 		throwIfAborted(signal);
 		if (anyRemoteFetchSucceeded) {
 			await writeModelCacheAsync(
@@ -468,7 +467,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				restorableHeaderFallback,
 				signal,
 			);
-		} else {
+		} else if (!options.ignorePriorCache) {
 			// Remote fetch failed. Re-persist any prior catalog as a
 			// non-authoritative snapshot so stale state stays visible while the
 			// retry backoff applies. When there is no prior cache and nothing to
