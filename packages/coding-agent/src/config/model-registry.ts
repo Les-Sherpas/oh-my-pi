@@ -1584,20 +1584,25 @@ export class ModelRegistry {
 		// Login can publish discovery after storing credentials. Take the revision
 		// before replay so a cache commit during refresh still invalidates the next read.
 		const publications = readModelCachePublications(this.#cacheDbPath, this.#viewModelCacheRevision ?? 0);
-		let changed = backgroundRefresh !== undefined;
-		if (this.#lastOnlineRefreshAt !== undefined && Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
-			this.#startBackgroundRefresh("online-if-uncached", { keepSuppressedSelectors: true });
-			await this.#backgroundRefresh;
-			changed = true;
-		} else if (
-			generation !== this.#viewCredentialGeneration ||
-			this.#modelsConfigFile.getMtimeMs() !== this.#lastStaticLoadMtime
-		) {
-			await this.refresh("offline", { keepSuppressedSelectors: true });
-			changed = true;
-		} else if (publications?.providers) {
-			await this.#refreshRuntimeDiscoveries("offline", undefined, undefined, false, publications.providers);
-			changed = true;
+		const credentialsChanged = generation !== this.#viewCredentialGeneration;
+		const configChanged = this.#modelsConfigFile.getMtimeMs() !== this.#lastStaticLoadMtime;
+		if (credentialsChanged || configChanged) this.#reloadStaticModels({ preserveRuntimeDiscovery: true });
+
+		const credentialProviders = this.#changedCredentialProviders.size
+			? new Set(this.#changedCredentialProviders.keys())
+			: undefined;
+		const cacheNamespaces = publications?.providers;
+		if (credentialProviders || cacheNamespaces) {
+			await this.#refreshRuntimeDiscoveries(
+				"offline",
+				cacheNamespaces ? undefined : credentialProviders,
+				undefined,
+				false,
+				{
+					credentialProviders,
+					cacheNamespaces,
+				},
+			);
 		}
 		this.#viewCredentialGeneration = generation;
 		if (publications) this.#viewModelCacheRevision = publications.revision;
@@ -3311,13 +3316,7 @@ export class ModelRegistry {
 		replay?: DiscoveryCacheReplay,
 	): Promise<void> {
 		try {
-			await this.#runRuntimeDiscoveries(
-				strategy,
-				providerFilter,
-				credentialScoped,
-				forceLocalProbe,
-				cacheNamespaces,
-			);
+			await this.#runRuntimeDiscoveries(strategy, providerFilter, credentialScoped, forceLocalProbe, replay);
 		} finally {
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
 			this.#scheduleMirrorFlush();
@@ -3456,13 +3455,7 @@ export class ModelRegistry {
 			? undefined
 			: this.#prepareRuntimeDiscoveryLanding(configuredDiscoveryResults, builtInDiscovery, references);
 		if (!precedingLanding && !preparing) {
-			this.#landRuntimeDiscoveries(
-				configuredDiscoveryResults,
-				builtInDiscovery,
-				providerFilter,
-				references,
-				startup,
-			);
+			this.#landRuntimeDiscoveries(configuredDiscoveryResults, builtInDiscovery, fullRefresh, references, startup);
 			return;
 		}
 		const { promise: landing, resolve: landed } = Promise.withResolvers<void>();
@@ -3474,13 +3467,7 @@ export class ModelRegistry {
 			} else {
 				await preparing;
 			}
-			this.#landRuntimeDiscoveries(
-				configuredDiscoveryResults,
-				builtInDiscovery,
-				providerFilter,
-				references,
-				startup,
-			);
+			this.#landRuntimeDiscoveries(configuredDiscoveryResults, builtInDiscovery, fullRefresh, references, startup);
 		} finally {
 			if (this.#discoveryLandingTail === landing) this.#discoveryLandingTail = undefined;
 			landed();
