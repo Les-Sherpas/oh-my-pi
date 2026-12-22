@@ -310,11 +310,11 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			throw error;
 		}
 		const previous = this.#modules;
-		next.pool.adoptSubscribers(previous.pool);
+		const changedProviders = next.pool.adoptSubscribers(previous.pool);
 		next.usage.adoptRegistrations(previous.usage);
 		this.#modules = next;
 		retire(previous);
-		next.pool.bump("store-replaced");
+		next.pool.bump("store-replaced", true, changedProviders);
 	}
 
 	#compose(base: AuthCredentialStore, sourceLabel: string | undefined): AuthStorageModules {

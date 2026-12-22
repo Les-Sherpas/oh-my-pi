@@ -301,6 +301,15 @@ interface CredentialScopedCacheDiscovery {
 	startup?: StartupModelCachePass;
 }
 
+interface DiscoveryCacheReplay {
+	credentialProviders?: ReadonlySet<string>;
+	cacheNamespaces?: ReadonlySet<string>;
+}
+
+function replayDiscovery(replay: DiscoveryCacheReplay, provider: string, cacheNamespace: string): boolean {
+	return replay.credentialProviders?.has(provider) === true || replay.cacheNamespaces?.has(cacheNamespace) === true;
+}
+
 /** The manager namespace covers the credential and route; no fetch closure or bearer is retained. */
 function startupModelCacheInput(options: ModelManagerOptions<Api>): string {
 	return JSON.stringify([
@@ -593,8 +602,6 @@ interface EndpointProbeTarget {
 export interface ModelRegistryRefreshOptions {
 	/** Explicit user refresh: re-mint command credentials and bypass implicit local discovery cooldowns. */
 	refreshCommandCredentials?: boolean;
-	/** Keep the cooldowns {@link ModelRegistry.suppressSelector} recorded instead of clearing them. */
-	keepSuppressedSelectors?: boolean;
 }
 
 /** Authentication material returned to legacy extensions for one model request. */
@@ -710,9 +717,8 @@ export class ModelRegistry {
 	#backgroundRefresh?: Promise<void>;
 	#staleRefresh?: Promise<boolean>;
 	#viewCredentialGeneration: number;
+	readonly #changedCredentialProviders = new Map<string, number>();
 	#viewModelCacheRevision?: number;
-	/** When the last catalog refresh that may reach the network started; undefined until one runs. */
-	#lastOnlineRefreshAt?: number;
 	#discoveryRetry?: Promise<void>;
 	#lastDiscoveryRetryAt = Number.NEGATIVE_INFINITY;
 	/** The refetch a model view's opening started; views opened meanwhile share it. */
@@ -1039,7 +1045,10 @@ export class ModelRegistry {
 			this.authStorage.keys.setResolver(resolveConfigValue);
 			// Logins join the pool after discovery ran: a new `/login`, or the logins an
 			// extension's credential source lends, which list seconds after startup discovery.
-			this.authStorage.credentials.onGeneration(() => this.#queueAccountCoverageCheck());
+			this.authStorage.credentials.onGeneration((generation, changedProviders) => {
+				for (const provider of changedProviders ?? []) this.#changedCredentialProviders.set(provider, generation);
+				this.#queueAccountCoverageCheck();
+			});
 			this.#viewModelCacheRevision = readModelCachePublications(this.#cacheDbPath)?.revision;
 		}
 		// Load config and cache-backed layers synchronously in the constructor.
@@ -1294,8 +1303,7 @@ export class ModelRegistry {
 		// network for catalogs" — the unscoped model hub opens with that strategy
 		// as a background reconcile, and must not spawn `!command` helpers.
 		this.#reloadStaticModelsForRefresh(options);
-		if (!options?.keepSuppressedSelectors) this.#suppressedSelectors.clear();
-		if (strategy !== "offline") this.#lastOnlineRefreshAt = Date.now();
+		this.#suppressedSelectors.clear();
 		const probes = strategy === "offline" ? undefined : this.#probeEndpointTypes();
 		await this.#refreshRuntimeDiscoveries(
 			strategy,
@@ -1523,20 +1531,16 @@ export class ModelRegistry {
 	/** Track the local CLI's deferred offline replay together with its normal background refresh. */
 	refreshInBackgroundAfterStartup(hydrateOffline: () => Promise<void>): void {
 		if (this.#owner) throw new Error("Deferred startup cache hydration belongs to the catalog owner");
-		this.#startBackgroundRefresh("online-if-uncached", undefined, hydrateOffline);
+		this.#startBackgroundRefresh("online-if-uncached", hydrateOffline);
 	}
 
-	#startBackgroundRefresh(
-		strategy: ModelRefreshStrategy,
-		options?: ModelRegistryRefreshOptions,
-		hydrateOffline?: () => Promise<void>,
-	): void {
+	#startBackgroundRefresh(strategy: ModelRefreshStrategy, hydrateOffline?: () => Promise<void>): void {
 		const previousRefresh = this.#backgroundRefresh;
 		if (previousRefresh && !hydrateOffline) return;
 		// `refresh()` synchronously reloads static config, which can reset startup
 		// discovery states. Start it on a microtask so a caller can validate
 		// against the hydrated startup catalog right after kicking the refresh off.
-		const refresh = () => this.refresh(strategy, options);
+		const refresh = () => this.refresh(strategy);
 		const refreshPromise = (previousRefresh ?? Promise.resolve())
 			.then(
 				hydrateOffline
@@ -1594,14 +1598,10 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Catch the catalog up for a view that just read it, rebuilding only when it
-	 * is actually stale: waits out an in-flight background refresh, then
-	 * re-runs discovery once the last online refresh is older than the
-	 * built-in discovery cache TTL (keeping {@link suppressSelector}
-	 * cooldowns; providers on a longer TTL replay rows another process
-	 * refreshed), or replays discovery caches offline after credentials, cached
-	 * discovery results, or models.yml change. A registry that never refreshed
-	 * online stays offline.
+	 * Wait for existing startup discovery and adopt shared credential and cache
+	 * publications before serving a catalog view. Replay only affected discovery
+	 * providers, offline and without resetting selector suppressions or live
+	 * extension models belonging to other providers.
 	 * Resolves `true` when the view should re-read the catalog, `false` when
 	 * it was already current. Rejects when the offline rebuild fails.
 	 */
@@ -1622,7 +1622,11 @@ export class ModelRegistry {
 		// before replay so a cache commit during refresh still invalidates the next read.
 		const publications = readModelCachePublications(this.#cacheDbPath, this.#viewModelCacheRevision ?? 0);
 		let changed = backgroundRefresh !== undefined;
-		if (
+		if (this.#lastOnlineRefreshAt !== undefined && Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
+			this.#startBackgroundRefresh("online-if-uncached", { keepSuppressedSelectors: true });
+			await this.#backgroundRefresh;
+			changed = true;
+		} else if (
 			generation !== this.#viewCredentialGeneration ||
 			this.#modelsConfigFile.getMtimeMs() !== this.#lastStaticLoadMtime
 		) {
@@ -1635,16 +1639,10 @@ export class ModelRegistry {
 		}
 		this.#viewCredentialGeneration = generation;
 		if (publications) this.#viewModelCacheRevision = publications.revision;
-		if (this.#lastOnlineRefreshAt === undefined) return changed;
-		if (Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
-			this.#startBackgroundRefresh("online-if-uncached", { keepSuppressedSelectors: true });
-			await this.#backgroundRefresh;
-			return true;
+		for (const [provider, changedAt] of this.#changedCredentialProviders) {
+			if (changedAt <= generation) this.#changedCredentialProviders.delete(provider);
 		}
-		const revalidation = this.#revalidateForView();
-		if (!revalidation) return changed;
-		await revalidation;
-		return true;
+		return backgroundRefresh !== undefined || credentialsChanged || configChanged || cacheNamespaces !== undefined;
 	}
 
 	/**
@@ -3374,7 +3372,7 @@ export class ModelRegistry {
 		providerFilter?: ReadonlySet<string>,
 		credentialScoped?: CredentialScopedCacheDiscovery,
 		forceLocalProbe = false,
-		cacheNamespaces?: ReadonlySet<string>,
+		replay?: DiscoveryCacheReplay,
 	): Promise<void> {
 		try {
 			await this.#runRuntimeDiscoveries(
@@ -3470,7 +3468,7 @@ export class ModelRegistry {
 		providerFilter: ReadonlySet<string> | undefined,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 		forceLocalProbe: boolean,
-		cacheNamespaces: ReadonlySet<string> | undefined,
+		replay: DiscoveryCacheReplay | undefined,
 	): Promise<void> {
 		// Credential-scoped hydration composes a separate runtime layer. It may
 		// precede getAll(), but cannot replace a synchronous standard-cache input.
@@ -3488,7 +3486,7 @@ export class ModelRegistry {
 		).filter(
 			provider =>
 				!disabledProviders.has(provider.provider) &&
-				(!cacheNamespaces || cacheNamespaces.has(this.#configuredDiscoveryCacheProviderId(provider))),
+				(!replay || replayDiscovery(replay, provider.provider, this.#configuredDiscoveryCacheProviderId(provider))),
 		);
 		// Offline passes only read the cache, so nothing in them is worth landing early.
 		using partial =
@@ -3515,7 +3513,7 @@ export class ModelRegistry {
 					return result;
 				}),
 			),
-			this.#discoverBuiltInProviderModels(strategy, providerFilter, credentialScoped, cacheNamespaces, partial),
+			this.#discoverBuiltInProviderModels(strategy, providerFilter, credentialScoped, replay, partial),
 		]);
 		const landing = partial?.close();
 		if (landing) await landing;
@@ -3559,6 +3557,7 @@ export class ModelRegistry {
 		// A pass whose fetch finished while an earlier one still prepares lands after it,
 		// preserving the land order of fetch completion.
 		const precedingLanding = this.#discoveryLandingTail;
+		const fullRefresh = providerFilter === undefined && replay === undefined;
 		const references: PreparedDiscoveryReferences = { ruleRevision: -1, pools: new Map(), matches: new Map() };
 		const preparing = precedingLanding
 			? undefined
@@ -4159,7 +4158,7 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
-		cacheNamespaces: ReadonlySet<string> | undefined,
+		replay: DiscoveryCacheReplay | undefined,
 		partial: PartialDiscoveryLandings | undefined,
 	): Promise<BuiltInDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
@@ -4175,13 +4174,27 @@ export class ModelRegistry {
 		// refresh can take many seconds and must not hold the others back.
 		const online = partial && (await this.#discoverBuiltInSourcesOnline(sources, strategy, partial));
 		const managerOptions = (await Promise.all(sources.map(source => source.options))).filter(
-			options => options !== undefined && (!cacheNamespaces || cacheNamespaces.has(options.cacheProviderId ?? options.providerId)),
+			options => options !== undefined && (!replay || replayDiscovery(replay, options.providerId, options.cacheProviderId ?? options.providerId)),
 		);
 		const replaceRuntimeProviders = new Set<string>();
+		// An offline miss in a newly scoped namespace (including logout) must
+		// remove the old discovery layer rather than lending its models to the new account.
+		for (const provider of replay?.credentialProviders ?? []) {
+			if (
+				isCredentialScopedModelCacheProvider(provider) &&
+				!configuredDiscoveryProviders.has(provider) &&
+				!this.#runtimeModelManagers.has(provider)
+			) {
+				replaceRuntimeProviders.add(provider);
+				if (!managerOptions.some(options => options.providerId === provider)) {
+					this.#providerDiscoveryStates.delete(provider);
+				}
+			}
+		}
 		// With the last pass credential gone, there is no manager to return a
 		// replacement roster. Drop the old workspace's layer rather than keeping Max.
 		if (
-			!cacheNamespaces &&
+			(!replay || replay.credentialProviders?.has(STENCIL_PROVIDER)) &&
 			(!providerFilter || providerFilter.has(STENCIL_PROVIDER)) &&
 			!configuredDiscoveryProviders.has(STENCIL_PROVIDER) &&
 			this.#providerDiscoveryStates.has(STENCIL_PROVIDER) &&

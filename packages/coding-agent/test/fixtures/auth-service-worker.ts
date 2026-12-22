@@ -8,6 +8,11 @@ import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { authService } from "../../src/thread/services/auth";
 import { RemoteSlowModeLane } from "../../src/thread/services/auth-remote";
 
+interface CredentialGenerationEvent {
+	generation: number;
+	changedProviders?: readonly string[];
+}
+
 /** Worker-side operations the test drives; each crosses to main as an async function. */
 export interface AuthProbe {
 	key(provider: string, sessionId: string): Promise<string | undefined>;
@@ -17,7 +22,7 @@ export interface AuthProbe {
 	unrestrict(provider: string, sessionId: string, handle: number): Promise<void>;
 	sameStorage(storage: AuthStorage): Promise<boolean>;
 	watchGenerations(): Promise<void>;
-	generations(): Promise<number[]>;
+	generations(): Promise<CredentialGenerationEvent[]>;
 	unwatchGenerations(): Promise<void>;
 	credentialBlocks(provider: string, modelId: string): Promise<CredentialBlockStatus[]>;
 	/** `keys.source(provider)?.kind` of each provider, read through the worker's storage. */
@@ -49,7 +54,7 @@ function isTestGlobals(value: unknown): value is AuthTestGlobals {
 
 function buildProbe(storage: AuthStorage): AuthProbe {
 	const leases: SessionRestrictionLease[] = [];
-	const seen: number[] = [];
+	const seen: CredentialGenerationEvent[] = [];
 	let unwatch: (() => void) | undefined;
 	let firstRegistry: ModelRegistry | undefined;
 	return {
@@ -75,8 +80,8 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 		},
 		sameStorage: async other => other === storage,
 		watchGenerations: async () => {
-			unwatch = storage.credentials.onGeneration(generation => {
-				seen.push(generation);
+			unwatch = storage.credentials.onGeneration((generation, changedProviders) => {
+				seen.push({ generation, changedProviders });
 			});
 		},
 		generations: async () => [...seen],

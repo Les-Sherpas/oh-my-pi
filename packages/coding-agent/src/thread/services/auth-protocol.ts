@@ -156,7 +156,7 @@ export type WireRedeemResetCreditOptions = Omit<RedeemResetCreditOptions, "baseU
 export type AuthStorageProtocol = {
 	"credentials.generation": RpcMethod<[], number>;
 	/** Returns a sync unsubscribe (`rpcSync`). */
-	"credentials.onGeneration": RpcMethod<[listener: (generation: number) => void], () => void>;
+	"credentials.onGeneration": RpcMethod<Parameters<AuthStorage["credentials"]["onGeneration"]>, () => void>;
 	/** Returns a sync unsubscribe (`rpcSync`). */
 	"credentials.onDisabled": RpcMethod<
 		[listener: (event: CredentialDisabledEvent) => void | Promise<void>],

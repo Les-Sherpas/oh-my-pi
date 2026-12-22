@@ -197,7 +197,9 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"credentials.onGeneration": (storage, listener) =>
 			trackWorkerSubscription(
 				state.subscriptions,
-				storage.credentials.onGeneration(generation => settleQuietly(listener(generation))),
+				storage.credentials.onGeneration((generation, changedProviders) =>
+					settleQuietly(listener(generation, changedProviders)),
+				),
 			),
 		"credentials.onDisabled": (storage, listener) =>
 			trackWorkerSubscription(state.subscriptions, storage.credentials.onDisabled(listener)),

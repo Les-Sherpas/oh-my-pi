@@ -558,7 +558,7 @@ describe("ModelRegistry runtime discovery", () => {
 		}
 	});
 
-	test("refreshIfStale replays external discovery without refetching or replacing unrelated live models", async () => {
+	test("refreshIfStale adopts logins and external discovery without replacing unrelated live models", async () => {
 		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
 		let served = ["old-model"];
 		const fetch = routes({ [`${GW}/v1/models`]: () => ({ data: served.map(id => ({ id })) }) });
@@ -586,6 +586,8 @@ describe("ModelRegistry runtime discovery", () => {
 			};
 			await expectLiveHeader();
 			expect(await session.refreshIfStale()).toBe(false);
+			await authStorage.credentials.set("anthropic", { type: "api_key", key: "login-fixture", source: "login" });
+			expect(await session.refreshIfStale()).toBe(true);
 			await expectLiveHeader();
 
 			served = ["old-model", "new-model"];
@@ -594,9 +596,9 @@ describe("ModelRegistry runtime discovery", () => {
 			using db = new Database(cacheDbPath);
 			db.run("UPDATE model_cache SET updated_at = updated_at + 1 WHERE provider_id LIKE 'gw:%'");
 
-			setSystemTime(new Date(startedAt + 2 * hour - 1));
+			setSystemTime(new Date(startedAt + 3 * hour));
 			expect(session.find("gw", "new-model")).toBeUndefined();
-			session.suppressSelector("gw/old-model", startedAt + 3 * hour);
+			session.suppressSelector("gw/old-model", startedAt + 4 * hour);
 			expect(await session.refreshIfStale()).toBe(true);
 			expect(session.find("gw", "new-model")).toBeDefined();
 			expect(session.isSelectorSuppressed("gw/old-model")).toBe(true);
@@ -618,14 +620,24 @@ describe("ModelRegistry runtime discovery", () => {
 			const session = newRegistry(fetch);
 			await session.refresh("online-if-uncached");
 
-			served = ["old-model", "new-model"];
-			setSystemTime(new Date(startedAt + 3 * 60 * 60 * 1000));
-			expect(await session.refreshIfStale()).toBe(true);
-			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(2);
-			expect(session.find("gw", "new-model")).toBeDefined();
-		} finally {
-			setSystemTime();
-		}
+		publish(keyA, "account-a");
+		expect(await session.refreshIfStale()).toBe(true);
+		expect(session.find(providerId, "account-a")).toBeUndefined();
+		await login(keyA);
+		await session.refreshIfStale();
+		expect(providerIds(session, providerId)).toEqual(["account-a"]);
+
+		await login(keyB);
+		await session.refreshIfStale();
+		expect(session.find(providerId, "account-a")).toBeUndefined();
+		publish(keyB, "account-b");
+		await session.refreshIfStale();
+		expect(session.find(providerId, "account-b")?.id).toBe("account-b");
+		expect(session.find(providerId, "account-a")).toBeUndefined();
+
+		await authStorage.credentials.remove(providerId);
+		await session.refreshIfStale();
+		expect(session.find(providerId, "account-b")).toBeUndefined();
 	});
 
 	test("refreshProvider online refreshes only the target's expired OAuth before model discovery", async () => {
