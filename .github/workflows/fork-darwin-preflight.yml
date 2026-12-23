@@ -113,21 +113,23 @@ jobs:
           fi
           bash scripts/spare/gate.sh ts
 
-      - name: Run the Codex cancellation and RPC receipt regressions
+      - name: Run focused transport, receipt and release regressions
         if: ${{ !inputs.historical }}
         run: |
           codex=./packages/ai/test/openai-codex-stream.test.ts
           receipt=./packages/coding-agent/test/rpc-owner-review-e2e.test.ts
-          [[ -f "$codex" && -f "$receipt" ]] || { echo 'Missing a focused Darwin test file' >&2; exit 1; }
+          release=./scripts/spare/spare.test.ts
+          [[ -f "$codex" && -f "$receipt" && -f "$release" ]] || { echo 'Missing a focused Darwin test file' >&2; exit 1; }
           cases=(
             'openai-codex streaming waits for caller abort when SSE streams only no-progress status events'
             'openai-codex streaming waits for caller abort when a prewarmed websocket is silent before its first event'
             'omp-review receipts over real RPC stdio'
+            'linux-apt publication matching intent and both verified debs allow a restart without reading the push run'
           )
           pattern=$(IFS='|'; printf '^(%s)$' "${cases[*]}")
           report=$(mktemp)
           trap 'rm -f "$report"' EXIT
-          bun scripts/hermetic-test-env.ts bun test "$codex" "$receipt" \
+          bun scripts/hermetic-test-env.ts bun test "$codex" "$receipt" "$release" \
             --test-name-pattern "$pattern" --reporter junit --reporter-outfile "$report"
           # Bun exits zero even when not all requested names match. Check what actually passed, not the source text.
           python3 - "$report" "${cases[@]}" <<'PY'

@@ -317,7 +317,10 @@ describe("darwin release signatures", () => {
 	});
 });
 
-test("Linux publication refuses stale same-version assets before writing an attestation", async () => {
+test.each([
+	["stale same-version asset", "uploaded", "has different bytes for"],
+	["starter asset from an interrupted upload", "starter", "remove only the empty starter record"],
+] as const)("Linux publication refuses a %s before writing an attestation", async (_label, state, diagnostic) => {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "spare-linux-publish-"));
 	try {
 		const tag = "v1.0.0-spare.4";
@@ -339,7 +342,9 @@ test("Linux publication refuses stale same-version assets before writing an atte
 		};
 		await shim("git", `[ "$1" = ls-remote ]; printf '%s\\t%s\\n' "${source}" "refs/tags/${tag}"`);
 		const unrelatedDigest = new Bun.CryptoHasher("sha256").update("other bytes").digest("hex");
-		const remote = { assets: [{ name: stale, state: "uploaded", digest: `sha256:${unrelatedDigest}` }] };
+		const remote = {
+			assets: [{ name: stale, state, digest: state === "uploaded" ? `sha256:${unrelatedDigest}` : null }],
+		};
 		await shim(
 			"gh",
 			`if [ "$1 $2" = 'release view' ]; then
@@ -363,7 +368,8 @@ fi`,
 			.quiet()
 			.nothrow();
 		expect(result.exitCode).toBe(1);
-		expect(result.stderr.toString()).toContain(`has different bytes for ${stale}`);
+		expect(result.stderr.toString()).toContain(diagnostic);
+		expect(result.stderr.toString()).toContain(stale);
 		expect(await Bun.file(path.join(dir, "unexpected-write")).exists()).toBe(false);
 		expect(await Bun.file(output).exists()).toBe(false);
 	} finally {
@@ -565,7 +571,8 @@ esac`,
   *) exit 99 ;;
 esac`,
 		);
-		const result = await $`bash ${path.join(import.meta.dir, "linux-apt.sh")}`
+		const bash = process.platform === "darwin" ? "/bin/bash" : "bash";
+		const result = await $`${bash} ${path.join(import.meta.dir, "linux-apt.sh")}`
 			.cwd(workspace)
 			.env({
 				...process.env,

@@ -59,11 +59,10 @@ trap 'rm -rf "$work"' EXIT
 app_token=$("$sesame" mint "$repo")
 gh() { env -u SESAME_HANDLE GH_TOKEN="$app_token" gh "$@"; }
 intent_name=release-sha256.json
-declare -A expected
 # A release, its intent, and GitHub's deb digests can all be pending. Contradictory intent or digests are fatal,
 # never a reason to fall back to accepting names alone or to wait for an immutable asset to change.
 publication_ready() {
-  local assets intent digests amd64 arm64 arch name digest pending=0
+  local assets intent digests arch name digest expected_var pending=0
   assets="$(gh release view "$release" --repo "$repo" --json assets 2>/dev/null)" || return 1
   jq -e --arg name "$intent_name" 'any(.assets[]; .name == $name and .state == "uploaded")' \
     <<<"$assets" >/dev/null || return 1
@@ -75,15 +74,15 @@ publication_ready() {
     | select(all(.[]; sha256)) | join(" ")
   ' <<<"$intent")" \
     || { echo "FATAL: $intent_name of $release does not attest $tag at $source_sha with both deb SHA-256 digests" >&2; exit 1; }
-  read -r amd64 arm64 <<<"$digests"
-  expected=([amd64]="$amd64" [arm64]="$arm64")
+  read -r expected_amd64 expected_arm64 <<<"$digests"
   for arch in $arches; do
     name="${package}_${version}_${arch}.deb"
+    expected_var="expected_$arch"
     digest="$(jq -r --arg name "$name" '.assets[] | select(.name == $name and .state == "uploaded") | .digest // empty' \
       <<<"$assets")" || return 1
     if [ -z "$digest" ]; then
       pending=1
-    elif [ "$digest" != "sha256:${expected[$arch]}" ]; then
+    elif [ "$digest" != "sha256:${!expected_var}" ]; then
       echo "FATAL: $name on $release has a GitHub asset digest that does not match $intent_name" >&2
       exit 1
     fi
@@ -109,8 +108,9 @@ debs="$work/debs"
 mkdir -p "$debs"
 for arch in $arches; do
   name="${package}_${version}_${arch}.deb"
+  expected_var="expected_$arch"
   gh release download "$release" --repo "$repo" --dir "$debs" --pattern "$name"
-  [ "$(sha256sum "$debs/$name" | awk '{ print $1 }')" = "${expected[$arch]}" ] \
+  [ "$(sha256sum "$debs/$name" | awk '{ print $1 }')" = "${!expected_var}" ] \
     || { echo "FATAL: $name downloaded from $release does not match the SHA-256 digest in $intent_name" >&2; exit 1; }
 done
 unset -f gh

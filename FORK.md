@@ -42,7 +42,8 @@ Back to stock: `brew uninstall les-sherpas/tap/omp && brew install can1357/tap/o
 `.github/workflows/fork-check.yml` keeps the Linux TS, source-built native addon and SDK checks and runs the read-only
 `fork-darwin-preflight.yml` alongside them on `macos-15`. It tests the same PR merge SHA as the Linux jobs, with the
 tree's Bun pin and host addon. It requires successful finishes for the synchronized Codex SSE and WebSocket cancellation
-cases and RPC receipt E2E, plus rejection of a real ad-hoc Mach-O by the fork's signing verifier. A skip is not a pass.
+cases and RPC receipt E2E, plus a system-Bash APT receipt acceptance fixture and rejection of a real ad-hoc Mach-O
+by the fork's signing verifier. A skip is not a pass.
 
 ## GitHub Actions
 
@@ -97,8 +98,9 @@ and the same pinned upstream comparison commit, never a fresh lookup of the rele
   verified by `publish-linux` before moving `Formula/omp.rb`. Woodpecker is the only APT publisher.
 - For a partial upload, rerun failed jobs in the original run to retain the staged artifacts. Rebuilt binaries
   need not be byte-identical; a full rerun may reuse already attached assets only when attested for the same commit
-  and digests. A legacy asset without proof must match the fresh gated build byte-for-byte; never re-attest differing
-  bytes or overwrite them under the same version.
+  and digests. If GitHub left an empty asset in `starter` state, only the release owner may clear that empty record
+  before rerunning failed jobs; never replace an uploaded asset. A legacy asset without proof must match the fresh
+  gated build byte-for-byte; never re-attest differing bytes or overwrite them under the same version.
 
 A dry run builds a tag on both platforms, packages, signs and notarizes everything (notarizing changes no file),
 and prints the formula. Neither platform uploads workflow artifacts; neither publication job runs.
@@ -140,8 +142,10 @@ including `natives`, on `ubuntu-latest`. The stabilization followed the first gr
 and eight cancellations (62m31s across jobs cancelled after starting). In the
 [previous release dry run](https://github.com/Les-Sherpas/oh-my-pi/actions/runs/51313942893)
 the Linux TS gate reported green 5m03s after run creation. The Linux job then finished at 55m42s (55m31s on its
-runner); the Darwin gate reported red at 61m45s (5m49s on its runner). Compare test verdicts with the two new preflight
-verdicts, not with the time both release builds finish.
+runner); the Darwin gate reported red at 61m45s (5m49s on its runner).
+[PR #43's first candidate](https://github.com/Les-Sherpas/oh-my-pi/actions/runs/51375624055) tested the same merge SHA on
+`macos-15` (Darwin arm64 verdict at 34s) and `ubuntu-latest` (Linux TS verdict at 2m53s); the source-native Linux job
+remained separate. These are PR verdicts, not a release dry run.
 
 Natives: while the stack changes no Rust, a release embeds upstream's published addons
 (`@oh-my-pi/pi-natives-<platform>@<upstream>` from npm, integrity-checked, re-stamped with the fork version).
@@ -162,7 +166,10 @@ The same tag starts Woodpecker's `.woodpecker/linux-apt.yaml` because GitHub-hos
 tailnet. APT requires the tap's `release-sha256.json` to name this exact tag and pipeline SHA. Both debs must have
 the attested GitHub asset digests and match those digests when downloaded. Names alone grant nothing. While proof is
 pending, `linux-apt-wait.sh` follows the exact tag-push `publish-linux` job via GitHub's public API (up to 100 min;
-Woodpecker timeout 120 min) and stops if that job fails. After validation it adds the debs to `pool/omp/`,
+Woodpecker timeout 120 min) and stops if that job fails. A queue or long notarization can outlast the wait. Once
+`publish-linux` is green, restart the original tag pipeline; the valid receipt avoids waiting again. The 20-minute
+reserve is for index signing, uploads and CloudFront invalidation, not another build or notary attempt.
+After validation Woodpecker adds the debs to `pool/omp/`,
 rebuilds the indexes, has the broker's signing oracle sign
 them (`sesame apt-sign`: the apt key never leaves the broker), verifies InRelease and Release.gpg against the pinned
 public key `.woodpecker/sherpas-apt.asc` (fingerprint `A6D2F762384B4A56BE2A6CD5AE031DE1B9198EFD`), uploads and invalidates

@@ -21,19 +21,26 @@ trap 'rm -rf "$work"' EXIT
 gh() { GH_TOKEN=$tap_token command gh "$@"; }
 assets() { gh release view "$release" --repo "$repo" --json assets; }
 asset_digest() {
-  jq -r --arg name "$1" '.assets[] | select(.name == $name) | if .state == "uploaded" then .digest // "pending" else "pending" end' <<<"$remote"
+  jq -r --arg name "$1" '.assets[] | select(.name == $name) | if .state == "uploaded" then .digest // "pending" else .state end' <<<"$remote"
 }
 sha() { sha256sum "$1" | cut -d ' ' -f1; }
 
 (cd linux-assets && sha256sum --check --strict SHA256SUMS)
-# The service adds the digest asynchronously. Wait for recorded names, never treat an in-progress asset as missing.
+# GitHub adds digests asynchronously but can leave a starter asset after a failed upload.
 read_digests() {
-  local name pending
+  local name pending state
   for _ in {1..15}; do
     remote=$(assets)
     pending=false
     for name in "${asset_names[@]}" "$manifest"; do
-      [ "$(asset_digest "$name")" != pending ] || pending=true
+      state=$(asset_digest "$name")
+      case $state in
+        "") ;;
+        sha256:*) ;;
+        pending) pending=true ;;
+        starter) fatal "$release/$name is in GitHub's starter state; ask the release owner to remove only the empty starter record before rerunning failed jobs" ;;
+        *) fatal "$release/$name has unexpected GitHub asset state or digest: $state" ;;
+      esac
     done
     [ "$pending" = true ] || return 0
     sleep 2
