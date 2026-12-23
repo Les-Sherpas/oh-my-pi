@@ -21,6 +21,11 @@ import type { McpReauthFailure } from "@oh-my-pi/pi-coding-agent/mcp/reauth-outc
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import type { RpcGoalResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
 import type { RpcEntriesPage } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
+import type { RpcLoopState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-loop";
+import type {
+	LoopConditionConfig,
+	LoopLimitRuntime,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/loop";
 import type { RpcMessagesPage } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-messages";
 import type { RpcModelPickerRole, RpcModelPickerRow } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import type {
@@ -52,6 +57,7 @@ import type {
 	RpcLiveLevelsFrame,
 	RpcLivePhaseFrame,
 	RpcLiveTranscriptFrame,
+	RpcLoopUpdatedFrame,
 	RpcMcpReauthResultFrame,
 	RpcMcpReauthStart,
 	RpcOpenSessionResult,
@@ -230,6 +236,7 @@ export type Frames = Assert<
 		dictationEnd: Outbound<RpcDictationEndFrame, Wire.DictationEndEvent>;
 		btwDelta: Outbound<RpcBtwDeltaFrame, Wire.BtwDeltaEvent>;
 		btwRecord: Outbound<RpcBtwRecordFrame, Wire.BtwRecordEvent>;
+		loopUpdated: Outbound<RpcLoopUpdatedFrame, Wire.LoopUpdatedEvent>;
 		composerPrediction: Outbound<RpcComposerPredictionFrame, Wire.ComposerPredictionEvent>;
 		mcpReauthResult: Outbound<RpcMcpReauthResultFrame, Wire.McpReauthResultEvent>;
 		hostToolCall: Outbound<RpcHostToolCallRequest, Wire.HostToolCallRequest>;
@@ -285,6 +292,10 @@ export type State = Assert<
 		modelPickerRole: Outbound<RpcModelPickerRole, Wire.ModelPickerRole>;
 		goalModeState: Outbound<GoalModeState, Wire.GoalModeState>;
 		goalResult: Outbound<RpcGoalResult, Wire.GoalResult>;
+		loopState: Outbound<RpcLoopState, Wire.LoopState>;
+		loopIterationsLimit: Outbound<Extract<LoopLimitRuntime, { kind: "iterations" }>, Wire.LoopIterationsLimit>;
+		loopDurationLimit: Outbound<Extract<LoopLimitRuntime, { kind: "duration" }>, Wire.LoopDurationLimit>;
+		loopCondition: Outbound<LoopConditionConfig, Wire.LoopCondition>;
 		usageLimitLowPriority: Outbound<Extract<UsageLimitState, { stage: "low_priority" }>, Wire.UsageLimitLowPriority>;
 		usageLimitWrapUp: Outbound<Extract<UsageLimitState, { stage: "wrap_up" }>, Wire.UsageLimitWrapUp>;
 		usageLimitStages: Same<UsageLimitState["stage"], Wire.UsageLimitState["stage"]>;

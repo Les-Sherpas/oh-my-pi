@@ -42,6 +42,7 @@ import {
 	collapsedVariantAliasRevision,
 	reviewedCollapseTable,
 } from "@oh-my-pi/pi-catalog/compat/collapse";
+import { compileRuleDirectives, isRuleDirective } from "@oh-my-pi/pi-catalog/compat/axes";
 import { readEndpointTypeDetection, writeEndpointTypeDetection } from "@oh-my-pi/pi-catalog/compat/endpoint-detection";
 import {
 	clampCodexContextWindow,
@@ -182,6 +183,11 @@ export {
 } from "./model-provider-discovery";
 
 import {
+	type ConfiguredDiscoveryPassResult,
+	type ConfiguredModelDiscoveryResult,
+	PartialDiscoveryLandings,
+} from "./partial-discovery-landings";
+import {
 	getUnknownCompatKeys,
 	ModelsConfigFile,
 	type ProviderValidationModel,
@@ -209,8 +215,10 @@ setCodexAttestationProvider(generateCodexAttestation);
 
 /** One built-in discovery pass rewriting more payload rows than this is debug-logged. */
 const MODEL_CACHE_REWRITE_LOG_THRESHOLD = 5;
-/** Minimum spacing of {@link ModelRegistry.retryUnavailableDiscovery} passes. */
+/** Minimum spacing of {@link ModelRegistry.retryUnavailableDiscovery} passes, and of a model view's refetches. */
 const DISCOVERY_RETRY_INTERVAL_MS = 60_000;
+/** Age past which opening a model view refetches a provider's list, behind the rows it already shows. */
+const VIEW_REVALIDATE_MS = 5 * 60_000;
 /** Let another startup publish its local roster without waiting out a crashed owner's lease. */
 const LOCAL_PROBE_JOIN_MS = 750;
 const LOCAL_PROBE_POLL_MS = 25;
@@ -316,13 +324,11 @@ function startupModelCacheFresh(state: ProviderDiscoveryState, options: ModelMan
 	return age >= 0 && age <= (options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS);
 }
 
-interface ConfiguredModelDiscoveryResult {
-	models: Model<Api>[];
-	replaceRuntimeModels: boolean;
+/** A built-in provider's model manager; its options are absent when the provider has no usable credential. */
+interface BuiltInDiscoverySource {
+	providerId: string;
+	options: ModelManagerOptions<Api> | Promise<ModelManagerOptions<Api> | undefined>;
 }
-
-/** One configured provider's discovery outcome within a discovery pass. */
-type ConfiguredDiscoveryPassResult = ConfiguredModelDiscoveryResult & { provider: DiscoveryProviderConfig };
 
 /** What a discovery pass lands against the current configuration. */
 interface RuntimeDiscoveryLanding {
@@ -703,11 +709,20 @@ export class ModelRegistry {
 	#backgroundRefresh?: Promise<void>;
 	readonly #externalCredentialChanges = new Map<string, { generation: number; retryAt: number }>();
 	readonly #credentialRefreshes = new Map<string, Promise<void>>();
-	readonly #runtimeDiscoveryPasses = new Map<Promise<void>, ReadonlySet<string> | undefined>();
+	readonly #runtimeDiscoveryPasses = new Map<
+		Promise<void>,
+		{ providers: ReadonlySet<string> | undefined; landed: ReadonlySet<string> | undefined }
+	>();
 	/** When the last catalog refresh that may reach the network started; undefined until one runs. */
 	#lastOnlineRefreshAt?: number;
 	#discoveryRetry?: Promise<void>;
 	#lastDiscoveryRetryAt = Number.NEGATIVE_INFINITY;
+	/** The refetch a model view's opening started; views opened meanwhile share it. */
+	#viewRevalidation?: Promise<void>;
+	/** When a model view last refetched each provider. */
+	readonly #viewRefetchedAt = new Map<string, number>();
+	readonly #catalogLandedListeners = new Set<() => void>();
+	#catalogLandedQueued = false;
 	/** Account-coverage discovery passes in flight, by provider; see {@link #checkDiscoveryAccountCoverage}. */
 	readonly #accountCoveragePasses = new Map<string, Promise<void>>();
 	/** Account keys a coverage pass fetched that discovery still does not tag (denied, or listing nothing), by provider. */
@@ -1231,6 +1246,32 @@ export class ModelRegistry {
 			this.#catalogMetricRows = catalog.metricRows;
 		}
 		this.#deferMirrorComposition();
+		this.#queueCatalogLanded();
+	}
+
+	/**
+	 * Calls `listener` (on a microtask, once per burst) whenever discovered models land in
+	 * the catalog, so an open model view shows each provider as it answers instead of
+	 * waiting for the slowest one. Returns the unsubscribe function.
+	 */
+	onCatalogLanded(listener: () => void): () => void {
+		this.#catalogLandedListeners.add(listener);
+		return () => void this.#catalogLandedListeners.delete(listener);
+	}
+
+	#queueCatalogLanded(): void {
+		if (this.#catalogLandedQueued || this.#catalogLandedListeners.size === 0) return;
+		this.#catalogLandedQueued = true;
+		queueMicrotask(() => {
+			this.#catalogLandedQueued = false;
+			for (const listener of this.#catalogLandedListeners) {
+				try {
+					listener();
+				} catch (error) {
+					logger.warn("catalog landing listener failed", { error: String(error) });
+				}
+			}
+		});
 	}
 
 	#deferMirrorComposition(): void {
@@ -1569,16 +1610,20 @@ export class ModelRegistry {
 
 	/**
 	 * Catch the catalog up for a view that just read it, rebuilding only when it
-	 * is actually stale: waits out an in-flight background refresh, then
-	 * re-runs discovery once the last online refresh is older than the
+	 * is actually stale: applies models.yml edits without waiting for the network,
+	 * catches up with discovery already in flight, and reconciles changed external
+	 * credentials. Exact-model callers pass a provider and skip view-wide refreshes.
+	 * For a view, discovery runs again once the last online refresh is older than the
 	 * built-in discovery cache TTL (keeping {@link suppressSelector}
 	 * cooldowns; providers on a longer TTL replay rows another process
-	 * refreshed), or runs an offline {@link refresh} if models.yml
-	 * changed on disk since the last load. A registry that never refreshed
-	 * online stays offline. Resolves `true` when any of these may have changed
-	 * the catalog (the view should re-read it), `false` without any rebuild
-	 * when the in-memory catalog is already current. Rejects when the offline
-	 * rebuild fails.
+	 * refreshed). Before that TTL, only signed-in providers whose list is
+	 * {@link VIEW_REVALIDATE_MS} old or whose last fetch failed are refetched.
+	 * Apart from credential reconciliation, a registry that never refreshed online
+	 * stays offline. Resolves `true` when
+	 * any of these may have changed the catalog (the view should re-read it),
+	 * `false` without any rebuild when the in-memory catalog is already current.
+	 * This can take as long as the slowest provider: views follow
+	 * {@link onCatalogLanded} meanwhile. Rejects when a rebuild or refetch fails.
 	 */
 	async refreshIfStale(provider?: string): Promise<boolean> {
 		if (this.#owner) return this.#owner.refreshIfStale(provider);
@@ -1591,9 +1636,12 @@ export class ModelRegistry {
 		if (provider !== undefined) return (await this.#refreshChangedCredentials(provider)) || changed;
 		if (this.#backgroundRefresh) {
 			await this.#backgroundRefresh;
+			this.#reloadChangedDiscoveryConfig();
 			changed = true;
 		}
-		changed = (await this.#refreshChangedCredentials()) || changed;
+		// Credential reconciliation and ordinary view refresh touch disjoint providers.
+		const reconciled = this.#refreshChangedCredentials();
+		let revalidation: Promise<void> | undefined;
 		if (this.#lastOnlineRefreshAt !== undefined && Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
 			// Providers whose cache is still fresh (another process refreshed them)
 			// replay it; only expired ones fetch. Opening a picker lifts no
@@ -1617,15 +1665,45 @@ export class ModelRegistry {
 				undefined,
 				otherProviders,
 			);
-			await this.#backgroundRefresh;
-			changed = true;
+			revalidation = this.#backgroundRefresh;
+		} else if (this.#lastOnlineRefreshAt !== undefined) {
+			revalidation = this.#revalidateForView();
 		}
-		return this.#reloadChangedDiscoveryConfig() || changed;
+		const [credentialsChanged] = await Promise.all([reconciled, revalidation]);
+		return this.#reloadChangedDiscoveryConfig() || changed || credentialsChanged || revalidation !== undefined;
+	}
+
+	/**
+	 * Refetch the lists a model view would show outdated: a cached row stays
+	 * fresh for hours, so models a provider added since would otherwise need a
+	 * manual refresh. Single-flight, and spaced by {@link DISCOVERY_RETRY_INTERVAL_MS}
+	 * per provider, so reopening a view does not hammer one that keeps failing.
+	 * Returns `undefined` when no list is due.
+	 */
+	#revalidateForView(): Promise<void> | undefined {
+		if (this.#viewRevalidation) return this.#viewRevalidation;
+		const now = Date.now();
+		const isAvailable = this.#createProviderAvailabilityCheck();
+		const due: string[] = [];
+		for (const { provider, status, fetchedAt = 0 } of this.#providerDiscoveryStates.values()) {
+			// Credential reconciliation owns these providers, including their retry cooldown.
+			if (this.#hasCredentialChange(provider) || status === "idle" || status === "unauthenticated") continue;
+			if (status !== "unavailable" && now - fetchedAt < VIEW_REVALIDATE_MS) continue;
+			if (now - (this.#viewRefetchedAt.get(provider) ?? 0) < DISCOVERY_RETRY_INTERVAL_MS) continue;
+			if (isAvailable(provider)) due.push(provider);
+		}
+		if (due.length === 0) return undefined;
+		for (const provider of due) this.#viewRefetchedAt.set(provider, now);
+		this.#viewRevalidation = this.refreshDiscoverableProviders(due, "online").finally(() => {
+			this.#viewRevalidation = undefined;
+		});
+		return this.#viewRevalidation;
 	}
 
 	#reloadChangedDiscoveryConfig(): boolean {
 		if (this.#modelsConfigFile.getMtimeMs() === this.#lastStaticLoadMtime) return false;
 		this.#reloadStaticModels({ preserveRuntimeDiscovery: true });
+		this.#queueCatalogLanded();
 		return true;
 	}
 
@@ -1697,8 +1775,8 @@ export class ModelRegistry {
 		// Hold this provider's new discovery passes until older passes have
 		// finished. Their network results must not land after the new roster.
 		const older = [];
-		for (const [pass, providers] of this.#runtimeDiscoveryPasses) {
-			if (!providers || providers.has(provider)) older.push(pass);
+		for (const [pass, { providers, landed }] of this.#runtimeDiscoveryPasses) {
+			if ((!providers || providers.has(provider)) && !landed?.has(provider)) older.push(pass);
 		}
 		await Promise.allSettled(older);
 		const providers = new Set([provider]);
@@ -3468,8 +3546,8 @@ export class ModelRegistry {
 			// pass for that provider must finish before this pass can publish.
 			for (const provider of this.#externalCredentialChanges.keys()) {
 				if ((providerFilter && !providerFilter.has(provider)) || !this.#hasCredentialChange(provider)) continue;
-				for (const [pass, providers] of this.#runtimeDiscoveryPasses) {
-					if (!providers || providers.has(provider)) overlapping.add(pass);
+				for (const [pass, { providers, landed }] of this.#runtimeDiscoveryPasses) {
+					if ((!providers || providers.has(provider)) && !landed?.has(provider)) overlapping.add(pass);
 				}
 			}
 			if (overlapping.size === 0) break;
@@ -3485,8 +3563,22 @@ export class ModelRegistry {
 				affected.set(provider, change);
 			}
 		}
-		const pass = this.#runRuntimeDiscoveries(strategy, providerFilter, credentialScoped, forceLocalProbe, affected);
-		this.#runtimeDiscoveryPasses.set(pass, providerFilter);
+		// Online providers that have landed will not be published again by this pass.
+		const passState: { providers: ReadonlySet<string> | undefined; landed: ReadonlySet<string> | undefined } = {
+			providers: providerFilter,
+			landed: undefined,
+		};
+		const pass = this.#runRuntimeDiscoveries(
+			strategy,
+			providerFilter,
+			credentialScoped,
+			forceLocalProbe,
+			affected,
+			landed => {
+				passState.landed = landed;
+			},
+		);
+		this.#runtimeDiscoveryPasses.set(pass, passState);
 		try {
 			await pass;
 			if (
@@ -3594,6 +3686,7 @@ export class ModelRegistry {
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 		forceLocalProbe: boolean,
 		affected: ReadonlyMap<string, unknown>,
+		recordPartialLandings: (landed: ReadonlySet<string>) => void,
 	): Promise<void> {
 		for (const provider of affected.keys()) {
 			if (strategy !== "offline") this.#providerDiscoveryStates.delete(provider);
@@ -3615,24 +3708,63 @@ export class ModelRegistry {
 			provider =>
 				!disabledProviders.has(provider.provider) && (strategy !== "offline" || !affected.has(provider.provider)),
 		);
-		const configuredDiscoveriesPromise =
-			selectedDiscoverableProviders.length === 0
-				? Promise.resolve<Array<ConfiguredModelDiscoveryResult & { provider: DiscoveryProviderConfig }>>([])
-				: Promise.all(
-						selectedDiscoverableProviders.map(async provider => ({
-							provider,
-							...(affected.has(provider.provider)
-								? await this.#discoverProviderModels(provider, strategy, forceLocalProbe, true)
-								: await this.#discoverProviderModelsCoalesced(provider, strategy, forceLocalProbe)),
-						})),
-					);
+		// Offline passes only read the cache, so nothing in them is worth landing early.
+		using partial =
+			strategy === "offline"
+				? undefined
+				: new PartialDiscoveryLandings(async (configured, builtIn) => {
+						await this.#landDiscoveryPass(
+							configured,
+							builtIn,
+							{ rows: builtIn.models, replace: false },
+							undefined,
+							affected,
+						);
+						this.#scheduleMirrorFlush();
+					});
+		if (partial) recordPartialLandings(partial.landed);
 		const startup = credentialScoped?.startup;
-		const [configuredDiscoveryResults, builtInDiscovery] = await Promise.all([
-			configuredDiscoveriesPromise,
-			this.#discoverBuiltInProviderModels(strategy, providerFilter, credentialScoped, affected),
+		const [allConfiguredResults, allBuiltIn] = await Promise.all([
+			Promise.all(
+				selectedDiscoverableProviders.map(async provider => {
+					const changed = affected.has(provider.provider);
+					const discovery = changed
+						? await this.#discoverProviderModels(provider, strategy, forceLocalProbe, true)
+						: await this.#discoverProviderModelsCoalesced(provider, strategy, forceLocalProbe);
+					const result: ConfiguredDiscoveryPassResult = {
+						provider,
+						models: discovery.models,
+						replaceRuntimeModels: changed || discovery.replaceRuntimeModels,
+					};
+					partial?.addConfigured(result);
+					return result;
+				}),
+			),
+			this.#discoverBuiltInProviderModels(strategy, providerFilter, credentialScoped, affected, partial),
 		]);
-		// Logout need not have a discovery manager left to replace its old roster.
-		for (const provider of affected.keys()) builtInDiscovery.replaceRuntimeProviders.add(provider);
+		// Logout may leave no manager that can replace the old roster. Configured
+		// results carry their own replacement, guarded by their current configuration.
+		if (affected.size > 0) {
+			const configured = new Set(allConfiguredResults.map(result => result.provider.provider));
+			for (const provider of affected.keys()) {
+				if (!configured.has(provider)) allBuiltIn.replaceRuntimeProviders.add(provider);
+			}
+		}
+		const landing = partial?.close();
+		if (landing) await landing;
+		// What landed early stays as it is: a newer pass may have replaced it since.
+		let configuredDiscoveryResults = allConfiguredResults;
+		let builtInDiscovery = allBuiltIn;
+		const landed = partial?.landed;
+		if (landed && landed.size > 0) {
+			const pending = (provider: string) => !landed.has(provider);
+			configuredDiscoveryResults = allConfiguredResults.filter(result => pending(result.provider.provider));
+			builtInDiscovery = {
+				models: allBuiltIn.models.filter(model => pending(model.provider)),
+				authoritativeProviders: new Set([...allBuiltIn.authoritativeProviders].filter(pending)),
+				replaceRuntimeProviders: new Set([...allBuiltIn.replaceRuntimeProviders].filter(pending)),
+			};
+		}
 		if (
 			startup &&
 			configuredDiscoveryResults.length === 0 &&
@@ -3642,6 +3774,25 @@ export class ModelRegistry {
 		) {
 			return;
 		}
+		await this.#landDiscoveryPass(
+			configuredDiscoveryResults,
+			builtInDiscovery,
+			providerFilter === undefined
+				? { rows: allBuiltIn.models, replace: true }
+				: { rows: builtInDiscovery.models, replace: false },
+			startup,
+			affected,
+		);
+	}
+
+	/** Prepares and lands discovery results, after every landing already under way. */
+	async #landDiscoveryPass(
+		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
+		builtInDiscovery: BuiltInDiscoveryResult,
+		metrics: { rows: readonly Model<Api>[]; replace: boolean },
+		startup: StartupModelCachePass | undefined,
+		affected: Pick<ReadonlySet<string>, "has">,
+	): Promise<void> {
 		// A pass whose fetch finished while an earlier one still prepares lands after it,
 		// preserving the land order of fetch completion.
 		const precedingLanding = this.#discoveryLandingTail;
@@ -3653,9 +3804,10 @@ export class ModelRegistry {
 			this.#landRuntimeDiscoveries(
 				configuredDiscoveryResults,
 				builtInDiscovery,
-				providerFilter,
+				metrics,
 				references,
 				startup,
+				affected,
 			);
 			return;
 		}
@@ -3671,9 +3823,10 @@ export class ModelRegistry {
 			this.#landRuntimeDiscoveries(
 				configuredDiscoveryResults,
 				builtInDiscovery,
-				providerFilter,
+				metrics,
 				references,
 				startup,
+				affected,
 			);
 		} finally {
 			if (this.#discoveryLandingTail === landing) this.#discoveryLandingTail = undefined;
@@ -3767,17 +3920,19 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Lands a discovery pass: replaces the runtime layer of every provider it
-	 * touched and recomposes the catalog, in one synchronous step.
+	 * Lands discovery results: replaces the runtime layer of every provider they
+	 * touch and recomposes the catalog, in one synchronous step. `metrics` are the
+	 * rows to read catalog metrics from; a full pass replaces the known ones.
 	 */
 	#landRuntimeDiscoveries(
 		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
 		builtInDiscovery: BuiltInDiscoveryResult,
-		providerFilter: ReadonlySet<string> | undefined,
+		metrics: { rows: readonly Model<Api>[]; replace: boolean },
 		references: PreparedDiscoveryReferences,
 		startup: StartupModelCachePass | undefined,
+		affected: Pick<ReadonlySet<string>, "has">,
 	): void {
-		this.#captureCatalogMetrics(builtInDiscovery.models, providerFilter === undefined);
+		this.#captureCatalogMetrics(metrics.rows, metrics.replace);
 		const { discovered, replacedConfiguredProviders, touchedProviders } = this.#runtimeDiscoveryLanding(
 			configuredDiscoveryResults,
 			builtInDiscovery,
@@ -3818,8 +3973,9 @@ export class ModelRegistry {
 		}
 
 		const replacedProviderSet = new Set(replacedConfiguredProviders);
-		for (const provider of builtInDiscovery.replaceRuntimeProviders) {
-			replacedProviderSet.add(provider);
+		for (const provider of builtInDiscovery.replaceRuntimeProviders) replacedProviderSet.add(provider);
+		for (const provider of replacedProviderSet) {
+			if (!builtInDiscovery.replaceRuntimeProviders.has(provider) && !affected.has(provider)) continue;
 			this.#replacedCacheProviders.add(provider);
 			this.#cachedStandardModelsByProvider.delete(provider);
 			this.#pendingStandardCacheProviders.delete(provider);
@@ -3846,6 +4002,7 @@ export class ModelRegistry {
 			}
 			this.#invalidateProviderModelCache(provider);
 		}
+		this.#queueCatalogLanded();
 		if (!this.#hasFullSnapshot) {
 			this.#rememberStartupCacheHits(startup);
 			return;
@@ -4183,10 +4340,7 @@ export class ModelRegistry {
 			status,
 			optional: providerConfig.optional ?? false,
 			stale: result.stale || status === "cached" || ((cacheOlderThanConfig || bypassFreshCache) && status !== "ok"),
-			fetchedAt:
-				discoveryError || localProbeUnavailable || skipLocalProbe
-					? (result.updatedAt ?? cached?.updatedAt)
-					: Date.now(),
+			fetchedAt: result.updatedAt ?? cached?.updatedAt,
 			models: result.models.map(model => model.id),
 			source: result.source,
 			error: discoveryError,
@@ -4273,15 +4427,26 @@ export class ModelRegistry {
 		providerFilter: ReadonlySet<string> | undefined,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 		affected: Pick<ReadonlySet<string>, "has">,
+		partial: PartialDiscoveryLandings | undefined,
 	): Promise<BuiltInDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#discoverableProviders.map(p => p.provider));
-		const managerOptions = await this.#collectBuiltInModelManagerOptions(
+		const sources = this.#builtInDiscoverySources(
 			strategy,
 			providerFilter,
 			configuredDiscoveryProviders,
 			credentialScoped,
 		);
+		const writesBefore = getModelCacheWriteStats();
+		// Online, each provider fetches as soon as its own key resolves: an OAuth
+		// refresh can take many seconds and must not hold the others back.
+		const discoveries = partial
+			? await this.#discoverBuiltInSourcesOnline(sources, strategy, affected, partial)
+			: await this.#discoverBuiltInSourcesOffline(
+					(await Promise.all(sources.map(source => source.options))).filter(options => options !== undefined),
+					credentialScoped,
+					affected,
+				);
 		const replaceRuntimeProviders = new Set<string>();
 		// With the last pass credential gone, there is no manager to return a
 		// replacement roster. Drop the old workspace's layer rather than keeping Max.
@@ -4289,62 +4454,15 @@ export class ModelRegistry {
 			(!providerFilter || providerFilter.has(STENCIL_PROVIDER)) &&
 			!configuredDiscoveryProviders.has(STENCIL_PROVIDER) &&
 			this.#providerDiscoveryStates.has(STENCIL_PROVIDER) &&
-			!managerOptions.some(options => options.providerId === STENCIL_PROVIDER)
+			!(
+				await Promise.all(
+					sources.filter(source => source.providerId === STENCIL_PROVIDER).map(source => source.options),
+				)
+			).some(options => options !== undefined)
 		) {
 			this.#providerDiscoveryStates.delete(STENCIL_PROVIDER);
 			replaceRuntimeProviders.add(STENCIL_PROVIDER);
 		}
-		if (managerOptions.length === 0) {
-			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders };
-		}
-		const writesBefore = getModelCacheWriteStats();
-		// A provider with multiple managers (e.g. special discovery plus an
-		// extension override) lands a composite; no single cache hit proves it.
-		const startup = credentialScoped?.startup;
-		const launchPass = startup && startup.revision === this.#startupCacheRevision() ? startup : undefined;
-		const managerCounts = launchPass ? new Map<string, number>() : undefined;
-		if (managerCounts) {
-			for (const { providerId } of managerOptions) {
-				managerCounts.set(providerId, (managerCounts.get(providerId) ?? 0) + 1);
-			}
-		}
-		const tracksLaunchHit = (options: ModelManagerOptions<Api>) =>
-			Boolean(options.cacheProviderId) &&
-			managerCounts?.get(options.providerId) === 1 &&
-			!options.restoreCachedHeaders;
-		const pending = launchPass
-			? managerOptions.filter(
-					options =>
-						affected.has(options.providerId) ||
-						!tracksLaunchHit(options) ||
-						!this.#reuseStartupModelCache(options, launchPass),
-				)
-			: managerOptions;
-		// Read this pass's exact credential namespaces together. An absent member is a
-		// confirmed miss, not an instruction for its manager to query SQLite again.
-		const snapshots =
-			strategy === "offline" && pending.length > 1
-				? readModelCaches<Api>(
-						pending.map(options => options.cacheProviderId ?? options.providerId),
-						DEFAULT_CACHE_TTL_MS,
-						Date.now,
-						this.#cacheDbPath,
-					)
-				: undefined;
-		const discoveries = await Promise.all(
-			pending.map(options => {
-				const changed = affected.has(options.providerId);
-				const scoped =
-					changed && !!options.cacheProviderId && this.#canReadCredentialScopedCache(options.providerId);
-				return this.#discoverWithModelManager(
-					changed && !scoped ? { ...options, ignorePriorCache: true } : options,
-					strategy,
-					snapshots,
-					!changed && launchPass && tracksLaunchHit(options) ? launchPass : undefined,
-					changed,
-				);
-			}),
-		);
 		const writesAfter = getModelCacheWriteStats();
 		const rewrittenRows = writesAfter.payloadWrites - writesBefore.payloadWrites;
 		if (rewrittenRows > MODEL_CACHE_REWRITE_LOG_THRESHOLD) {
@@ -4370,6 +4488,87 @@ export class ModelRegistry {
 			}
 		}
 		return { models, authoritativeProviders, replaceRuntimeProviders };
+	}
+
+	/** Discovers every source concurrently, handing each provider's result to `partial` as it settles. */
+	async #discoverBuiltInSourcesOnline(
+		sources: readonly BuiltInDiscoverySource[],
+		strategy: ModelRefreshStrategy,
+		affected: Pick<ReadonlySet<string>, "has">,
+		partial: PartialDiscoveryLandings,
+	): Promise<BuiltInDiscoveryResult[]> {
+		const managerCounts = new Map<string, number>();
+		for (const { providerId } of sources) managerCounts.set(providerId, (managerCounts.get(providerId) ?? 0) + 1);
+		const discoveries = await Promise.all(
+			sources.map(async ({ providerId, options }) => {
+				const managerOptions = await options;
+				if (!managerOptions) return undefined;
+				const discovery = await this.#discoverWithModelManager(
+					managerOptions,
+					strategy,
+					undefined,
+					undefined,
+					affected.has(providerId),
+				);
+				// Several managers of one provider form one composite, which only lands whole.
+				if (managerCounts.get(providerId) === 1) partial.addBuiltIn(providerId, discovery);
+				return discovery;
+			}),
+		);
+		return discoveries.filter(discovery => discovery !== undefined);
+	}
+
+	/** Reads every manager's cached rows, reusing the launch's hits where nothing changed since. */
+	#discoverBuiltInSourcesOffline(
+		managerOptions: readonly ModelManagerOptions<Api>[],
+		credentialScoped: CredentialScopedCacheDiscovery | undefined,
+		affected: Pick<ReadonlySet<string>, "has">,
+	): Promise<BuiltInDiscoveryResult[]> {
+		// A provider with multiple managers (e.g. special discovery plus an
+		// extension override) lands a composite; no single cache hit proves it.
+		const startup = credentialScoped?.startup;
+		const launchPass = startup && startup.revision === this.#startupCacheRevision() ? startup : undefined;
+		const managerCounts = launchPass ? new Map<string, number>() : undefined;
+		if (managerCounts) {
+			for (const { providerId } of managerOptions) {
+				managerCounts.set(providerId, (managerCounts.get(providerId) ?? 0) + 1);
+			}
+		}
+		const tracksLaunchHit = (options: ModelManagerOptions<Api>) =>
+			Boolean(options.cacheProviderId) &&
+			managerCounts?.get(options.providerId) === 1 &&
+			!options.restoreCachedHeaders;
+		const pending = launchPass
+			? managerOptions.filter(
+					options =>
+						affected.has(options.providerId) ||
+						!tracksLaunchHit(options) ||
+						!this.#reuseStartupModelCache(options, launchPass),
+				)
+			: managerOptions;
+		// Read this pass's exact credential namespaces together. An absent member is a
+		// confirmed miss, not an instruction for its manager to query SQLite again.
+		const snapshots =
+			pending.length > 1
+				? readModelCaches<Api>(
+						pending.map(options => options.cacheProviderId ?? options.providerId),
+						DEFAULT_CACHE_TTL_MS,
+						Date.now,
+						this.#cacheDbPath,
+					)
+				: undefined;
+		return Promise.all(
+			pending.map(options => {
+				const changed = affected.has(options.providerId);
+				return this.#discoverWithModelManager(
+					options,
+					"offline",
+					snapshots,
+					!changed && launchPass && tracksLaunchHit(options) ? launchPass : undefined,
+					changed,
+				);
+			}),
+		);
 	}
 
 	/**
@@ -4467,12 +4666,13 @@ export class ModelRegistry {
 		return modelsDev ? { ...managerOptions, modelsDev } : managerOptions;
 	}
 
-	async #collectBuiltInModelManagerOptions(
+	/** The model managers a discovery pass asks, each resolving its own credential. */
+	#builtInDiscoverySources(
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		configuredDiscoveryProviders: ReadonlySet<string>,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
-	): Promise<ModelManagerOptions<Api>[]> {
+	): BuiltInDiscoverySource[] {
 		const specialProviderDescriptors: Array<{
 			providerId: string;
 			resolveKey: (value: string | undefined) => string | undefined;
@@ -4550,39 +4750,36 @@ export class ModelRegistry {
 			if (credentialScoped && !this.#hasStartupDiscoveryAuth(provider)) return undefined;
 			return this.#resolveBuiltInDiscoveryApiKey(provider, strategy, cacheProviderId, authoritative);
 		};
-		const standardProviderKeys = await Promise.all(
-			standardProviderDescriptors.map(descriptor => {
-				const cacheProviderId = isCredentialScopedModelCacheProvider(descriptor.providerId)
-					? undefined
-					: this.#resolveStartupModelCacheProviderId(descriptor.providerId);
-				return resolveKey(descriptor.providerId, cacheProviderId, descriptor.dynamicModelsAuthoritative ?? false);
-			}),
-		);
-		const specialKeys = await Promise.all(
-			enabledSpecialProviderDescriptors.map(descriptor =>
-				resolveKey(
-					descriptor.providerId,
-					isCredentialScopedModelCacheProvider(descriptor.providerId) ? undefined : descriptor.providerId,
-					AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS.has(descriptor.providerId),
-				),
-			),
-		);
-		const options: ModelManagerOptions<Api>[] = [];
-		for (let i = 0; i < standardProviderDescriptors.length; i++) {
-			const descriptor = standardProviderDescriptors[i];
-			const apiKey = standardProviderKeys[i];
-			if (isAuthenticated(apiKey) || this.#canUseDescriptorWithoutAuth(descriptor)) {
-				options.push(this.#createDescriptorModelManagerOptions(descriptor, apiKey));
-			}
+		const standardOptions = async (descriptor: ProviderDescriptor) => {
+			const cacheProviderId = isCredentialScopedModelCacheProvider(descriptor.providerId)
+				? undefined
+				: this.#resolveStartupModelCacheProviderId(descriptor.providerId);
+			const apiKey = await resolveKey(
+				descriptor.providerId,
+				cacheProviderId,
+				descriptor.dynamicModelsAuthoritative ?? false,
+			);
+			return isAuthenticated(apiKey) || this.#canUseDescriptorWithoutAuth(descriptor)
+				? this.#createDescriptorModelManagerOptions(descriptor, apiKey)
+				: undefined;
+		};
+		const specialOptions = async (descriptor: (typeof specialProviderDescriptors)[number]) => {
+			const rawKey = await resolveKey(
+				descriptor.providerId,
+				isCredentialScopedModelCacheProvider(descriptor.providerId) ? undefined : descriptor.providerId,
+				AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS.has(descriptor.providerId),
+			);
+			const key = descriptor.resolveKey(rawKey);
+			return isAuthenticated(key)
+				? this.#withRuntimeDiscovery(descriptor.createOptions(key, rawKey), key)
+				: undefined;
+		};
+		const sources: BuiltInDiscoverySource[] = [];
+		for (const descriptor of standardProviderDescriptors) {
+			sources.push({ providerId: descriptor.providerId, options: standardOptions(descriptor) });
 		}
-
-		for (let i = 0; i < enabledSpecialProviderDescriptors.length; i++) {
-			const descriptor = enabledSpecialProviderDescriptors[i];
-			const key = descriptor.resolveKey(specialKeys[i]);
-			if (!isAuthenticated(key)) {
-				continue;
-			}
-			options.push(this.#withRuntimeDiscovery(descriptor.createOptions(key, specialKeys[i]), key));
+		for (const descriptor of enabledSpecialProviderDescriptors) {
+			sources.push({ providerId: descriptor.providerId, options: specialOptions(descriptor) });
 		}
 
 		// A pi-native provider's roster is its gateway's: the gateway lists what it
@@ -4592,13 +4789,13 @@ export class ModelRegistry {
 			if (!gateway || disabledProviders.has(providerId) || configuredDiscoveryProviders.has(providerId)) continue;
 			if ((providerFilter && !providerFilter.has(providerId)) || this.#runtimeModelManagers.has(providerId))
 				continue;
-			const configuredScope =
-				providerId === STENCIL_PROVIDER ? undefined : resolvePiNativeModelCacheProviderId(providerId, gateway);
-			// Stencil's gateway roster includes workspace entitlements. Resolve the
-			// bearer before naming its cache, just like direct pass discovery.
-			const apiKey = await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, configuredScope, true);
-			options.push(
-				piNativeModelManagerOptions({
+			const gatewayOptions = async () => {
+				const configuredScope =
+					providerId === STENCIL_PROVIDER ? undefined : resolvePiNativeModelCacheProviderId(providerId, gateway);
+				// Stencil's gateway roster includes workspace entitlements. Resolve the
+				// bearer before naming its cache, just like direct pass discovery.
+				const apiKey = await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, configuredScope, true);
+				return piNativeModelManagerOptions({
 					providerId,
 					baseUrl: gateway.baseUrl,
 					apiKey: isAuthenticated(apiKey) ? apiKey : undefined,
@@ -4606,8 +4803,9 @@ export class ModelRegistry {
 						configuredScope ??
 						resolvePiNativeModelCacheProviderId(providerId, { baseUrl: gateway.baseUrl, apiKey }),
 					fetch: this.#discoveryFetch(providerId),
-				}),
-			);
+				});
+			};
+			sources.push({ providerId, options: gatewayOptions() });
 		}
 
 		// Catalog-only providers have no endpoint manager. Give their bundled
@@ -4620,12 +4818,15 @@ export class ModelRegistry {
 			if (!discoverable(providerId) || this.#runtimeModelManagers.has(providerId)) continue;
 			const modelsDev = modelsDevCatalogFallback(providerId, this.#fetch);
 			if (!modelsDev) continue;
-			options.push({
+			sources.push({
 				providerId,
-				cacheProviderId: resolveModelCacheProviderId(providerId, {
-					baseUrl: this.#descriptorBaseUrl(providerId),
-				}),
-				modelsDev,
+				options: {
+					providerId,
+					cacheProviderId: resolveModelCacheProviderId(providerId, {
+						baseUrl: this.#descriptorBaseUrl(providerId),
+					}),
+					modelsDev,
+				},
 			});
 		}
 
@@ -4635,10 +4836,10 @@ export class ModelRegistry {
 				!configuredDiscoveryProviders.has(managerOpts.providerId) &&
 				(!providerFilter || providerFilter.has(managerOpts.providerId))
 			) {
-				options.push(managerOpts);
+				sources.push({ providerId: managerOpts.providerId, options: managerOpts });
 			}
 		}
-		return options;
+		return sources;
 	}
 
 	/**
@@ -4691,11 +4892,22 @@ export class ModelRegistry {
 		startup: StartupModelCachePass | undefined,
 		credentialChanged = false,
 	): Promise<BuiltInDiscoveryResult> {
-		const runtimeManager = startup ? this.#runtimeModelManagers.get(options.providerId)?.options : undefined;
+		const { providerId } = options;
+		const runtimeManager = startup ? this.#runtimeModelManagers.get(providerId)?.options : undefined;
+		const ignorePriorCache =
+			options.ignorePriorCache ||
+			(credentialChanged && (!options.cacheProviderId || !this.#canReadCredentialScopedCache(providerId)));
+		const replaceRuntimeProviders = new Set<string>();
+		if (credentialChanged) replaceRuntimeProviders.add(providerId);
 		let failure: string | undefined;
 		try {
 			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, signal =>
-				resolveProviderModels({ ...options, cacheDbPath: this.#cacheDbPath }, strategy, snapshots, signal),
+				resolveProviderModels(
+					{ ...options, cacheDbPath: this.#cacheDbPath, ignorePriorCache },
+					strategy,
+					snapshots,
+					signal,
+				),
 			);
 			const unresolved =
 				credentialChanged &&
@@ -4737,10 +4949,7 @@ export class ModelRegistry {
 			if (options.dynamicModelsAuthoritative && (unresolved || !result.stale)) {
 				authoritativeProviders.add(options.providerId);
 			}
-			const replaceRuntimeProviders = new Set<string>();
-			if (result.source === "provider") {
-				replaceRuntimeProviders.add(options.providerId);
-			}
+			if (result.source === "provider") replaceRuntimeProviders.add(providerId);
 			if (startup && result.source === "cache" && failure === undefined) {
 				startup.hits.push({
 					state,
@@ -4768,7 +4977,7 @@ export class ModelRegistry {
 				models: previous?.models ?? [],
 				error: failure,
 			});
-			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders: new Set() };
+			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders };
 		} finally {
 			if (failure !== undefined) {
 				logger.warn("model discovery failed for provider", { provider: options.providerId, error: failure });
@@ -6217,6 +6426,29 @@ export class ModelRegistry {
 			},
 			"runtime-register",
 		);
+		const rules = ruleDirectives(providerName, config);
+		// Reject bad rules before anything changes: a failed takeover must leave the current owner intact.
+		if (rules) compileRuleDirectives(rules);
+
+		// A takeover drops everything the previous source registered, so it comes before this source's own state.
+		let sourceHandoff = false;
+		if (sourceId) {
+			this.#registeredProviderSources.add(sourceId);
+			const previousSourceId = this.#runtimeProviderSourceByName.get(providerName);
+			if (previousSourceId && previousSourceId !== sourceId) {
+				const previousProviders = this.#runtimeProvidersBySource.get(previousSourceId);
+				previousProviders?.delete(providerName);
+				if (previousProviders && previousProviders.size === 0) {
+					this.#runtimeProvidersBySource.delete(previousSourceId);
+				}
+				this.#clearRuntimeProviderState(providerName);
+				sourceHandoff = true;
+			}
+			const sourceProviders = this.#runtimeProvidersBySource.get(sourceId) ?? new Set<string>();
+			sourceProviders.add(providerName);
+			this.#runtimeProvidersBySource.set(sourceId, sourceProviders);
+			this.#runtimeProviderSourceByName.set(providerName, sourceId);
+		}
 
 		if (config.streamSimple && config.api) {
 			const streamSimple = config.streamSimple;
@@ -6242,27 +6474,8 @@ export class ModelRegistry {
 		if (config.webSearch) this.#runtimeWebSearches.set(providerName, config.webSearch);
 		if (config.discoverModels) this.#runtimeDiscoveries.set(providerName, config.discoverModels);
 		// Rules change how every model of the provider builds; the rebuild below re-resolves them.
-		if (config.rules) setRuntimeProviderRule(providerName, config.rules);
-
-		let sourceHandoff = false;
-		if (sourceId) {
-			this.#registeredProviderSources.add(sourceId);
-			const previousSourceId = this.#runtimeProviderSourceByName.get(providerName);
-			if (previousSourceId && previousSourceId !== sourceId) {
-				const previousProviders = this.#runtimeProvidersBySource.get(previousSourceId);
-				previousProviders?.delete(providerName);
-				if (previousProviders && previousProviders.size === 0) {
-					this.#runtimeProvidersBySource.delete(previousSourceId);
-				}
-				this.#clearRuntimeProviderState(providerName);
-				sourceHandoff = true;
-			}
-			const sourceProviders = this.#runtimeProvidersBySource.get(sourceId) ?? new Set<string>();
-			sourceProviders.add(providerName);
-			this.#runtimeProvidersBySource.set(sourceId, sourceProviders);
-			this.#runtimeProviderSourceByName.set(providerName, sourceId);
-		}
-		if (sourceHandoff || config.rules) {
+		if (rules) setRuntimeProviderRule(providerName, rules);
+		if (sourceHandoff || rules) {
 			this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 		}
 
@@ -6802,6 +7015,17 @@ export interface ProviderDiscoveryContext {
 	fetch: FetchImpl;
 }
 
+/** The config's rules as one directive record, without the optional directives this build does not know. */
+function ruleDirectives(provider: string, config: ProviderConfigInput): Readonly<Record<string, unknown>> | undefined {
+	if (!config.optionalRules) return config.rules;
+	const directives: Record<string, unknown> = {};
+	for (const name in config.optionalRules) {
+		if (isRuleDirective(name)) directives[name] = config.optionalRules[name];
+		else logger.debug("Skipping optional provider rule this omp does not know", { provider, directive: name });
+	}
+	return Object.assign(directives, config.rules);
+}
+
 /**
  * Input type for registerProvider API (from extensions).
  */
@@ -6838,8 +7062,16 @@ export interface ProviderConfigInput {
 	discoverModels?(context: ProviderDiscoveryContext): Promise<readonly ModelSpec<Api>[] | null>;
 	/** Runs grounded web searches for this provider's models in place of their grounding backend's request. */
 	webSearch?(params: SearchParams): Promise<SearchResponse>;
-	/** Rule directives for every model of this provider, as a KDL `provider` block sets them (`{ "requires-native-tools": true }`). */
+	/**
+	 * Rule directives for every model of this provider, as a KDL `provider` block sets them
+	 * (`{ "requires-native-tools": true }`). An unknown directive fails the registration.
+	 */
 	rules?: Readonly<Record<string, unknown>>;
+	/**
+	 * Like {@link rules}, for directives an older omp may not know: unknown ones are skipped, invalid
+	 * values of known ones still fail. `rules` wins where both name a directive.
+	 */
+	optionalRules?: Readonly<Record<string, unknown>>;
 	oauth?: {
 		name: string;
 		login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials | string>;
@@ -6875,6 +7107,10 @@ export interface ProviderConfigInput {
 		/** Optional larger window selected by the extended-context policy. */
 		maxContextWindow?: number;
 		maxTokens: number;
+		/** Never send an output cap for this model; overrides an `omit-max-output-tokens` rule either way. */
+		omitMaxOutputTokens?: boolean;
+		/** When forked side turns share this model's prompt cache; overrides a `side-turn-cache` rule. */
+		sideTurnCache?: Model<Api>["sideTurnCache"];
 		promptCache?: Model<Api>["promptCache"];
 		/** WebSocket preference within catalog policy; explicit false disables transport selection. */
 		preferWebsockets?: boolean;

@@ -47,6 +47,7 @@ import { resolveActiveRepoContext } from "./utils/active-repo-context";
 import { normalizePromptPath } from "./utils/prompt-path";
 import { quotePosixArgument } from "./utils/shell-quote";
 import { expandTilde } from "./tools/path-utils";
+import type { ModelInstruction } from "./session/model-instructions";
 import { matchModelPattern, type ModelPatternEntry } from "./utils/model-patterns";
 import { AGENTS_MD_LIMIT, buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
 
@@ -560,6 +561,11 @@ export interface BuildSystemPromptOptions {
 	 * `SYSTEM_TEMPLATE.md`) prompts win. A missing, empty, or invalid file warns and keeps the bundled prompt.
 	 */
 	modelSystemPromptTemplates?: readonly ModelPatternEntry<string>[];
+	/**
+	 * `modelInstructions` resolved for `model`. Each text lands at its named anchor; an anchor the
+	 * selected template lacks, and `append`, place it after the append text in the project block.
+	 */
+	modelInstructions?: readonly ModelInstruction[];
 	/** Tools to include in prompt. */
 	tools?: Map<string, SystemPromptToolMetadata>;
 	/** Tool names to include in prompt. */
@@ -840,6 +846,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		ovnfs,
 		subagent = false,
 		activeRepoContext: providedActiveRepoContext,
+		modelInstructions = [],
 	} = options;
 	const inlineToolDescriptors = providedInlineToolDescriptors ?? false;
 	const resolvedCwd = cwd ?? getProjectDir();
@@ -1262,10 +1269,21 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		ovnfs: ovnfs && quotePosixArgument(ovnfs),
 		subagent,
 	};
+	// Instructions the rendered template has no anchor for join the project block's append slot.
+	let unplacedInstructions: string[] = [];
+	const renderBase = (template: string, options?: prompt.RenderOptions): prompt.TrackedRender => {
+		const document = prompt.doc(template, data, options);
+		unplacedInstructions = [];
+		for (const { at, text } of modelInstructions) {
+			if (at !== "append" && document.template.blocks.has(at)) document.block(at).append(text);
+			else unplacedInstructions.push(text);
+		}
+		return prompt.renderDocumentTracked(document, block0Items);
+	};
 	let rendered: prompt.TrackedRender;
 	try {
 		// A user-authored template renders missing values as nothing; bundled ones are strict.
-		rendered = prompt.renderTracked(selectedTemplate, data, block0Items, {
+		rendered = renderBase(selectedTemplate, {
 			lenient: !resolvedCustomPrompt && resolvedSystemPromptTemplate !== undefined,
 			name: templateFile,
 		});
@@ -1279,7 +1297,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			error: String(error),
 		});
 		resolvedSystemPromptTemplate = undefined;
-		rendered = prompt.renderTracked(systemPromptTemplate, data, block0Items);
+		rendered = renderBase(systemPromptTemplate);
 	}
 	const systemPrompt = [rendered.text];
 	const sources: SystemPromptSource[] = [];
@@ -1349,15 +1367,25 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	// cache breakpoint lands right before this block.
 	const project = prompt.doc(projectPromptTemplate, { ...data, activeRepoContext: activeRepoContextPrompt });
 	if (resolvedAppendPrompt) project.block("append").append(resolvedAppendPrompt);
+	for (const text of unplacedInstructions) project.block("append").append(text);
 	const projectPrompt = trimTracked(prompt.renderDocumentTracked(project, sourceItems));
 	if (projectPrompt.text) {
 		const block = systemPrompt.length;
 		addSpan({ kind: "project-context", label: "omp project context" }, block, 0, projectPrompt.text.length);
 		sources.push(...trackedSources(projectPrompt, block, sourceIdentities));
-		// The append slot closes the block; its parts were placed verbatim, in order.
-		let cursor = resolvedAppendPrompt ? projectPrompt.text.lastIndexOf(resolvedAppendPrompt.trim()) : -1;
-		if (cursor >= 0) {
-			for (const part of appendPromptParts) cursor = addPartSpans(part, block, projectPrompt.text, cursor);
+		// The append slot closes the block. Walk back over the model instructions it placed last so an
+		// instruction that repeats the append text cannot steal that text's file and import labels.
+		const append = resolvedAppendPrompt?.trim();
+		if (append) {
+			let end = projectPrompt.text.length;
+			for (let i = unplacedInstructions.length - 1; i >= 0; i--) {
+				const instruction = unplacedInstructions[i].trim();
+				if (instruction) end = projectPrompt.text.lastIndexOf(instruction, end - instruction.length);
+			}
+			let cursor = projectPrompt.text.lastIndexOf(append, end - append.length);
+			if (cursor >= 0) {
+				for (const part of appendPromptParts) cursor = addPartSpans(part, block, projectPrompt.text, cursor);
+			}
 		}
 		systemPrompt.push(projectPrompt.text);
 	}

@@ -92,14 +92,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.4
       - name: release tree
         env:
           COMMIT: ${{ inputs.COMMIT }}
           VERSION: ${{ inputs.VERSION }}
         run: bash scripts/spare/linux-release-tree.sh
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: hashFiles('release-tree/package.json') != ''
+        with:
+          bun-version-file: ${{ hashFiles('release-tree/.bun-version') != '' && 'release-tree/.bun-version' || '' }}
+          bun-version: ${{ hashFiles('release-tree/.bun-version') == '' && '1.4.4' || '' }}
       - name: build
         run: bash scripts/spare/linux-build.sh
       - name: package the debs
@@ -173,7 +175,8 @@ jobs:
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version-file: ${{ hashFiles('.bun-version') != '' && '.bun-version' || '' }}
+          bun-version: ${{ hashFiles('.bun-version') == '' && '1.4.4' || '' }}
 
       # The tag's gate, then this run's build-release.ts on the tag's tree: copied into the workspace after the gate (which
       # would lint the copy) so its REPO_ROOT is the tag's tree and its imports resolve from the build's node_modules. An

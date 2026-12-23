@@ -291,8 +291,9 @@ bash scripts/spare/rebase-upstream.sh 2026-12-20   # the date names the branches
    fork feature (`git cherry-pick --continue`). A commit whose change upstream shipped another way (the same fix or
    feature, written differently) is dropped by hand (`git cherry-pick --skip`), keeping upstream's; one only partly
    covered is reduced to its original part. Nothing new upstream and nothing to drop: no branch, no pull request.
-2. `bun install --frozen-lockfile`, `bun run gen:rpc` when the wire moved, `bash scripts/spare/gate.sh`; fix what the
-   rebase broke in new commits on top.
+2. Use the Bun version in `.bun-version`; keep the two Bun container pins in `fork-check.yml` and Woodpecker's
+   `check.yaml` in sync. Run `bun install --frozen-lockfile`, `bun run gen:rpc` when the wire moved, and
+   `bash scripts/spare/gate.sh`. Fix what the rebase broke in new commits on top.
 3. Push `spare-rebase/<date>` and open a pull request into `les-sherpas` for review and CI only (never merged). Its body
    lists the new upstream base, each dropped commit with the upstream commit that covers it, each reduced commit, the
    conflicts and their resolutions, and upstream's user-visible changes to rpc mode, the daemon, MCP, credentials and
