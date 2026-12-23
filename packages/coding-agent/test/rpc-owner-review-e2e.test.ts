@@ -622,16 +622,19 @@ globalThis.WebSocket = class {
 				);
 
 				expect(confirm).toMatchObject({ type: "extension_ui_request", method: "confirm" });
-				// Wait for the real side turn to append usage while the navigation is still vetoable.
+				// Wait for persisted usage before answering the navigation confirmation. Darwin can miss the file event.
 				const before = await usageCount();
-				const journalWritten = (async () => {
-					for await (const _event of fs.watch(journalPath, { signal: deadline })) {
-						if ((await usageCount()) > before) return;
-					}
-					throw new Error("Review usage did not settle during navigation");
-				})();
 				race.finish.resolve();
-				await journalWritten;
+				for (;;) {
+					const count = await usageCount();
+					if (deadline.aborted) {
+						throw new Error(`${race.name}: review usage did not advance (${before} → ${count})`, {
+							cause: deadline.reason,
+						});
+					}
+					if (count > before) break;
+					await Bun.sleep(10);
+				}
 				child.stdin.write(
 					`${JSON.stringify({ type: "extension_ui_response", id: confirm.id, confirmed: race.commit })}\n`,
 				);
