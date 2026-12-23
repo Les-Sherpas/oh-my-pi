@@ -2161,7 +2161,8 @@ async function openCodexSseTransport(
 				requestSetup.firstEventTimeoutMs,
 				options?.codexSseMaxAttempts,
 				codexRawEventObserver(options, model),
-				wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+				// Compression negotiation can resend a refused POST; strict turns get exactly one attempt.
+				requestContext.strictToolTurn ? fetch : wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 				options?.onResponse
 					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
 					: undefined,

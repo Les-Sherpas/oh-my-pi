@@ -121,6 +121,7 @@ exit 1
 			"eof-flushed-terminal",
 			"invalid-context-evidence",
 			"missing-context",
+			"unsupported-media-type",
 		] as const;
 		const replyKinds = ["clean", "context", "findings", ...failedReplyKinds] as const;
 		const requests: CodexReviewRequest[] = [];
@@ -144,6 +145,7 @@ exit 1
 				requests.push(codexReviewRequest.assert(body));
 				const kind = replyKinds[index - 1];
 				if (kind === undefined) return new Response("Unexpected review request", { status: 400 });
+				if (kind === "unsupported-media-type") return new Response("Unsupported media type", { status: 415 });
 				const responseId = `response_${index}`;
 				const read = kind === "context" || kind === "missing-context" || kind === "invalid-context-evidence";
 				const findings =
