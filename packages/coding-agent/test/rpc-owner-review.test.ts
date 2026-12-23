@@ -21,24 +21,33 @@ const request = (): OwnerReviewParams => ({
 const submitted = (args: Record<string, unknown>) =>
 	assistantMessage([{ type: "toolCall", id: "result", name: "submit_review", arguments: args }], {
 		stopReason: "toolUse",
+		providerCompletion: "complete",
 	});
 const clean = () => submitted({ complete: true, findings: [], reviewedPaths: ["app.ts"] });
 
 type Runtime = ConstructorParameters<typeof RpcOwnerReview>[0];
 
-function changedFiles(...paths: string[]) {
-	return new Map(paths.map(path => [path, { added: 1, removed: 1 }]));
+function changedFile(
+	path: string,
+	lines = 1,
+): { path: string; status: "modified"; previous: null; added: number; removed: number } {
+	return { path, status: "modified", previous: null, added: lines, removed: lines };
 }
 
-function reviewHost(overrides: Partial<Runtime> = {}) {
+function reviewHost({
+	analyze = async () => clean(),
+	...overrides
+}: Partial<Runtime> & {
+	analyze?: (input: { runId: string }) => Promise<AssistantMessage>;
+} = {}) {
 	const events: OwnerReviewReceiptEvent[] = [];
 	const session = { sessionId: Bun.randomUUIDv7(), cwd: "/workspace" };
 	const review = new RpcOwnerReview({
 		currentSession: () => session,
 		resolveRevision: async () => ({ head: HEAD, base: BASE, changedFiles: 1 }),
-		compareFiles: async () => changedFiles("app.ts"),
+		compareFiles: async () => new Map([["app.ts", changedFile("app.ts")]]),
 		loadPatch: async () => PATCH,
-		analyze: async () => clean(),
+		captureAnalyzer: () => analyze,
 		emit: receipt => events.push(receipt),
 		...overrides,
 	});
@@ -89,7 +98,9 @@ describe("owner review receipts", () => {
 			"finding outside the patch",
 			() => submitted({ complete: true, findings: [{ path: "other.ts", line: 1, detail: "Regression" }] }),
 		],
-		["truncated completion", () => ({ ...clean(), stopReason: "length" as const })],
+		["partial provider completion", () => ({ ...clean(), providerCompletion: "incomplete" as const })],
+		["unknown provider completion", () => ({ ...clean(), providerCompletion: undefined })],
+		["terminal without a tool continuation", () => ({ ...clean(), stopReason: "stop" as const })],
 		[
 			"model failure",
 			() => {
@@ -157,11 +168,12 @@ describe("owner review receipts", () => {
 
 	test("rejects invalid PR bindings and binary patches without presenting a verdict", async () => {
 		const { review, events } = reviewHost({
-			compareFiles: async () => changedFiles("image"),
+			compareFiles: async () => new Map([["image", changedFile("image")]]),
 			loadPatch: async () => "diff --git a/image b/image\nBinary files a/image and b/image differ\n",
 		});
 		const args = request();
 		expect(() => review.start({ ...args, head: HEAD.slice(0, 7) })).toThrow("full head and merge-base SHAs");
+		expect(() => review.start({ ...args, runId: [args.runId] as unknown as string })).toThrow("UUID string");
 		await expect(review.start(args)).rejects.toThrow("complete text patch");
 		expect(review.lookup(args.runId)).toBeNull();
 		expect(events).toEqual([]);
@@ -171,10 +183,12 @@ describe("owner review receipts", () => {
 		["absent patch", "", 1, "complete, nonempty patch"],
 		["header only", PATCH.slice(0, PATCH.indexOf("@@")), 1, "file change counts"],
 		["incomplete hunk", PATCH.slice(0, PATCH.lastIndexOf("+")), 1, "file change counts"],
+		["unterminated final content line", PATCH.trimEnd(), 1, "complete, nonempty patch"],
+		["metadata-only header without a change", "diff --git a/app.ts b/app.ts\n", 0, "file metadata"],
 		["duplicate hunk", PATCH + PATCH.slice(PATCH.indexOf("@@")), 2, "overlapping hunks"],
 	])("rejects %s before it can count as hunk coverage", async (_label, patch, count, reason) => {
 		const { review, events } = reviewHost({
-			compareFiles: async () => new Map([["app.ts", { added: count, removed: count }]]),
+			compareFiles: async () => new Map([["app.ts", changedFile("app.ts", count)]]),
 			loadPatch: async () => patch,
 		});
 		const args = request();
@@ -194,7 +208,19 @@ describe("owner review receipts", () => {
 	test("matches Git's quoted rename destination to its decoded manifest path", async () => {
 		const renamed = 'new"name.ts';
 		const { review } = reviewHost({
-			compareFiles: async () => new Map([[renamed, { added: 0, removed: 0 }]]),
+			compareFiles: async () =>
+				new Map([
+					[
+						renamed,
+						{
+							path: renamed,
+							status: "renamed",
+							previous: "app.ts",
+							added: 0,
+							removed: 0,
+						} as const,
+					],
+				]),
 			loadPatch: async () =>
 				'diff --git a/app.ts "b/new\\"name.ts"\nsimilarity index 100%\nrename from app.ts\nrename to "new\\"name.ts"\n',
 			analyze: async () => submitted({ complete: true, findings: [], reviewedPaths: [renamed] }),
@@ -202,6 +228,38 @@ describe("owner review receipts", () => {
 		const args = request();
 		await review.start(args);
 		expect(review.lookup(args.runId)).toMatchObject({ verdict: "clean" });
+	});
+
+	test("rechecks the PR if a session hold intervenes during the final fetch", async () => {
+		let checks = 0;
+		let epoch = 0;
+		const { review, events } = reviewHost({
+			waitForSessionChanges: async () => {
+				const observed = epoch;
+				return () => observed === epoch;
+			},
+			resolveRevision: async () => {
+				checks++;
+				if (checks === 2) epoch++;
+				return { head: checks < 3 ? HEAD : "c".repeat(40), base: BASE, changedFiles: 1 };
+			},
+		});
+		const args = request();
+		await expect(review.start(args)).rejects.toThrow("revisions changed during review");
+		expect(review.lookup(args.runId)).toBeNull();
+		expect(events).toEqual([]);
+	});
+
+	test("pins the analyzer at admission before asynchronous PR verification", async () => {
+		let selected = async () => clean();
+		const { review } = reviewHost({ captureAnalyzer: () => selected });
+		const args = request();
+		const completion = review.start(args);
+		selected = async () => {
+			throw new Error("A later choice must not retarget the admitted run");
+		};
+		await completion;
+		expect(review.lookup(args.runId)?.verdict).toBe("clean");
 	});
 
 	test("a completed model result without full file coverage cannot mint a receipt", async () => {

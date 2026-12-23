@@ -575,7 +575,7 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 			}
 
 			const reachedMaxTokens = latestStopReason === StopReason.MAX_TOKENS;
-			if (reachedMaxTokens) output.providerIncomplete = true;
+			output.providerCompletion = latestStopReason === StopReason.FUNCTION_CALL ? "complete" : "incomplete";
 			const doneReason: "stop" | "length" | "toolUse" =
 				toolBlocks.size > 0 ? "toolUse" : reachedMaxTokens ? "length" : "stop";
 			output.stopReason = doneReason;

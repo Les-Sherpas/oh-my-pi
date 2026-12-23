@@ -4146,7 +4146,7 @@ export async function processResponsesStream<TApi extends Api>(
 	model: Model<TApi>,
 	options?: ProcessResponsesStreamOptions,
 ): Promise<void> {
-	if (output.providerIncomplete) delete output.providerIncomplete;
+	delete output.providerCompletion;
 
 	type StreamingToolCallBlock = ToolCall & {
 		[kStreamingPartialJson]: string;
@@ -4781,9 +4781,8 @@ export async function processResponsesStream<TApi extends Api>(
 			options?.onOutputItemDone?.(item);
 		} else if (terminalEvent) {
 			const response = terminalEvent.response;
-			if (terminalEvent.type === "response.incomplete" || response?.status === "incomplete") {
-				output.providerIncomplete = true;
-			}
+			output.providerCompletion =
+				terminalEvent.type === "response.completed" && response?.status === "completed" ? "complete" : "incomplete";
 			const shouldPromoteIncompleteToolUse =
 				response?.status === "incomplete" &&
 				response.incomplete_details?.reason === "max_output_tokens" &&

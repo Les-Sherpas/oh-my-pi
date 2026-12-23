@@ -80,8 +80,8 @@ if [ "$1" = api ] && [ "$2" = --hostname ] && [ "$3" = github.com ]; then
     exit 0
   fi
   if [ "$#" -eq 6 ] && [ "$4" = '${compare}' ]; then
-    if [ "$5" = --jq ] && [ "$6" = '{mergeBase: .merge_base_commit.sha, files: [.files[] | {path: .filename, added: .additions, removed: .deletions}]}' ]; then
-      printf '%s\\n' '${JSON.stringify({ mergeBase, files: [{ path: FILE, added: 1, removed: 1 }] })}'
+    if [ "$5" = --jq ] && [ "$6" = '{mergeBase: .merge_base_commit.sha, files: [.files[] | {path: .filename, status, previous: .previous_filename, added: .additions, removed: .deletions}]}' ]; then
+      printf '%s\\n' '${JSON.stringify({ mergeBase, files: [{ path: FILE, status: "modified", previous: null, added: 1, removed: 1 }] })}'
       exit 0
     fi
     if [ "$5" = --header ] && [ "$6" = 'Accept: application/vnd.github.diff' ]; then
@@ -291,6 +291,7 @@ globalThis.WebSocket = class {
 			for (const command of [
 				{ type: "new_session", id: "switch", sessionId },
 				{ type: "owner_review", id: "review", runId, ...target },
+				{ type: "abort_and_deliver_queue", id: "noop-abort" },
 			]) {
 				child.stdin.write(`${JSON.stringify(command)}\n`);
 			}
@@ -307,7 +308,14 @@ globalThis.WebSocket = class {
 				success: true,
 				data: { runId },
 			});
-			const receipt = await awaitFrame("review outcome", isOutcome);
+			expect(
+				await awaitFrame("no-op abort", frame => frame.type === "response" && frame.id === "noop-abort"),
+			).toMatchObject({
+				success: true,
+				data: { aborted: false },
+			});
+			const receipt =
+				receipts.find(frame => frame.runId === runId) ?? (await awaitFrame("review outcome", isOutcome));
 			expect(receipt).toMatchObject({
 				type: "owner_review_receipt",
 				version: 1,

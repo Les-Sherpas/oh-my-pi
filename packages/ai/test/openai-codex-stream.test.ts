@@ -689,7 +689,7 @@ describe("openai-codex streaming", () => {
 			},
 		]);
 		expect(result.stopReason).toBe("toolUse");
-		expect(result.providerIncomplete).toBe(true);
+		expect(result.providerCompletion).toBe("incomplete");
 	});
 
 	it.each([

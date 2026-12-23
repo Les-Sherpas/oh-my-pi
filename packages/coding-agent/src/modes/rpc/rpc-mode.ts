@@ -1860,10 +1860,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			frameEncoder.setProtocolVersion(2);
 	};
 	const pendingReviewChanges = new Set<Promise<void>>();
+	let reviewChangeEpoch = 0;
 	const reviewChangeFrames = new WeakMap<RpcCommand, () => void>();
 	const holdReviewPublication = (): (() => void) => {
 		const { promise, resolve } = Promise.withResolvers<void>();
 		pendingReviewChanges.add(promise);
+		reviewChangeEpoch++;
 		return () => {
 			pendingReviewChanges.delete(promise);
 			resolve();
@@ -1873,6 +1875,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		while (pendingReviewChanges.size > 0) {
 			await untilAborted(signal, Promise.all(pendingReviewChanges));
 		}
+		const checkedEpoch = reviewChangeEpoch;
+		return () => checkedEpoch === reviewChangeEpoch;
 	});
 	let ownerReviewTransportClosed = false;
 	const emitRpcTitles = shouldEmitRpcTitles();
@@ -2735,13 +2739,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "abort_and_deliver_queue": {
-				ownerReview.cancel();
 				// The TUI's empty Enter. Ordered behind earlier input, so a message sent just
 				// before is queued by the time this runs and is the one the continuation takes.
 				const aborted = await inputGate.enqueue(async () => {
 					if (!(await isCurrentInput(command)) || !session.isStreaming || !session.hasInterruptibleInput) {
 						return false;
 					}
+					ownerReview.cancel();
 					await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true, detachTools: true });
 					return true;
 				});
@@ -3806,8 +3810,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			} else if (
 				command.type === "abort" ||
 				command.type === "abort_and_prompt" ||
-				command.type === "abort_and_restore_queue" ||
-				command.type === "abort_and_deliver_queue"
+				command.type === "abort_and_restore_queue"
 			)
 				ownerReview.cancel();
 		},

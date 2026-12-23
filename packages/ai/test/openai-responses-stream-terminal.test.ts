@@ -156,7 +156,7 @@ describe("processResponsesStream: terminal events", () => {
 
 		expect(output).toMatchObject({
 			stopReason: "length",
-			providerIncomplete: true,
+			providerCompletion: "incomplete",
 			responseId: "resp_incomplete",
 			usage: { input: 5, cacheRead: 2, output: 9, totalTokens: 16 },
 		});
@@ -167,9 +167,9 @@ describe("processResponsesStream: terminal events", () => {
 		"preserves incomplete terminal metadata until the next attempt",
 		async terminal => {
 			const { output } = await run([terminal]);
-			expect(output.providerIncomplete).toBe(true);
+			expect(output.providerCompletion).toBe("incomplete");
 			await run([completed()], output);
-			expect(output.providerIncomplete).toBeUndefined();
+			expect(output.providerCompletion).toBe("complete");
 		},
 	);
 
@@ -234,7 +234,7 @@ describe("processResponsesStream: terminal events", () => {
 	])("max-output incomplete $name", async ({ events, stopReason, content }) => {
 		const { output } = await run([...events, incomplete("max_output_tokens")]);
 		expect(output.stopReason).toBe(stopReason);
-		expect(output.providerIncomplete).toBe(true);
+		expect(output.providerCompletion).toBe("incomplete");
 		expect(output.content).toEqual([...content]);
 	});
 

@@ -235,14 +235,14 @@ describe("codex live steering", () => {
 		const { state, hello, first, settled } = await steeredTurn("Draft a plan", "use tabs");
 		expect(settled).toBe("accepted");
 		expect(first.stopReason).toBe("stop");
-		expect(first.providerIncomplete).toBe(true);
+		expect(first.providerCompletion).toBe("incomplete");
 		expect(steers()).toEqual([
 			{ type: "response.steer", previous_response_id: "resp_1", input: [steerInput("use tabs")] },
 		]);
 
 		const second = await turn(state, [hello, first, user("use tabs")]);
 		expect(second.responseId).toBe("resp_2");
-		expect(second.providerIncomplete).toBeUndefined();
+		expect(second.providerCompletion).toBe("complete");
 		expect(second.content).toEqual([expect.objectContaining({ type: "text", text: "Tabs it is" })]);
 		expect(creates()).toHaveLength(1);
 		expect(sockets).toHaveLength(1);

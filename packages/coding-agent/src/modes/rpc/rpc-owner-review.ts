@@ -1,5 +1,6 @@
 import { instrumentedCompleteSimple } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, Tool } from "@oh-my-pi/pi-ai";
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveBundledModelSpec } from "@oh-my-pi/pi-catalog/models";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -10,7 +11,7 @@ import { journalCompletion } from "../../session/model-usage-journal";
 import { assertSessionIdFormat } from "../../session/session-listing";
 import { toReasoningEffort } from "../../thinking/levels";
 import { cfgProvidersMaxInFlightRequests, validateProviderMaxInFlightRequests } from "../../session/settings";
-import { parseGitDiffSectionPaths, splitPatchSections } from "../../utils/git-diff-paths";
+import { decodeGitDiffPath, parseGitDiffSectionPaths, splitPatchSections } from "../../utils/git-diff-paths";
 import { github } from "../../utils/github";
 import { readOwnerReviewContext, readOwnerReviewContextTool } from "./owner-review-context";
 import type { OwnerReviewParams, OwnerReviewReceiptEvent } from "./wire/rpc-wire.generated";
@@ -21,7 +22,14 @@ const SHA = /^[a-f\d]{40}$/;
 const TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_PATCH_BYTES = 192 * 1024;
 const COMPARE_FILES =
-	"{mergeBase: .merge_base_commit.sha, files: [.files[] | {path: .filename, added: .additions, removed: .deletions}]}";
+	"{mergeBase: .merge_base_commit.sha, files: [.files[] | {path: .filename, status, previous: .previous_filename, added: .additions, removed: .deletions}]}";
+const compareFile = type({
+	path: "string > 0",
+	status: "'added' | 'removed' | 'modified' | 'changed' | 'renamed' | 'copied'",
+	previous: "string | null",
+	added: "number.integer >= 0",
+	removed: "number.integer >= 0",
+});
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: |$)/;
 const SUBMIT = "submit_review";
 const findingsSchema = type({ path: "string > 0", line: "number.integer > 0", detail: "string > 0" });
@@ -41,10 +49,8 @@ interface ReviewAnalysis {
 	cwd: string;
 }
 
-interface ReviewFileStats {
-	added: number;
-	removed: number;
-}
+type ReviewAnalyzer = (input: ReviewAnalysis, signal: AbortSignal) => Promise<AssistantMessage>;
+type ReviewFileStats = typeof compareFile.infer;
 
 interface PrRevision {
 	base: string;
@@ -67,8 +73,8 @@ interface OwnerReviewRuntime {
 		signal: AbortSignal,
 	): Promise<ReadonlyMap<string, ReviewFileStats>>;
 	loadPatch(cwd: string, target: OwnerReviewTarget, base: string, signal: AbortSignal): Promise<string>;
-	analyze(input: ReviewAnalysis, signal: AbortSignal): Promise<AssistantMessage>;
-	waitForSessionChanges?(signal: AbortSignal): Promise<void>;
+	captureAnalyzer(): ReviewAnalyzer;
+	waitForSessionChanges?(signal: AbortSignal): Promise<() => boolean>;
 	emit(receipt: OwnerReviewReceiptEvent): void;
 }
 
@@ -81,6 +87,7 @@ function parseRequest(request: OwnerReviewParams): OwnerReviewTarget {
 	if (request.method !== "omp-review") {
 		throw new Error("Unsupported owner review method.");
 	}
+	if (typeof request.runId !== "string") throw new Error("Owner review run ID must be a UUID string.");
 	assertSessionIdFormat(request.runId);
 	const { repository, pullRequest, head, mergeBase } = request;
 	if (
@@ -102,8 +109,8 @@ function countFindings(message: AssistantMessage, files: ReadonlyMap<string, Rev
 	const calls = message.content.filter(block => block.type === "toolCall");
 	const call = calls[0];
 	if (
-		message.providerIncomplete ||
-		(message.stopReason !== "toolUse" && message.stopReason !== "stop") ||
+		message.providerCompletion !== "complete" ||
+		message.stopReason !== "toolUse" ||
 		calls.length !== 1 ||
 		call?.name !== SUBMIT
 	) {
@@ -179,9 +186,43 @@ function checkTextHunks(section: string, stats: ReviewFileStats): void {
 	}
 }
 
+function checkFileMetadata(
+	section: string,
+	file: ReviewFileStats,
+	oldPath: string | undefined,
+	newPath: string | undefined,
+): void {
+	const firstHunk = section.indexOf("\n@@ ");
+	const header = firstHunk < 0 ? section : section.slice(0, firstHunk + 1);
+	const fromTo = (kind: "rename" | "copy"): boolean => {
+		const from = new RegExp(`^${kind} from (.+)$`, "m").exec(header)?.[1];
+		const to = new RegExp(`^${kind} to (.+)$`, "m").exec(header)?.[1];
+		return (
+			from !== undefined &&
+			to !== undefined &&
+			decodeGitDiffPath(from) === file.previous &&
+			decodeGitDiffPath(to) === file.path
+		);
+	};
+	const oldMode = /^old mode ([0-7]{6})$/m.exec(header)?.[1];
+	const newMode = /^new mode ([0-7]{6})$/m.exec(header)?.[1];
+	const modeChanged = oldMode !== undefined && newMode !== undefined && oldMode !== newMode;
+	const valid =
+		file.status === "added"
+			? oldPath === undefined && newPath === file.path && /^new file mode [0-7]{6}$/m.test(header)
+			: file.status === "removed"
+				? newPath === undefined && oldPath === file.path && /^deleted file mode [0-7]{6}$/m.test(header)
+				: file.status === "renamed" || file.status === "copied"
+					? oldPath === file.previous &&
+						newPath === file.path &&
+						fromTo(file.status === "renamed" ? "rename" : "copy")
+					: oldPath === file.path && newPath === file.path && (file.added > 0 || file.removed > 0 || modeChanged);
+	if (!valid) throw new Error("Pinned review patch does not match GitHub's file metadata.");
+}
+
 /** Match every patch section to independently pinned file identities and hunk counts. */
 function checkReviewPatch(patch: string, files: ReadonlyMap<string, ReviewFileStats>): void {
-	if (!patch.startsWith("diff --git ") || Buffer.byteLength(patch) > MAX_PATCH_BYTES) {
+	if (!patch.startsWith("diff --git ") || !patch.endsWith("\n") || Buffer.byteLength(patch) > MAX_PATCH_BYTES) {
 		throw new Error("Owner review requires a complete, nonempty patch within the size limit.");
 	}
 	const remaining = new Set(files.keys());
@@ -194,7 +235,9 @@ function checkReviewPatch(patch: string, files: ReadonlyMap<string, ReviewFileSt
 		if (/^(?:Binary files .* differ|GIT binary patch)$/m.test(section)) {
 			throw new Error("Owner review requires a complete text patch for every selected file.");
 		}
-		checkTextHunks(section, files.get(path)!);
+		const file = files.get(path)!;
+		checkFileMetadata(section, file, oldPath, newPath);
+		checkTextHunks(section, file);
 	}
 	if (remaining.size !== 0) throw new Error("Owner review patch omits files from the pinned GitHub file list.");
 }
@@ -211,11 +254,12 @@ export class RpcOwnerReview {
 		const target = parseRequest(request);
 		const { runId } = request;
 		if (this.#usedIds.has(runId)) throw new Error("Owner review run ID was already used on this RPC connection.");
+		const analyze = this.runtime.captureAnalyzer();
 		this.#usedIds.add(runId);
 		this.reset();
 		const controller = new AbortController();
 		this.#active = controller;
-		return this.#run(target, runId, controller)
+		return this.#run(target, runId, analyze, controller)
 			.catch(error => {
 				controller.signal.throwIfAborted();
 				throw error;
@@ -240,7 +284,12 @@ export class RpcOwnerReview {
 		this.#receipt = undefined;
 	}
 
-	async #run(target: OwnerReviewTarget, runId: string, controller: AbortController): Promise<void> {
+	async #run(
+		target: OwnerReviewTarget,
+		runId: string,
+		analyze: ReviewAnalyzer,
+		controller: AbortController,
+	): Promise<void> {
 		const startedAt = new Date().toISOString();
 		const { sessionId, cwd } = this.runtime.currentSession();
 		assertSessionIdFormat(sessionId);
@@ -258,18 +307,22 @@ export class RpcOwnerReview {
 		const patch = await this.runtime.loadPatch(cwd, target, revision.base, signal);
 		checkCurrent();
 		checkReviewPatch(patch, files);
-		const result = await this.runtime.analyze({ runId, patch, target, cwd }, signal);
+		const result = await analyze({ runId, patch, target, cwd }, signal);
 		checkCurrent();
 		const openFindings = countFindings(result, files);
-		const latest = await this.runtime.resolveRevision(cwd, target, signal);
-		await this.runtime.waitForSessionChanges?.(signal);
-		checkCurrent();
-		if (
-			latest.head !== target.head ||
-			latest.base !== revision.base ||
-			latest.changedFiles !== revision.changedFiles
-		) {
-			throw new Error("Pull request revisions changed during review.");
+		for (;;) {
+			const stillSettled = await this.runtime.waitForSessionChanges?.(signal);
+			checkCurrent();
+			const latest = await this.runtime.resolveRevision(cwd, target, signal);
+			checkCurrent();
+			if (
+				latest.head !== target.head ||
+				latest.base !== revision.base ||
+				latest.changedFiles !== revision.changedFiles
+			) {
+				throw new Error("Pull request revisions changed during review.");
+			}
+			if (!stillSettled || stillSettled()) break;
 		}
 		const receipt: OwnerReviewReceiptEvent = {
 			type: "owner_review_receipt",
@@ -348,21 +401,15 @@ async function compareFiles(
 	}
 	const files = new Map<string, ReviewFileStats>();
 	for (const item of comparison.files) {
+		const file = compareFile(item);
 		if (
-			!isRecord(item) ||
-			typeof item.path !== "string" ||
-			!item.path ||
-			files.has(item.path) ||
-			typeof item.added !== "number" ||
-			!Number.isSafeInteger(item.added) ||
-			item.added < 0 ||
-			typeof item.removed !== "number" ||
-			!Number.isSafeInteger(item.removed) ||
-			item.removed < 0
+			file instanceof type.errors ||
+			files.has(file.path) ||
+			((file.status === "renamed" || file.status === "copied") && !file.previous)
 		) {
 			throw new Error("Invalid pinned GitHub file list.");
 		}
-		files.set(item.path, { added: item.added, removed: item.removed });
+		files.set(file.path, file);
 	}
 	return files;
 }
@@ -377,6 +424,7 @@ function loadPatch(cwd: string, target: OwnerReviewTarget, base: string, signal:
 async function analyzePatch(
 	session: AgentSession,
 	model: Model,
+	reasoning: Effort | undefined,
 	{ runId, patch, target, cwd }: ReviewAnalysis,
 	signal: AbortSignal,
 ): Promise<AssistantMessage> {
@@ -386,7 +434,6 @@ async function analyzePatch(
 	if (model.contextWindow === null || inputBytes + maxTokens + 2048 > model.contextWindow) {
 		throw new Error("The full review patch does not fit the active model's context window.");
 	}
-	const reasoning = toReasoningEffort(session.thinkingLevel);
 	const tool: Tool = {
 		name: SUBMIT,
 		description: "Return completion and actionable findings for the full patch.",
@@ -430,7 +477,7 @@ async function analyzePatch(
 			);
 			const calls = completion.content.filter(block => block.type === "toolCall");
 			if (
-				completion.providerIncomplete ||
+				completion.providerCompletion !== "complete" ||
 				completion.stopReason !== "toolUse" ||
 				calls.length !== 1 ||
 				calls[0].name !== readOwnerReviewContextTool.name
@@ -475,13 +522,14 @@ export function createRpcOwnerReview(
 		resolveRevision,
 		compareFiles,
 		loadPatch,
-		analyze: (input, signal) => {
+		captureAnalyzer: () => {
 			const selected = session.model;
 			if (!selected) throw new Error("Owner review requires an active model.");
 			// A supervisor chooses the model identity. Workspace overlays cannot change its endpoint,
 			// wire id, adapter, or request options for receipt-bearing analysis.
 			const { model } = resolveBundledModelSpec(`${selected.provider}/${selected.id}`, "owner review model");
-			return analyzePatch(session, model, input, signal);
+			const reasoning = toReasoningEffort(session.thinkingLevel);
+			return (input, signal) => analyzePatch(session, model, reasoning, input, signal);
 		},
 		waitForSessionChanges,
 		emit,

@@ -121,7 +121,7 @@ describe("consumeGoogleStream streamed function call arguments", () => {
 	it("preserves max-token terminal metadata when tool calls remain usable", async () => {
 		const { output } = await run([{ functionCall: { name: "read", args: { path: "a" } } }], undefined, "MAX_TOKENS");
 		expect(output.stopReason).toBe("toolUse");
-		expect(output.providerIncomplete).toBe(true);
+		expect(output.providerCompletion).toBe("incomplete");
 	});
 
 	it("keeps back-to-back streamed calls and a complete call separate and in order", async () => {

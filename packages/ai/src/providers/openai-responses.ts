@@ -1508,7 +1508,7 @@ const streamOpenAIResponsesOnce = (
 							const deadUpstreamModel = output.upstreamModel;
 							const deadUpstreamProvider = output.upstreamProvider;
 							const deadStopDetails = output.stopDetails;
-							const deadProviderIncomplete = output.providerIncomplete;
+							const deadProviderCompletion = output.providerCompletion;
 							// The replay re-emits every output item, including any reasoning
 							// item that already hit `output_item.done` before the drop; keep a
 							// copy and start empty so no id is recorded twice for chaining.
@@ -1556,7 +1556,7 @@ const streamOpenAIResponsesOnce = (
 								output.upstreamModel = deadUpstreamModel;
 								output.upstreamProvider = deadUpstreamProvider;
 								output.stopDetails = deadStopDetails;
-								output.providerIncomplete = deadProviderIncomplete;
+								output.providerCompletion = deadProviderCompletion;
 								nativeOutputItems.length = 0;
 								nativeOutputItems.push(...deadNativeItems);
 								attemptStream.queue.length = deadQueueLength;
@@ -1603,7 +1603,7 @@ const streamOpenAIResponsesOnce = (
 					output.usage = retryOutput.usage;
 					if (premiumRequestsTotal !== undefined) output.usage.premiumRequests = premiumRequestsTotal;
 					output.stopReason = "stop";
-					delete output.providerIncomplete;
+					delete output.providerCompletion;
 					output.duration = undefined;
 					output.ttft = undefined;
 					firstTokenTime = undefined;

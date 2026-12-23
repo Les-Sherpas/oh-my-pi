@@ -51,6 +51,7 @@ describe("streamDevin args streaming", () => {
 				: new Response(toolCallDelta(raw, StopReason.FUNCTION_CALL))) as typeof fetch;
 		const result = await streamDevin(devinModel, context, { apiKey: "token", fetch: fetchImpl }).result();
 		expect(result.stopReason).toBe("toolUse");
+		expect(result.providerCompletion).toBe("complete");
 		const call = result.content.find(block => block.type === "toolCall");
 		if (!call) throw new Error("Expected tool call");
 		expect(call.arguments).toEqual({ __parseError: expect.any(String), __rawJson: raw });
@@ -59,15 +60,22 @@ describe("streamDevin args streaming", () => {
 		).toThrow("Tool call arguments are not valid JSON");
 	});
 
-	it("preserves max-token terminal metadata when tool calls remain usable", async () => {
+	it.each([
+		StopReason.MAX_TOKENS,
+		StopReason.INCOMPLETE,
+		StopReason.PARTIAL,
+		StopReason.CONTENT_FILTER,
+		StopReason.ERROR,
+		StopReason.UNSPECIFIED,
+	])("does not certify Devin terminal %s when a tool call remains", async terminal => {
 		const authPayload = toBinary(GetUserJwtResponseSchema, create(GetUserJwtResponseSchema, { userJwt: "jwt" }));
 		const fetchImpl = (async (input: string | URL | Request) =>
 			String(input).includes("GetUserJwt")
 				? new Response(authPayload)
-				: new Response(toolCallDelta('{"agent":"task"}', StopReason.MAX_TOKENS))) as typeof fetch;
+				: new Response(toolCallDelta('{"agent":"task"}', terminal))) as typeof fetch;
 		const result = await streamDevin(devinModel, context, { apiKey: "token", fetch: fetchImpl }).result();
 		expect(result.stopReason).toBe("toolUse");
-		expect(result.providerIncomplete).toBe(true);
+		expect(result.providerCompletion).toBe("incomplete");
 	});
 
 	it("throttles tiny mid-stream arg reparses but flushes final args", async () => {
