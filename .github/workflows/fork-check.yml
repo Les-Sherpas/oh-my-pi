@@ -20,7 +20,7 @@ jobs:
   gate:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    container: oven/bun:1.4.4
+    container: oven/bun:1.5.0
     steps:
       # Before the checkout, so it clones with git rather than downloading a tarball.
       - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates jq >/dev/null
@@ -58,7 +58,7 @@ jobs:
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version-file: .bun-version
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ninja-build >/dev/null
       - run: bun install --frozen-lockfile
       - run: |

@@ -412,6 +412,50 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("gw", "old-model")).toBeUndefined();
 	});
 
+	test("a rotated credential refreshes an already landed provider while startup discovers another", async () => {
+		authStorage.close();
+		const credentialsPath = path.join(tempDir, "credentials.db");
+		authStorage = await AuthStorage.create(credentialsPath);
+		const writer = (externalWriter = await AuthStorage.create(credentialsPath));
+		await writer.credentials.set("gw", { type: "api_key", key: "fixture-first" });
+		await authStorage.credentials.poll();
+
+		const slowHost = "http://127.0.0.1:9991";
+		writeRawModelsJson({
+			gw: { baseUrl: GW, api: "openai-completions", discovery: { type: "openai-models-list" } },
+			slow: provider(slowHost, "openai-models-list"),
+		});
+		const slow = Promise.withResolvers<Response>();
+		const registry = newRegistry(
+			routes({
+				[`${GW}/v1/models`]: call => ({
+					data: [{ id: call.headers.get("authorization") === "Bearer fixture-first" ? "before" : "after" }],
+				}),
+				[`${slowHost}/v1/models`]: () => slow.promise,
+			}),
+		);
+		const early = Promise.withResolvers<void>();
+		const off = registry.onCatalogLanded(() => {
+			if (registry.find("gw", "before")) early.resolve();
+		});
+		registry.refreshInBackground();
+		let refresh: Promise<boolean> | undefined;
+		try {
+			await early.promise;
+			await writer.credentials.set("gw", { type: "api_key", key: "fixture-second" });
+			refresh = registry.refreshIfStale("gw");
+			// Failure must release the held provider; success waits only for the target.
+			expect(await Promise.race([refresh, Bun.sleep(2000).then(() => false)])).toBe(true);
+			expect(registry.find("gw", "after")).toBeDefined();
+		} finally {
+			off();
+			slow.resolve(Response.json({ data: [{ id: "slow" }] }));
+			await Promise.all([registry.awaitBackgroundRefresh(), refresh]);
+		}
+		expect(registry.find("gw", "before")).toBeUndefined();
+		expect(registry.find("gw", "after")).toBeDefined();
+	});
+
 	test("external login replaces only its roster, rejects stale cache after failure, and retries", async () => {
 		authStorage.close();
 		const credentialsPath = path.join(tempDir, "credentials.db");
@@ -872,12 +916,10 @@ describe("ModelRegistry runtime discovery", () => {
 			const session = newRegistry(fetch);
 			await session.refresh("online-if-uncached");
 
-			// A later process (`omp models refresh`, a new session) sees the provider's new model.
+			// At the session's TTL, a later process's catalog is still fresh.
+			setSystemTime(new Date(startedAt + 2 * hour - 1));
 			served = ["old-model", "new-model"];
 			await newRegistry(fetch).refresh("online");
-
-			setSystemTime(new Date(startedAt + 2 * hour - 1));
-			expect(await session.refreshIfStale()).toBe(false);
 			expect(session.find("gw", "new-model")).toBeUndefined();
 
 			setSystemTime(new Date(startedAt + 2 * hour));
@@ -885,40 +927,57 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(await session.refreshIfStale()).toBe(true);
 			expect(session.find("gw", "new-model")).toBeDefined();
 			expect(session.isSelectorSuppressed("gw/old-model")).toBe(true);
+			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(2);
 		} finally {
 			setSystemTime();
 		}
 	});
 
-	test("an unavailable changed provider does not block unrelated catalog expiry", async () => {
-		authStorage.close();
-		const credentialsPath = path.join(tempDir, "credentials.db");
-		authStorage = await AuthStorage.create(credentialsPath);
-		const writer = (externalWriter = await AuthStorage.create(credentialsPath));
-		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
-		const chatUrl = "https://openrouter.ai/api/v1/models";
-		let id = "unrelated-before";
-		const fetch = routes({
-			[`${GW}/v1/models`]: () => ({ data: [{ id }] }),
-			"https://openrouter.ai/*": () => new Response(null, { status: 503 }),
-		});
-		const startedAt = Date.now();
-		try {
-			setSystemTime(new Date(startedAt));
-			const registry = newRegistry(fetch);
-			await registry.refresh("online-if-uncached");
-			expect(registry.find("gw", id)).toBeDefined();
-			id = "unrelated-after";
-			setSystemTime(new Date(startedAt + 3 * 60 * 60 * 1000));
-			await writer.credentials.set("openrouter", { type: "api_key", key: "fixture-passive-cooldown" });
-			const before = fetch.calls.length;
-			await registry.refreshIfStale();
-			expect(registry.find("gw", id)).toBeDefined();
-			expect(fetch.calls.slice(before).filter(call => call.url === chatUrl)).toHaveLength(1);
-		} finally {
-			setSystemTime();
-		}
-	});
+	test.each([5, 180])(
+		"an unavailable changed provider does not block a view refetch after %i minutes",
+		async minutes => {
+			authStorage.close();
+			const credentialsPath = path.join(tempDir, "credentials.db");
+			authStorage = await AuthStorage.create(credentialsPath);
+			const writer = (externalWriter = await AuthStorage.create(credentialsPath));
+			writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
+			const chatUrl = "https://openrouter.ai/api/v1/models";
+			const unavailable = Promise.withResolvers<Response>();
+			let id = "unrelated-before";
+			const fetch = routes({
+				[`${GW}/v1/models`]: () => ({ data: [{ id }] }),
+				[chatUrl]: () => unavailable.promise,
+				"https://openrouter.ai/*": () => new Response(null, { status: 503 }),
+			});
+			const startedAt = Date.now();
+			try {
+				setSystemTime(new Date(startedAt));
+				const registry = newRegistry(fetch);
+				await registry.refresh("online-if-uncached");
+				expect(registry.find("gw", id)).toBeDefined();
+				id = "unrelated-after";
+				setSystemTime(new Date(startedAt + minutes * 60_000));
+				await writer.credentials.set("openrouter", { type: "api_key", key: "fixture-passive-cooldown" });
+				const before = fetch.calls.length;
+				const published = Promise.withResolvers<boolean>();
+				const stop = registry.onCatalogLanded(() => {
+					if (registry.find("gw", id)) published.resolve(true);
+				});
+				const refresh = registry.refreshIfStale();
+				try {
+					// A real deadline bounds a broken ordering; the passing path waits only for the published roster.
+					expect(await Promise.race([published.promise, Bun.sleep(2000).then(() => false)])).toBe(true);
+				} finally {
+					stop();
+					unavailable.resolve(new Response(null, { status: 503 }));
+					await refresh;
+				}
+				expect(fetch.calls.slice(before).filter(call => call.url === chatUrl)).toHaveLength(1);
+			} finally {
+				setSystemTime();
+			}
+		},
+	);
 
 	test("refreshIfStale refetches a configured discovery provider once its catalog is past the TTL", async () => {
 		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });

@@ -1321,6 +1321,8 @@ export interface ReadyEvent {
 	maxReassembledFrameBytes?: number;
 	/** `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands. */
 	supportsBashExcludeFromContext?: boolean;
+	/** `get_composer_prediction` and `composer_prediction` frames exist; require exactly true before offering next-prompt predictions. */
+	supportsComposerPredictions?: boolean;
 }
 
 export type PromptStatus = "completed" | "aborted" | "error";
@@ -1490,6 +1492,12 @@ export interface BtwRecordEvent {
 	record: BtwHistoryRecord;
 	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it. */
 	inject?: string;
+}
+
+/** The composer's next-prompt offer changed: alternatives (most likely first, one unless `composer.predictionAlternatives`) after a completed turn, or null when retired (typing past it, a new turn, a session change, predictions turned off). Show it over an empty draft or a prefix of the offered text; Tab or Right inserts it without sending. */
+export interface ComposerPredictionEvent {
+	type: "composer_prediction";
+	choices: string[] | null;
 }
 
 /** Output of a builtin slash command. */
@@ -1837,8 +1845,50 @@ export interface HostUriSchemeDefinition {
 	immutable?: boolean;
 }
 
+/** `open`: the server connected and listed its tools. `needs_login`: it refused with an auth challenge. `failed`: anything else. */
+export type McpTestState = "open" | "needs_login" | "failed";
+
+export type McpTestFailureCode = "not_found" | "disabled" | "auth_required" | "timeout" | "connect_failed" | "connection_closed" | "malformed_response" | "server_error" | "http_error" | "cancelled" | "unknown";
+
+/** Why a test did not end `open`; `message` is display text, branch on `code`. */
+export interface McpTestFailure {
+	code: McpTestFailureCode;
+	message: string;
+}
+
+/** Outcome of testing one MCP server. */
+export interface McpServerTest {
+	name: string;
+	state: McpTestState;
+	/** Tools the server lists; present when `state` is `open`. */
+	tools?: number;
+	/** Present when `state` is not `open`. */
+	reason?: McpTestFailure;
+}
+
+export type McpReauthFailureCode = "not_found" | "disabled" | "stdio_unsupported" | "mcp_remote_unsupported" | "oauth_not_required" | "client_id_required" | "cancelled" | "unknown";
+
+/** Why a reauthorization did not complete; `message` is display text, branch on `code`. */
+export interface McpReauthFailure {
+	code: McpReauthFailureCode;
+	message: string;
+}
+
+export type McpConnectionState = "connected" | "connecting" | "disconnected";
+
+/** Terminal frame of an `mcp_reauth` that answered `started`: exactly one per started reauthorization. */
+export interface McpReauthResultEvent {
+	type: "mcp_reauth_result";
+	name: string;
+	state: "completed" | "failed";
+	/** Present when `state` is `failed`. */
+	reason?: McpReauthFailure;
+	/** State of the live server after its credential was applied; absent when this session holds no live connection for it. */
+	connection?: McpConnectionState;
+}
+
 /** Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`. */
-export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent;
+export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | McpReauthResultEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent;
 
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;
@@ -2245,6 +2295,14 @@ export interface PredictWordFeedbackParams {
 	accepted: boolean;
 }
 
+export interface GetComposerPredictionResult {
+	choices: string[] | null;
+}
+
+export interface ComposerPredictionAcceptedParams {
+	rank: number;
+}
+
 export interface BtwParams {
 	question: string;
 	recordId?: string;
@@ -2266,6 +2324,30 @@ export interface BtwCancelResult {
 
 export interface GetBtwHistoryResult {
 	records: BtwHistoryRecord[];
+}
+
+export interface McpTestParams {
+	names: string[];
+}
+
+export interface McpTestResult {
+	servers: McpServerTest[];
+}
+
+export interface McpReauthParams {
+	name: string;
+	openBrowser?: boolean;
+}
+
+export interface McpReauthResult {
+	name: string;
+	state: "started" | "failed";
+	/** Present when `state` is `started`. */
+	authorizationUrl?: string;
+	/** Provider guidance shown with the URL, when it sends any. */
+	instructions?: string;
+	/** Present when `state` is `failed`. */
+	reason?: McpReauthFailure;
 }
 
 /** Every RPC command's parameters and successful response `data`. */
@@ -2347,7 +2429,12 @@ export interface RpcWireCommands {
 	logout: { params: LogoutParams; result: LogoutResult };
 	predict_word: { params: PredictWordParams; result: PredictWordResult };
 	predict_word_feedback: { params: PredictWordFeedbackParams; result: undefined };
+	get_composer_prediction: { params: undefined; result: GetComposerPredictionResult };
+	composer_prediction_shown: { params: undefined; result: undefined };
+	composer_prediction_accepted: { params: ComposerPredictionAcceptedParams; result: undefined };
 	btw: { params: BtwParams; result: BtwResult };
 	btw_cancel: { params: BtwCancelParams; result: BtwCancelResult };
 	get_btw_history: { params: undefined; result: GetBtwHistoryResult };
+	mcp_test: { params: McpTestParams; result: McpTestResult };
+	mcp_reauth: { params: McpReauthParams; result: McpReauthResult };
 }

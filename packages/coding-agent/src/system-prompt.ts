@@ -1373,10 +1373,19 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		const block = systemPrompt.length;
 		addSpan({ kind: "project-context", label: "omp project context" }, block, 0, projectPrompt.text.length);
 		sources.push(...trackedSources(projectPrompt, block, sourceIdentities));
-		// The append slot closes the block; its parts were placed verbatim, in order.
-		let cursor = resolvedAppendPrompt ? projectPrompt.text.lastIndexOf(resolvedAppendPrompt.trim()) : -1;
-		if (cursor >= 0) {
-			for (const part of appendPromptParts) cursor = addPartSpans(part, block, projectPrompt.text, cursor);
+		// The append slot closes the block. Walk back over the model instructions it placed last so an
+		// instruction that repeats the append text cannot steal that text's file and import labels.
+		const append = resolvedAppendPrompt?.trim();
+		if (append) {
+			let end = projectPrompt.text.length;
+			for (let i = unplacedInstructions.length - 1; i >= 0; i--) {
+				const instruction = unplacedInstructions[i].trim();
+				if (instruction) end = projectPrompt.text.lastIndexOf(instruction, end - instruction.length);
+			}
+			let cursor = projectPrompt.text.lastIndexOf(append, end - append.length);
+			if (cursor >= 0) {
+				for (const part of appendPromptParts) cursor = addPartSpans(part, block, projectPrompt.text, cursor);
+			}
 		}
 		systemPrompt.push(projectPrompt.text);
 	}

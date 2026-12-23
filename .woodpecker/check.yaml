@@ -7,7 +7,7 @@ when:
 
 steps:
   - name: gate
-    image: oven/bun:1.4.4
+    image: oven/bun:1.5.0
     commands:
       - apt-get update -qq && apt-get install -y -qq git ca-certificates jq >/dev/null
       - bun install --frozen-lockfile

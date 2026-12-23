@@ -1877,6 +1877,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const wordPredictor = new RpcWordPredictor();
 	const btw = new RpcBtwController(session, output);
 	const composerPredictions = new RpcComposerPredictions(session, output);
+	let composerHostOptedIn = false;
+	let composerRestorePending = false;
 	// Loop mode re-sends its prompt after each yield; an iteration abandoned while waiting re-checks settlement.
 	const loopController = new RpcLoopController(session, {
 		onUpdate: loop => {
@@ -1910,7 +1912,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		() => goalController.continuationPending || loopController.iterationPending,
 		() => settleWatcher,
 	);
-	const settleWatcher = new RpcSessionSettleWatcher(session, output, scheduledTurn);
+	const settleWatcher = new RpcSessionSettleWatcher(
+		session,
+		frame => {
+			output(frame);
+			// A yield is not necessarily a reply opportunity: loops, goals and queued inputs can own the next turn.
+			if (composerRestorePending) restoreComposerOffer();
+			if (composerHostOptedIn) composerPredictions.get();
+		},
+		scheduledTurn,
+	);
+	const restoreComposerOffer = () => {
+		// A refused or same-transcript switch can release a held continuation.
+		composerRestorePending = scheduledTurn();
+		if (!composerRestorePending) composerPredictions.afterSessionChange();
+	};
 	const promptResults = new RpcPromptResults(session, output, scheduledTurn, {
 		costCapRefusal: () => session.costCapRefusal,
 		// A follow-up an IRC wake parks off the queue is put back after the wake turn, which never read it.
@@ -2255,7 +2271,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					await goalController.endSessionChange({
 						detachedRun: detachesRun && (result ? !result.cancelled : runEnd.ended || !session.isStreaming),
 					});
-					composerPredictions.afterSessionChange();
+					restoreComposerOffer();
 					// A reconcile this change queued behind a running one can outlast every handler's hold:
 					// hold settlement until it has run. Never awaited here, since an extension hook inside
 					// that running reconcile may be what started this change.
@@ -2296,7 +2312,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		loopController.observe(event);
 		promptResults.observe(event);
 		settleWatcher.observe(event);
-		composerPredictions.observe(event);
+		if (event.type !== "agent_end") composerPredictions.observe(event);
 	});
 	await goalController.reconcile();
 	await goalController.settled();
@@ -2772,7 +2788,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					await goalController.endSessionChange({
 						detachedRun: detaches && (result ? !result.data.cancelled : runEnd.ended || !session.isStreaming),
 					});
-					composerPredictions.afterSessionChange();
+					restoreComposerOffer();
 					// Respond only once this change's reattach (and any queued ahead of it) has run.
 					await goalController.settled();
 				}
@@ -2839,7 +2855,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						editorText: result.editorText,
 					});
 				} finally {
-					composerPredictions.afterSessionChange();
+					restoreComposerOffer();
 					releaseSettle();
 				}
 			}
@@ -2873,7 +2889,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				} finally {
 					// Opening the session that is already open leaves a live run going (see below).
 					await goalController.endSessionChange({ detachedRun: session.sessionFile !== fileBeforeOpen });
-					composerPredictions.afterSessionChange();
+					restoreComposerOffer();
 					// Respond only once this change's reattach (and any queued ahead of it) has run.
 					await goalController.settled();
 				}
@@ -3612,8 +3628,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// Composer predictions (next-prompt offers)
 			// =================================================================
 
-			case "get_composer_prediction":
-				return success(id, "get_composer_prediction", { choices: composerPredictions.get() });
+			case "get_composer_prediction": {
+				composerHostOptedIn = true;
+				const settled = settleWatcher.isSettled();
+				if (settled && composerRestorePending) restoreComposerOffer();
+				return success(id, "get_composer_prediction", {
+					choices: settled ? composerPredictions.get() : null,
+				});
+			}
 
 			case "composer_prediction_shown":
 				composerPredictions.shown();
