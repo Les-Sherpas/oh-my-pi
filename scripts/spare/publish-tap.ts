@@ -2,12 +2,12 @@
 /**
  * Publishes the darwin binaries of a built fork release (dist/spare/<version>/ from build-release.ts) to the Les-Sherpas
  * tap, the private tap Overlord and Mimic also ship through, then writes Formula/omp.rb from omp.rb.template. The tap's
- * `omp-v<version>` release and its Linux binaries come from fork-release.yml's linux job, which runs first: the formula
- * takes their sha256 from the release (the asset digest GitHub computes), so the darwin build never gates the Linux
- * assets. The darwin binaries upload before the formula moves, so it never names a missing asset.
+ * `omp-v<version>` release and its Linux assets come from the joined release lane. The formula uses GitHub's actual
+ * Linux asset digests, which must match the digests verified by that lane. Darwin binaries upload before the formula.
  *
  * Usage: APPLE_TEAM_ID=<team> HOMEBREW_TAP_TOKEN=<token with Les-Sherpas/homebrew-tap contents read-write> \
  *          bun scripts/spare/publish-tap.ts <upstream>-spare.<n> [--dry-run]
+ * Publishing also requires LINUX_X64_SHA and LINUX_ARM64_SHA from the release's publish-linux job.
  * --dry-run prints the formula and touches nothing; without HOMEBREW_TAP_TOKEN it shows the Linux sha256 as placeholders.
  * Refuses (dry run included) when a darwin binary differs from SHA256SUMS or is not signed by the fork's Developer ID
  * Application identity of the team in APPLE_TEAM_ID (sign-darwin.ts): an ad-hoc omp cannot open the credentials earlier
@@ -62,6 +62,10 @@ for (const target of FORMULA_TARGETS) {
 		sha = listed;
 	} else {
 		sha = linuxFormulaSha(release, asset, releaseTag, TAP_REPO, dryRun);
+		if (!dryRun) {
+			const expected = target === "linux-x64" ? Bun.env.LINUX_X64_SHA : Bun.env.LINUX_ARM64_SHA;
+			if (sha !== expected) throw new Error(`${TAP_REPO}@${releaseTag} has no attested digest for ${asset}`);
+		}
 	}
 	formula = formula
 		.replaceAll(`{{URL:${target}}}`, `https://github.com/${TAP_REPO}/releases/download/${releaseTag}/${asset}`)
@@ -72,7 +76,7 @@ if (dryRun) {
 	process.exit(0);
 }
 if (!github || !release)
-	throw new Error(`${TAP_REPO} has no release ${releaseTag}: fork-release.yml's linux job creates it`);
+	throw new Error(`${TAP_REPO} has no release ${releaseTag}: fork-release.yml's publish-linux job creates it`);
 
 for (const target of darwinTargets) {
 	const asset = `omp-${target}`;
