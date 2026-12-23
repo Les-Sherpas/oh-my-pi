@@ -1,0 +1,43 @@
+name: fork Darwin owner-review diagnostic
+
+on:
+  push:
+    branches: [diagnostic/omp-darwin-release-test-gate]
+
+permissions:
+  contents: read
+
+jobs:
+  journal:
+    if: github.repository == 'Les-Sherpas/oh-my-pi' && github.ref == 'refs/heads/diagnostic/omp-darwin-release-test-gate'
+    runs-on: macos-15
+    timeout-minutes: 8
+    defaults:
+      run:
+        shell: bash
+        working-directory: omp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: probe
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 9ad2d8afc63c97e052d9981a3ce9bd17b6393fa3
+          persist-credentials: false
+          path: omp
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.5.0'
+      - name: Apply exact synthetic fixture instrumentation
+        run: |
+          test "$(git rev-parse HEAD)" = '9ad2d8afc63c97e052d9981a3ce9bd17b6393fa3'
+          patch=../probe/omp-rpc-darwin-diagnostic.patch
+          printf '%s  %s\n' 'b8177519bb754680a1123913b70d4b5870e112cc28b6ebd7038038745e74097a' "$patch" | shasum -a 256 -c
+          git apply "$patch"
+      - name: Prepare checkout
+        run: |
+          bun install --frozen-lockfile
+          bun scripts/spare/fetch-natives.ts
+      - name: Observe journal before navigation decision
+        run: bun scripts/hermetic-test-env.ts bun test packages/coding-agent/test/rpc-owner-review-e2e.test.ts -t 'receipts over real RPC stdio'

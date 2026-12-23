@@ -1,0 +1,61 @@
+diff --git a/packages/coding-agent/test/rpc-owner-review-e2e.test.ts b/packages/coding-agent/test/rpc-owner-review-e2e.test.ts
+index d16fe9919b..f74c4c9091 100644
+--- a/packages/coding-agent/test/rpc-owner-review-e2e.test.ts
++++ b/packages/coding-agent/test/rpc-owner-review-e2e.test.ts
+@@ -143,6 +143,7 @@ exit 1
+ 			...race,
+ 			entered: Promise.withResolvers<void>(),
+ 			finish: Promise.withResolvers<void>(),
++			responded: false,
+ 		}));
+ 		const replyKinds = [
+ 			"clean",
+@@ -252,7 +253,9 @@ exit 1
+ 						headers: { "content-type": "text/event-stream" },
+ 					});
+ 				}
+-				return sse(events);
++				const response = sse(events);
++				if (race) race.responded = true;
++				return response;
+ 			},
+ 		});
+ 
+@@ -624,14 +627,35 @@ globalThis.WebSocket = class {
+ 				expect(confirm).toMatchObject({ type: "extension_ui_request", method: "confirm" });
+ 				// Wait for the real side turn to append usage while the navigation is still vetoable.
+ 				const before = await usageCount();
++				const beforeFile = await fs.stat(journalPath);
++				const watchDeadline = AbortSignal.any([deadline, AbortSignal.timeout(3_000)]);
++				let watchEvents = 0;
+ 				const journalWritten = (async () => {
+-					for await (const _event of fs.watch(journalPath, { signal: deadline })) {
++					for await (const _event of fs.watch(journalPath, { signal: watchDeadline })) {
++						watchEvents++;
+ 						if ((await usageCount()) > before) return;
+ 					}
+ 					throw new Error("Review usage did not settle during navigation");
+ 				})();
+ 				race.finish.resolve();
+-				await journalWritten;
++				try {
++					await journalWritten;
++				} finally {
++					const finalCount = await usageCount();
++					const finalFile = await fs.stat(journalPath);
++					console.error(JSON.stringify({
++						diagnostic: "review journal before navigation decision",
++						race: race.name,
++						loopbackCompleted: race.responded,
++						watchEvents,
++						beforeCount: before,
++						finalCount,
++						sameDevice: beforeFile.dev === finalFile.dev,
++						sameInode: beforeFile.ino === finalFile.ino,
++						beforeBytes: beforeFile.size,
++						finalBytes: finalFile.size,
++					}));
++				}
+ 				child.stdin.write(
+ 					`${JSON.stringify({ type: "extension_ui_response", id: confirm.id, confirmed: race.commit })}\n`,
+ 				);
