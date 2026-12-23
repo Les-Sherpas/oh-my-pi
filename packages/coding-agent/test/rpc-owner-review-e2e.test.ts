@@ -614,10 +614,18 @@ globalThis.WebSocket = class {
 			await Bun.write(delayNavigation, "");
 			const childExit = new AbortController();
 			void child.exited.then(code => childExit.abort(code));
-			const journalDeadline = AbortSignal.any([deadline, childExit.signal]);
-			const usageCount = () =>
-				untilAborted(
-					journalDeadline,
+			const raceDeadline = AbortSignal.any([deadline, childExit.signal]);
+			const awaitRace = async <T>(label: string, pending: Promise<T> | (() => Promise<T>)): Promise<T> => {
+				try {
+					return await untilAborted(raceDeadline, pending);
+				} catch (cause) {
+					if (!childExit.signal.aborted) throw cause;
+					throw new Error(`RPC exited (${await child.exited}) awaiting ${label}; ${stderrSummary()}`, { cause });
+				}
+			};
+			const usageCount = (label: string) =>
+				awaitRace(
+					label,
 					async () =>
 						parseSessionEntries(await Bun.file(journalPath).text()).filter(
 							entry => entry.type === "model_usage" && entry.purpose === "owner-review",
@@ -625,7 +633,7 @@ globalThis.WebSocket = class {
 				);
 			for (const race of navigationRaces) {
 				const racedRunId = await start(race.name);
-				await untilAborted(deadline, race.entered.promise);
+				await awaitRace(`${race.name} provider entry`, race.entered.promise);
 				const navId = `${race.name}-navigation`;
 				const targetLeaf = race.extension && race.commit ? activeLeaf : earlierLeaf;
 				const navigation = race.extension
@@ -642,20 +650,15 @@ globalThis.WebSocket = class {
 
 				expect(confirm).toMatchObject({ type: "extension_ui_request", method: "confirm" });
 				// Wait for persisted usage before answering the navigation confirmation. Darwin can miss the file event.
+				const usage = `${race.name} review usage`;
 				let before: number | undefined;
 				let count: number | undefined;
 				try {
-					before = count = await usageCount();
+					before = count = await usageCount(usage);
 					race.finish.resolve();
-					while ((count = await usageCount()) <= before) await Bun.sleep(10);
+					while ((count = await usageCount(usage)) <= before) await Bun.sleep(10);
 				} catch (cause) {
-					if (childExit.signal.aborted) {
-						throw new Error(
-							`RPC exited (${await child.exited}) awaiting ${race.name} review usage; ${stderrSummary()}`,
-							{ cause },
-						);
-					}
-					if (!deadline.aborted) throw cause;
+					if (childExit.signal.aborted || !deadline.aborted) throw cause;
 					throw new Error(
 						`${race.name}: review usage did not advance (${before ?? "unread"} → ${count ?? "unread"})`,
 						{
