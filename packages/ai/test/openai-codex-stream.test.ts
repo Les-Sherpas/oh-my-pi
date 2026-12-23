@@ -109,6 +109,24 @@ async function runCodexSseEvents(events: unknown[], context = createCodexTestCon
 	return { result: await stream.result(), emitted, requests: fetchImpl.requests };
 }
 
+function waitForCodexFixtureMilestone<T>(
+	deadline: AbortSignal,
+	turn: Promise<AssistantMessage>,
+	milestone: Promise<T>,
+	description: string,
+): Promise<T> {
+	return untilAborted(
+		deadline,
+		Promise.race([
+			milestone,
+			turn.then(({ stopReason, errorMessage }) => {
+				const detail = errorMessage ? `: ${errorMessage}` : "";
+				throw new Error(`Codex turn ended (${stopReason}) before ${description}${detail}`);
+			}),
+		]),
+	);
+}
+
 async function rethrowAfterCodexFixtureCleanup(error: unknown, ...pending: Promise<unknown>[]): Promise<never> {
 	try {
 		// The operation gets 4 s; give failed fixtures a separate, bounded join before Bun's 5 s test timeout.
@@ -997,31 +1015,35 @@ describe("openai-codex streaming", () => {
 		const fixture = new AbortController();
 		const deadline = AbortSignal.timeout(4_000);
 		const signal = AbortSignal.any([controller.signal, deadline]);
-		let resolveStatusFrame: (() => void) | undefined;
+		const statusFrame = Promise.withResolvers<void>();
+		let toolStarted = false;
 		const stream = streamOpenAICodexResponses(createSseTestModel(), createCodexTestContext(), {
 			apiKey: createCodexTestToken(),
 			fetch: captureFetch(({ signal: requestSignal }) =>
 				createNoProgressCodexSse(requestSignal ? AbortSignal.any([requestSignal, fixture.signal]) : fixture.signal),
 			),
 			onSseEvent: ({ data }) => {
-				if (resolveStatusFrame && JSON.parse(data).type === "response.in_progress") resolveStatusFrame();
+				if (toolStarted && JSON.parse(data).type === "response.in_progress") statusFrame.resolve();
 			},
 			signal,
 		});
 		const turn = stream.result();
-		const trigger = (async () => {
+		const toolStart = (async () => {
 			for await (const event of stream) {
 				if (event.type !== "toolcall_start") continue;
-				const statusFrame = Promise.withResolvers<void>();
-				resolveStatusFrame = statusFrame.resolve;
-				await untilAborted(deadline, statusFrame.promise);
-				await scheduler.yield(); // Let the adapter process the status frame before interrupting the reader.
-				controller.abort(abortReason);
+				toolStarted = true;
 				return;
 			}
 		})();
 		try {
-			await untilAborted(deadline, trigger);
+			await waitForCodexFixtureMilestone(
+				deadline,
+				turn,
+				Promise.all([toolStart, statusFrame.promise]),
+				"an SSE status frame after toolcall_start",
+			);
+			await scheduler.yield(); // Let the adapter process the status frame before interrupting the reader.
+			controller.abort(abortReason);
 			const result = await untilAborted(deadline, turn);
 
 			expect(result.stopReason).toBe("aborted");
@@ -1032,7 +1054,7 @@ describe("openai-codex streaming", () => {
 		} catch (error) {
 			fixture.abort();
 			controller.abort();
-			await rethrowAfterCodexFixtureCleanup(error, trigger, turn);
+			await rethrowAfterCodexFixtureCleanup(error, toolStart, turn);
 		}
 	});
 
@@ -2608,9 +2630,10 @@ describe("openai-codex streaming", () => {
 		try {
 			await untilAborted(deadline, prewarm);
 			const prewarmed = ws.sockets[0];
+			expect(prewarmed?.readyState).toBe(MockWebSocket.OPEN);
 			const turn = runCodex(model, createCodexTestContext(), options);
 			pending = turn;
-			const sendingSocket = await untilAborted(deadline, sent.promise);
+			const sendingSocket = await waitForCodexFixtureMilestone(deadline, turn, sent.promise, "the WebSocket send");
 			await scheduler.yield(); // Abort while the transport waits for a frame, not inside send().
 			controller.abort(abortReason);
 			const result = await untilAborted(deadline, turn);
