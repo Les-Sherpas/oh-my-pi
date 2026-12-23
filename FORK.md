@@ -141,8 +141,8 @@ A binary already attached to the release by an earlier run is packaged instead o
 to the tap release `omp-v<version>`; `linux-deb.sh` uses `HOMEBREW_TAP_TOKEN`. Debs are immutable: a re-run skips an
 identical deb and fails on different content.
 
-The same tag starts the Woodpecker pipeline `.woodpecker/linux-apt.yaml` (`scripts/spare/linux-apt.sh`, twin of Mimic's
-and Overlord's). It runs there because GitHub-hosted runners cannot reach the credential broker (sesame), which serves
+The same tag starts the Woodpecker pipeline `.woodpecker/linux-apt.yaml` (`scripts/spare/linux-apt.sh`). It runs there
+because GitHub-hosted runners cannot reach the credential broker (sesame), which serves
 the tailnet alone. Unless the tap release already holds both debs, it follows `fork-release.yml`'s `linux` job through
 GitHub's public Actions API (`scripts/spare/linux-apt-wait.sh`, up to 100 min; the repository's Woodpecker timeout is
 120 min) and stops at once if that job fails. It then downloads the debs and checks them against
@@ -153,6 +153,10 @@ CloudFront. The broker handle `sesame_client_publish` mints a 1 h token reading 
 AWS role `apt-publisher`, and the signatures. A signed Release is root on every server that trusts apt.sherpas.com, so
 the broker signs only for a tag pipeline, and only once GitHub shows the `v*-spare.*` tag pointing at the pipeline's
 commit on `les-sherpas`, whose ruleset must require a pull request (sesame README, "Trust chain").
+
+Indexes retain the newest five versions per package and architecture plus the tag being published. The publisher does
+not delete old debs from `pool/omp/`: cached indexes or a concurrent backfill can still reference them. Pool storage
+and the volume downloaded on each publish grow with the number of retained versions.
 
 Backfill of a tag released before this existed (or a failed publish): the manual run above with `-f DRY_RUN=false`
 builds (or reuses the attached binaries) and attaches what is missing; the formula is still only printed. Then publish
