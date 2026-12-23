@@ -12,6 +12,7 @@ const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
 const request = (): OwnerReviewParams => ({
 	runId: Bun.randomUUIDv7(),
+	expiresAtMs: Date.now() + 30_000,
 	repository: "Example/Project",
 	pullRequest: 24,
 	head: HEAD,
@@ -259,6 +260,24 @@ describe("owner review receipts", () => {
 			throw new Error("A later choice must not retarget the admitted run");
 		};
 		await completion;
+		expect(review.lookup(args.runId)?.verdict).toBe("clean");
+	});
+
+	test("an invalid deadline neither starts work nor consumes the run ID", async () => {
+		let metadataReads = 0;
+		const { review } = reviewHost({
+			resolveRevision: async () => {
+				metadataReads++;
+				return { head: HEAD, base: BASE, changedFiles: 1 };
+			},
+		});
+		const args = request();
+		for (const expiresAtMs of [0, Date.now() + 10 * 60_000, args.expiresAtMs + 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+			expect(() => review.start({ ...args, expiresAtMs })).toThrow("admission deadline");
+		}
+		expect(metadataReads).toBe(0);
+		expect(review.lookup(args.runId)).toBeNull();
+		await review.start(args);
 		expect(review.lookup(args.runId)?.verdict).toBe("clean");
 	});
 

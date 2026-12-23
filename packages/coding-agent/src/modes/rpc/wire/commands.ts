@@ -47,9 +47,10 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "owner_review",
-		doc: "Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion. Only `omp-review` is supported; `ocr-delegate` is reserved and rejected.",
+		doc: "Start a supervisor-admitted review of a pinned GitHub pull request. `expiresAtMs` is a UTC Unix-millisecond admission deadline, strictly in the future and at most five minutes away. The response is admission, not completion. Only `omp-review` is supported; `ocr-delegate` is reserved and rejected.",
 		params: {
 			runId: "string",
+			expiresAtMs: "number.integer",
 			repository: "string",
 			pullRequest: "number.integer",
 			head: "string",

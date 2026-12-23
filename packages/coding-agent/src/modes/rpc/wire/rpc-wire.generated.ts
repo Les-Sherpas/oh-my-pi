@@ -1939,6 +1939,7 @@ export interface PromptParams {
 
 export interface OwnerReviewParams {
 	runId: string;
+	expiresAtMs: number;
 	repository: string;
 	pullRequest: number;
 	head: string;

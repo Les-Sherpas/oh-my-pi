@@ -9470,6 +9470,7 @@ func (c Commands) Prompt(ctx context.Context, p PromptCommand) (PromptAck, error
 // OwnerReviewCommand holds the parameters of "owner_review".
 type OwnerReviewCommand struct {
 	RunID       string                   `json:"runId"`
+	ExpiresAtMs int64                    `json:"expiresAtMs"`
 	Repository  string                   `json:"repository"`
 	PullRequest int64                    `json:"pullRequest"`
 	Head        string                   `json:"head"`
@@ -9477,7 +9478,7 @@ type OwnerReviewCommand struct {
 	Method      OwnerReviewCommandMethod `json:"method"`
 }
 
-// OwnerReview sends "owner_review": Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion. Only `omp-review` is supported; `ocr-delegate` is reserved and rejected.
+// OwnerReview sends "owner_review": Start a supervisor-admitted review of a pinned GitHub pull request. `expiresAtMs` is a UTC Unix-millisecond admission deadline, strictly in the future and at most five minutes away. The response is admission, not completion. Only `omp-review` is supported; `ocr-delegate` is reserved and rejected.
 func (c Commands) OwnerReview(ctx context.Context, p OwnerReviewCommand) (OwnerReviewResult, error) {
 	var out OwnerReviewResult
 	err := c.call(ctx, "owner_review", p, 0, &out)

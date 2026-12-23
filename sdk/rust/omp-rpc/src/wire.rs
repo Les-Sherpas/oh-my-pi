@@ -6147,6 +6147,8 @@ pub struct PromptParams {
 pub struct OwnerReviewParams {
 	#[serde(rename = "runId")]
 	pub run_id: String,
+	#[serde(rename = "expiresAtMs")]
+	pub expires_at_ms: i64,
 	pub repository: String,
 	#[serde(rename = "pullRequest")]
 	pub pull_request: i64,
@@ -7473,11 +7475,13 @@ impl Command for PromptCommand {
 	}
 }
 
-/// Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion. Only `omp-review` is supported; `ocr-delegate` is reserved and rejected.
+/// Start a supervisor-admitted review of a pinned GitHub pull request. `expiresAtMs` is a UTC Unix-millisecond admission deadline, strictly in the future and at most five minutes away. The response is admission, not completion. Only `omp-review` is supported; `ocr-delegate` is reserved and rejected.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OwnerReviewCommand {
 	#[serde(rename = "runId")]
 	pub run_id: String,
+	#[serde(rename = "expiresAtMs")]
+	pub expires_at_ms: i64,
 	pub repository: String,
 	#[serde(rename = "pullRequest")]
 	pub pull_request: i64,

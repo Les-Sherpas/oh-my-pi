@@ -20,6 +20,7 @@ export const OWNER_REVIEW_RECEIPT_VERSION = 1;
 const REPOSITORY = /^[a-z\d][a-z\d-]*\/[a-z\d_.-]+$/i;
 const SHA = /^[a-f\d]{40}$/;
 const TIMEOUT_MS = 5 * 60 * 1000;
+const MAX_ADMISSION_WINDOW_MS = 5 * 60 * 1000;
 const MAX_PATCH_BYTES = 192 * 1024;
 const COMPARE_FILES =
 	"{mergeBase: .merge_base_commit.sha, files: [.files[] | {path: .filename, status, previous: .previous_filename, added: .additions, removed: .deletions}]}";
@@ -86,6 +87,14 @@ function parseRequest(request: OwnerReviewParams): OwnerReviewTarget {
 	}
 	if (request.method !== "omp-review") {
 		throw new Error("Unsupported owner review method.");
+	}
+	const now = Date.now();
+	if (
+		!Number.isSafeInteger(request.expiresAtMs) ||
+		request.expiresAtMs <= now ||
+		request.expiresAtMs > now + MAX_ADMISSION_WINDOW_MS
+	) {
+		throw new Error("Owner review admission deadline must be a UTC epoch millisecond within the next five minutes.");
 	}
 	if (typeof request.runId !== "string") throw new Error("Owner review run ID must be a UUID string.");
 	assertSessionIdFormat(request.runId);

@@ -266,7 +266,16 @@ globalThis.WebSocket = class {
 		const target = { repository: "owner/repo", pullRequest: 1, head, mergeBase, method: "omp-review" };
 		const start = async (id: string, base = mergeBase): Promise<string> => {
 			const runId = crypto.randomUUID();
-			expect(await request({ type: "owner_review", id, runId, ...target, mergeBase: base })).toEqual({ runId });
+			expect(
+				await request({
+					type: "owner_review",
+					id,
+					runId,
+					...target,
+					mergeBase: base,
+					expiresAtMs: Date.now() + 30_000,
+				}),
+			).toEqual({ runId });
 			return runId;
 		};
 		const take = (id: string, runId: string) => request({ type: "take_owner_review_receipt", id, runId });
@@ -279,7 +288,18 @@ globalThis.WebSocket = class {
 			});
 			const rejectedRunId = crypto.randomUUID();
 			await request(
-				{ type: "owner_review", id: "ocr-admission", runId: rejectedRunId, ...target, method: "ocr-delegate" },
+				{ type: "owner_review", id: "expired-admission", runId: rejectedRunId, ...target, expiresAtMs: 0 },
+				false,
+			);
+			await request(
+				{
+					type: "owner_review",
+					id: "ocr-admission",
+					runId: rejectedRunId,
+					...target,
+					method: "ocr-delegate",
+					expiresAtMs: Date.now() + 30_000,
+				},
 				false,
 			);
 			expect(await take("ocr-lookup", rejectedRunId)).toEqual({ receipt: null });
@@ -290,7 +310,7 @@ globalThis.WebSocket = class {
 			const runId = crypto.randomUUID();
 			for (const command of [
 				{ type: "new_session", id: "switch", sessionId },
-				{ type: "owner_review", id: "review", runId, ...target },
+				{ type: "owner_review", id: "review", runId, ...target, expiresAtMs: Date.now() + 30_000 },
 				{ type: "abort_and_deliver_queue", id: "noop-abort" },
 			]) {
 				child.stdin.write(`${JSON.stringify(command)}\n`);
