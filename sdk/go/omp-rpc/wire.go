@@ -9477,7 +9477,7 @@ type OwnerReviewCommand struct {
 	Method      OwnerReviewCommandMethod `json:"method"`
 }
 
-// OwnerReview sends "owner_review": Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion.
+// OwnerReview sends "owner_review": Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion. Only `omp-review` is supported; `ocr-delegate` is reserved and rejected.
 func (c Commands) OwnerReview(ctx context.Context, p OwnerReviewCommand) (OwnerReviewResult, error) {
 	var out OwnerReviewResult
 	err := c.call(ctx, "owner_review", p, 0, &out)

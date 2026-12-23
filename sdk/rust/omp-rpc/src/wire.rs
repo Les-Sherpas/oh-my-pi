@@ -7473,7 +7473,7 @@ impl Command for PromptCommand {
 	}
 }
 
-/// Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion.
+/// Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion. Only `omp-review` is supported; `ocr-delegate` is reserved and rejected.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OwnerReviewCommand {
 	#[serde(rename = "runId")]

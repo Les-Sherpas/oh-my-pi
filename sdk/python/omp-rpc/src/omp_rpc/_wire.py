@@ -4232,7 +4232,7 @@ class WireClient:
         raise NotImplementedError
 
     def owner_review(self, run_id: str, repository: str, pull_request: int, head: str, merge_base: str, method: Literal["omp-review", "ocr-delegate"]) -> OwnerReviewResult:
-        """Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion."""
+        """Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion. Only `omp-review` is supported; `ocr-delegate` is reserved and rejected."""
         params: dict[str, object] = {}
         params["runId"] = run_id
         params["repository"] = repository

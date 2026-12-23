@@ -47,7 +47,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "owner_review",
-		doc: "Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion.",
+		doc: "Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion. Only `omp-review` is supported; `ocr-delegate` is reserved and rejected.",
 		params: {
 			runId: "string",
 			repository: "string",

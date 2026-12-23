@@ -19,7 +19,7 @@ import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
 import { InvalidSecretGrantError, SecretsDisabledError } from "../../secrets/session-secrets";
@@ -1859,7 +1859,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
 			frameEncoder.setProtocolVersion(2);
 	};
-	const ownerReview = createRpcOwnerReview(session, output);
+	const pendingReviewChanges = new Set<Promise<void>>();
+	const reviewChangeFrames = new WeakMap<RpcCommand, () => void>();
+	const holdReviewPublication = (): (() => void) => {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		pendingReviewChanges.add(promise);
+		return () => {
+			pendingReviewChanges.delete(promise);
+			resolve();
+		};
+	};
+	const ownerReview = createRpcOwnerReview(session, output, async signal => {
+		while (pendingReviewChanges.size > 0) {
+			await untilAborted(signal, Promise.all(pendingReviewChanges));
+		}
+	});
 	let ownerReviewTransportClosed = false;
 	const emitRpcTitles = shouldEmitRpcTitles();
 
@@ -1996,13 +2010,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	let sessionChangesInProgress = 0;
 	const withSessionChange = async <T>(change: () => Promise<T>): Promise<T> => {
 		sessionChangesInProgress++;
-		ownerReview.reset();
+		const releaseReview = holdReviewPublication();
 		// The whole change is one unit of settlement: every prompt_result it causes comes before session_settled.
 		const releaseSettle = settleWatcher.hold();
 		try {
 			return await change();
 		} finally {
 			sessionChangesInProgress--;
+			releaseReview();
 			releaseSettle();
 		}
 	};
@@ -2286,6 +2301,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const releaseTail = settleWatcher.hold();
 					void goalController.settled().then(releaseTail, releaseTail);
 					if (result && !result.cancelled) {
+						ownerReview.reset();
 						// As for the host's new/switch commands: a detached run never yields, so
 						// close the prompts it was answering. Branch and navigation leave a live
 						// run streaming to its normal yield.
@@ -2664,7 +2680,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "take_owner_review_receipt":
-				return success(id, "take_owner_review_receipt", { receipt: ownerReview.lookup(command.runId) });
+				return success(id, "take_owner_review_receipt", {
+					receipt: pendingReviewChanges.size === 0 ? ownerReview.lookup(command.runId) : null,
+				});
 
 			case "steer":
 			case "follow_up": {
@@ -2777,6 +2795,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						return error(id, "clear_context", new SessionBusyError("clear the context").message, "session_busy");
 					}
 					inputGate.commitSessionChange(command);
+					ownerReview.reset();
 					// Clearing can close a paused run without an agent_end for its prompts or settle subscribers.
 					promptResults.abortOpen();
 					void settleWatcher.check();
@@ -2834,6 +2853,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				if (!result.data.cancelled) {
 					inputGate.commitSessionChange(command);
+					ownerReview.reset();
 					// `branch` leaves a live run streaming to its normal yield; new/switch detach it.
 					if (command.type !== "branch" && command.type !== "fork") promptResults.abortOpen();
 					// The detached run publishes no agent_end to settle on.
@@ -2938,7 +2958,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					// Opening the session that is already open switches nothing and leaves a live run
 					// going. Any real open (switch or new) changes the file, even when an aliased path
 					// reopens a transcript with the same id.
-					if (session.sessionFile !== fileBeforeOpen) promptResults.abortOpen();
+					if (session.sessionFile !== fileBeforeOpen) {
+						ownerReview.reset();
+						promptResults.abortOpen();
+					}
 					void settleWatcher.check();
 					await emitAvailableCommandsUpdate();
 				}
@@ -3737,7 +3760,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
 		if (!Object.hasOwn(SESSION_CHANGE_TYPES, command.type)) return handleCommandImpl(command);
-		return withSessionChange(() => handleCommandImpl(command));
+		try {
+			return await withSessionChange(() => handleCommandImpl(command));
+		} finally {
+			reviewChangeFrames.get(command)?.();
+			reviewChangeFrames.delete(command);
+		}
 	};
 
 	// Deferred shutdown (pi.shutdown() from an extension) must not kill the
@@ -3772,10 +3800,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
 		acceptInput: command => {
 			inputGate.accept(command);
-			// A review runs outside the prompt queue. An arriving abort or session switch invalidates it
-			// before the queued command handler's first await can let the review publish.
-			if (Object.hasOwn(SESSION_CHANGE_TYPES, command.type)) ownerReview.reset();
-			else if (
+			// Hold proof until a queued session change succeeds or is refused. Host aborts are immediate.
+			if (Object.hasOwn(SESSION_CHANGE_TYPES, command.type)) {
+				reviewChangeFrames.set(command, holdReviewPublication());
+			} else if (
 				command.type === "abort" ||
 				command.type === "abort_and_prompt" ||
 				command.type === "abort_and_restore_queue" ||

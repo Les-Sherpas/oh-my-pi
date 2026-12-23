@@ -22,9 +22,13 @@ const submitted = (args: Record<string, unknown>) =>
 	assistantMessage([{ type: "toolCall", id: "result", name: "submit_review", arguments: args }], {
 		stopReason: "toolUse",
 	});
-const clean = () => submitted({ complete: true, findings: [] });
+const clean = () => submitted({ complete: true, findings: [], reviewedPaths: ["app.ts"] });
 
 type Runtime = ConstructorParameters<typeof RpcOwnerReview>[0];
+
+function changedFiles(...paths: string[]) {
+	return new Map(paths.map(path => [path, { added: 1, removed: 1 }]));
+}
 
 function reviewHost(overrides: Partial<Runtime> = {}) {
 	const events: OwnerReviewReceiptEvent[] = [];
@@ -32,9 +36,8 @@ function reviewHost(overrides: Partial<Runtime> = {}) {
 	const review = new RpcOwnerReview({
 		currentSession: () => session,
 		resolveRevision: async () => ({ head: HEAD, base: BASE, changedFiles: 1 }),
-		comparePaths: async () => new Set(["app.ts"]),
+		compareFiles: async () => changedFiles("app.ts"),
 		loadPatch: async () => PATCH,
-		prepareDelegate: async () => ({ eligiblePaths: ["app.ts"], excluded: [], rules: [] }),
 		analyze: async () => clean(),
 		emit: receipt => events.push(receipt),
 		...overrides,
@@ -50,7 +53,13 @@ describe("owner review receipts", () => {
 		const completion = review.start(args);
 		expect(review.lookup(args.runId)).toBeNull();
 		expect(events).toEqual([]);
-		analysis.resolve(submitted({ complete: true, findings: [{ path: "app.ts", line: 1, detail: "Regression" }] }));
+		analysis.resolve(
+			submitted({
+				complete: true,
+				findings: [{ path: "app.ts", line: 1, detail: "Regression" }],
+				reviewedPaths: ["app.ts"],
+			}),
+		);
 		await completion;
 		const receipt = review.lookup(args.runId);
 		expect(receipt).toMatchObject({
@@ -148,7 +157,7 @@ describe("owner review receipts", () => {
 
 	test("rejects invalid PR bindings and binary patches without presenting a verdict", async () => {
 		const { review, events } = reviewHost({
-			comparePaths: async () => new Set(["image"]),
+			compareFiles: async () => changedFiles("image"),
 			loadPatch: async () => "diff --git a/image b/image\nBinary files a/image and b/image differ\n",
 		});
 		const args = request();
@@ -158,42 +167,26 @@ describe("owner review receipts", () => {
 		expect(events).toEqual([]);
 	});
 
-	test("OCR sends only eligible paths and demands complete coverage of those paths", async () => {
-		const other = PATCH.replaceAll("app.ts", "other.ts");
-		const excluded = PATCH.replaceAll("app.ts", "unsupported.note");
-		const args = { ...request(), method: "ocr-delegate" as const };
+	test.each([
+		["absent patch", "", 1, "complete, nonempty patch"],
+		["header only", PATCH.slice(0, PATCH.indexOf("@@")), 1, "file change counts"],
+		["incomplete hunk", PATCH.slice(0, PATCH.lastIndexOf("+")), 1, "file change counts"],
+		["duplicate hunk", PATCH + PATCH.slice(PATCH.indexOf("@@")), 2, "overlapping hunks"],
+	])("rejects %s before it can count as hunk coverage", async (_label, patch, count, reason) => {
 		const { review, events } = reviewHost({
-			comparePaths: async () => new Set(["app.ts", "other.ts", "unsupported.note"]),
-			loadPatch: async () => PATCH + other + excluded,
-			prepareDelegate: async () => ({
-				eligiblePaths: ["app.ts", "other.ts"],
-				excluded: [{ path: "unsupported.note", reason: "unsupported_ext" }],
-				rules: [{ paths: ["app.ts", "other.ts"], content: "Advisory" }],
-			}),
-			analyze: async ({ patch }) => {
-				expect(patch).toBe(PATCH + other);
-				return submitted({ complete: true, findings: [], reviewedPaths: ["app.ts"] });
-			},
+			compareFiles: async () => new Map([["app.ts", { added: count, removed: count }]]),
+			loadPatch: async () => patch,
 		});
-		await expect(review.start(args)).rejects.toThrow("did not cover the full pinned patch");
+		const args = request();
+		await expect(review.start(args)).rejects.toThrow(reason);
 		expect(review.lookup(args.runId)).toBeNull();
 		expect(events).toEqual([]);
 	});
 
-	test("secret exclusions stop before the patch is loaded or the model is called", async () => {
-		const args = { ...request(), method: "ocr-delegate" as const };
-		const { review, events } = reviewHost({
-			comparePaths: async () => new Set(["app.ts", "fixture.note"]),
-			loadPatch: async () => {
-				throw new Error("Patch loading must not run");
-			},
-			prepareDelegate: async () => ({
-				eligiblePaths: ["app.ts"],
-				excluded: [{ path: "fixture.note", reason: "secret_exclude" }],
-				rules: [],
-			}),
-		});
-		await expect(review.start(args)).rejects.toThrow("excluded protected material; no review patch was loaded");
+	test("rejects OCR synchronously without admitting a run or emitting a receipt", () => {
+		const { review, events } = reviewHost();
+		const args = request();
+		expect(() => review.start({ ...args, method: "ocr-delegate" })).toThrow("OCR delegate receipts are unavailable");
 		expect(review.lookup(args.runId)).toBeNull();
 		expect(events).toEqual([]);
 	});
@@ -201,34 +194,23 @@ describe("owner review receipts", () => {
 	test("matches Git's quoted rename destination to its decoded manifest path", async () => {
 		const renamed = 'new"name.ts';
 		const { review } = reviewHost({
-			comparePaths: async () => new Set([renamed]),
+			compareFiles: async () => new Map([[renamed, { added: 0, removed: 0 }]]),
 			loadPatch: async () =>
 				'diff --git a/app.ts "b/new\\"name.ts"\nsimilarity index 100%\nrename from app.ts\nrename to "new\\"name.ts"\n',
-			prepareDelegate: async () => ({ eligiblePaths: [renamed], excluded: [], rules: [] }),
 			analyze: async () => submitted({ complete: true, findings: [], reviewedPaths: [renamed] }),
 		});
-		const args = { ...request(), method: "ocr-delegate" as const };
+		const args = request();
 		await review.start(args);
 		expect(review.lookup(args.runId)).toMatchObject({ verdict: "clean" });
 	});
 
-	test("OCR preview/rules without analysis cannot produce a receipt, but full coverage can", async () => {
-		const analysisEntered = Promise.withResolvers<void>();
-		const analysis = Promise.withResolvers<AssistantMessage>();
+	test("a completed model result without full file coverage cannot mint a receipt", async () => {
 		const { review, events } = reviewHost({
-			analyze: () => {
-				analysisEntered.resolve();
-				return analysis.promise;
-			},
+			analyze: async () => submitted({ complete: true, findings: [], reviewedPaths: [] }),
 		});
-		const args = { ...request(), method: "ocr-delegate" as const };
-		const completion = review.start(args);
-		await analysisEntered.promise;
+		const args = request();
+		await expect(review.start(args)).rejects.toThrow("did not cover the full pinned patch");
 		expect(review.lookup(args.runId)).toBeNull();
 		expect(events).toEqual([]);
-		analysis.resolve(submitted({ complete: true, findings: [], reviewedPaths: ["app.ts"] }));
-		await completion;
-		expect(review.lookup(args.runId)).toMatchObject({ method: "ocr-delegate", verdict: "clean", openFindings: 0 });
-		expect(events).toEqual([review.lookup(args.runId)!]);
 	});
 });

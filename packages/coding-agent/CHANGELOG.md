@@ -4,7 +4,7 @@
 
 ### Added
 
-- Managed RPC clients can request exact-revision GitHub PR reviews, including OCR delegation with a verified binary, and retrieve receipts only after analysis completes.
+- Managed RPC clients can request exact-revision GitHub PR reviews and retrieve receipts only after analysis completes.
 
 ## [19.8.11] - 2026-12-23
 

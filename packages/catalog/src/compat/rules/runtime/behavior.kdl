@@ -587,10 +587,6 @@ behavior {
 		model "fable-5.2"
 		model "fable-5-2"
 	}
-	// Managed owner OCR runs one full analysis with the pinned SOL route. No fallback.
-	role-defaults "ocr-delegate" {
-		model "openai-codex/gpt-6.2-sol"
-	}
 	role-defaults "image" {
 		model "openai/gpt-image-2"
 		model "openai-codex/gpt-image-2"
