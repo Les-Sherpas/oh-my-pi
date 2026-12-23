@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { redactSensitiveCredentials, withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type } from "@oh-my-pi/omptype";
@@ -363,12 +362,17 @@ globalThis.WebSocket = class {
 				stderr: "pipe",
 			},
 		);
-		const stderr = new Response(child.stderr).text().then(text => {
-			const clean = Bun.stripANSI(text).replaceAll(temp.path(), "<fixture>").replaceAll(AUTH_TOKEN, "[redacted]");
-			return withCredentialRedaction(true, () => redactSensitiveCredentials(clean))
-				.slice(-2048)
-				.trim();
-		});
+		const stderrLimit = 64 * 1024;
+		let stderrBytes = 0;
+		const stderr = child.stderr.pipeTo(
+			new WritableStream<Uint8Array>({
+				write(chunk) {
+					stderrBytes = Math.min(stderrBytes + chunk.byteLength, stderrLimit + 1);
+				},
+			}),
+		);
+		const stderrSummary = () =>
+			`stderr discarded (${stderrBytes > stderrLimit ? `>${stderrLimit}` : stderrBytes} bytes observed)`;
 		const frames = readJsonl<Frame>(child.stdout, deadline);
 		const receipts: Frame[] = [];
 		const seenFailures: unknown[] = [];
@@ -387,7 +391,9 @@ globalThis.WebSocket = class {
 				const { done, value } = await frames.next();
 				if (done) {
 					child.kill("SIGKILL");
-					throw new Error(`RPC ${deadline.aborted ? "timed out" : "closed"} awaiting ${label}: ${await stderr}`);
+					throw new Error(
+						`RPC ${deadline.aborted ? "timed out" : "closed"} awaiting ${label}; ${stderrSummary()}`,
+					);
 				}
 				observe(value);
 				if (matches(value)) return value;
@@ -644,12 +650,9 @@ globalThis.WebSocket = class {
 					while ((count = await usageCount()) <= before) await Bun.sleep(10);
 				} catch (cause) {
 					if (childExit.signal.aborted) {
-						const diagnostic = await untilAborted(deadline, stderr).catch(() => "<stderr unavailable>");
 						throw new Error(
-							`RPC exited (${await child.exited}) awaiting ${race.name} review usage: ${diagnostic}`,
-							{
-								cause,
-							},
+							`RPC exited (${await child.exited}) awaiting ${race.name} review usage; ${stderrSummary()}`,
+							{ cause },
 						);
 					}
 					if (!deadline.aborted) throw cause;
@@ -745,7 +748,7 @@ globalThis.WebSocket = class {
 			expect(providerCalls).toBe(replyKinds.length);
 			await child.stdin.end();
 			for await (const frame of frames) observe(frame);
-			expect(await untilAborted(deadline, child.exited), await stderr).toBe(0);
+			expect(await untilAborted(deadline, child.exited), stderrSummary()).toBe(0);
 			expect(providerCalls).toBe(replyKinds.length);
 			expect(receipts).toEqual([receipt, treeReceipt, findingsReceipt, ...raceReceipts]);
 			expect(seenFailures).toEqual(expectedFailures);

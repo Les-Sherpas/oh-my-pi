@@ -2640,12 +2640,13 @@ describe("openai-codex streaming", () => {
 			await scheduler.yield(); // Abort while the transport waits for a frame, not inside send().
 			expect(sendingSocket).toBe(prewarmed);
 			expect(sendingSocket.readyState).toBe(MockWebSocket.OPEN);
-			// A provider retry can leave the socket open, but releases the receive attempt before backoff.
+			// A provider retry can leave the socket open or start a new receive on it.
 			expect(connection?.hasActiveRequest()).toBe(true);
+			expect(ws.requests).toHaveLength(1);
 			controller.abort(abortReason);
 			const result = await untilAborted(deadline, turn);
 
-			expect(ws.requests.length).toBeGreaterThanOrEqual(1);
+			expect(ws.requests).toHaveLength(1);
 			expect(result.stopReason).toBe("aborted");
 			expect(result.errorMessage).toBe(abortReason);
 			expect(fetchMock.requests).toHaveLength(0);
