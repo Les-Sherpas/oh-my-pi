@@ -169,7 +169,11 @@ export const frameDefs = {
 			openFindings: "number.integer",
 			summary: "string",
 		},
-		"Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone.",
+		"Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone. On blocking clients, schedule the lookup outside the receive callback so the reader can deliver its reply.",
+	),
+	OwnerReviewFailedEvent: doc(
+		{ type: "'owner_review_failed'", version: "number.integer", runId: "string", status: "'failed' | 'cancelled'" },
+		"Terminal notice for an admitted run that cannot yield a receipt. Not approval evidence.",
 	),
 	LoopUpdatedEvent: doc(
 		{ type: "'loop_updated'", loop: "LoopState | null" },

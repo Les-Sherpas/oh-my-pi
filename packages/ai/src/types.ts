@@ -1887,6 +1887,8 @@ export interface AssistantMessage {
 	 */
 	elidedOutputTokens?: number;
 	stopReason: StopReason;
+	/** The provider reported an incomplete terminal response, even if recovery normalized its stop reason. */
+	providerIncomplete?: true;
 	stopDetails?: StopDetails | null;
 	errorMessage?: string;
 	/** Stable recovery-classification text when errorMessage includes display-only diagnostics. */

@@ -9,7 +9,6 @@ import { commitFiles, git, initRepo } from "./helpers/tcodingagen38";
 const MODEL = "loopback-model";
 const SUBMIT = "submit_review";
 const FILE = "limits.ts";
-const FAILURE = "Owner review did not complete; no receipt was recorded.";
 
 type Frame = Record<string, unknown>;
 const completionRequest = type({
@@ -58,26 +57,45 @@ test.skipIf(process.platform === "win32").each(methods)(
 				"--",
 			])
 		).trimEnd();
-		// Neither the checked-out revision nor the dirty file is the PR head.
+		// The base branch advanced independently after the PR diverged.
 		await git(cwd, ["checkout", "--detach", mergeBase]);
+		await git(cwd, ["commit", "--allow-empty", "-m", "advance base"]);
+		const baseTip = (await git(cwd, ["rev-parse", "HEAD"])).trim();
+		// Neither the checked-out revision nor the dirty file is the PR head.
 		await Bun.write(path.join(cwd, FILE), "export const batchLimit = 99;\n");
 
 		const metadata = {
 			number: 1,
 			state: "open",
+			changed_files: 1,
 			head: { sha: head },
-			base: { sha: mergeBase, repo: { full_name: "owner/repo" } },
+			base: { sha: baseTip, repo: { full_name: "owner/repo" } },
 		};
+		const compare = `/repos/owner/repo/compare/${baseTip}...${head}`;
 		const gh = temp.join("bin", "gh");
 		await Bun.write(
 			gh,
 			`#!/bin/sh
-if [ "$#" -eq 4 ] && [ "$1" = api ] && [ "$2" = --hostname ] && [ "$3" = github.com ] && [ "$4" = /repos/owner/repo/pulls/1 ]; then
-  printf '%s\\n' '${JSON.stringify(metadata)}'
-else
-  printf 'unexpected gh arguments: %s\\n' "$*" >&2
-  exit 1
+if [ "$1" = api ] && [ "$2" = --hostname ] && [ "$3" = github.com ]; then
+  if [ "$#" -eq 4 ] && [ "$4" = /repos/owner/repo/pulls/1 ]; then
+    printf '%s\\n' '${JSON.stringify(metadata)}'
+    exit 0
+  fi
+  if [ "$#" -eq 6 ] && [ "$4" = '${compare}' ]; then
+    if [ "$5" = --jq ] && [ "$6" = '{mergeBase: .merge_base_commit.sha, paths: [.files[].filename]}' ]; then
+      printf '%s\\n' '${JSON.stringify({ mergeBase, paths: [FILE] })}'
+      exit 0
+    fi
+    if [ "$5" = --header ] && [ "$6" = 'Accept: application/vnd.github.diff' ]; then
+      cat <<'PATCH'
+${patch}
+PATCH
+      exit 0
+    fi
+  fi
 fi
+printf 'unexpected gh arguments: %s\\n' "$*" >&2
+exit 1
 `,
 		);
 		await fs.chmod(gh, 0o755);
@@ -101,9 +119,26 @@ fi
 				if (isOcr && request.method === "POST" && endpoint.endsWith("/codex/responses")) {
 					const body = codexReviewRequest.assert(await request.json());
 					const index = codexRequests.push(body);
-					const reviewedPaths = index === 1 ? [FILE] : [];
+					const reviewedPaths = index === 2 ? [] : [FILE];
 					const result = { complete: true, findings: [], reviewedPaths };
-					return sse(toolEvents(SUBMIT, JSON.stringify(result), `response_${index}`, `call_${index}`));
+					const events = toolEvents(SUBMIT, JSON.stringify(result), `response_${index}`, `call_${index}`);
+					if (index === 3) {
+						return sse(
+							events.map(event =>
+								event.type === "response.completed"
+									? {
+											type: "response.incomplete",
+											response: {
+												...(typeof event.response === "object" ? event.response : {}),
+												status: "incomplete",
+												incomplete_details: { reason: "max_output_tokens" },
+											},
+										}
+									: event,
+							),
+						);
+					}
+					return sse(events);
 				}
 				if (request.method !== "POST" || endpoint !== "/v1/chat/completions") {
 					return new Response("Unexpected provider endpoint", { status: 404 });
@@ -229,15 +264,35 @@ fi
 			return runId;
 		};
 		const take = (id: string, runId: string) => request({ type: "take_owner_review_receipt", id, runId });
-		const isOutcome = (frame: Frame) =>
-			frame.type === "owner_review_receipt" || (frame.type === "command_output" && frame.text === FAILURE);
+		const isOutcome = (frame: Frame) => frame.type === "owner_review_receipt" || frame.type === "owner_review_failed";
 
 		try {
 			expect(await awaitFrame("ready", frame => frame.type === "ready")).toMatchObject({
 				protocolVersion: 1,
 				ownerReviewReceiptVersion: 1,
 			});
-			const runId = await start("review");
+			// A pipelined review must start in the new session, not the one the switch is about to retire.
+			const sessionId = crypto.randomUUID();
+			const runId = crypto.randomUUID();
+			for (const command of [
+				{ type: "new_session", id: "switch", sessionId },
+				{ type: "owner_review", id: "review", runId, ...target },
+			]) {
+				child.stdin.write(`${JSON.stringify(command)}\n`);
+			}
+			await child.stdin.flush();
+			expect(
+				await awaitFrame("new session", frame => frame.type === "response" && frame.id === "switch"),
+			).toMatchObject({
+				success: true,
+				data: { cancelled: false },
+			});
+			expect(
+				await awaitFrame("review admission", frame => frame.type === "response" && frame.id === "review"),
+			).toMatchObject({
+				success: true,
+				data: { runId },
+			});
 			const receipt = await awaitFrame("review outcome", isOutcome);
 			expect(receipt).toMatchObject({
 				type: "owner_review_receipt",
@@ -246,7 +301,7 @@ fi
 				...target,
 				verdict: isOcr ? "clean" : "findings",
 				openFindings: isOcr ? 0 : 1,
-				sessionId: expect.any(String),
+				sessionId,
 				startedAt: expect.any(String),
 				completedAt: expect.any(String),
 				summary: expect.any(String),
@@ -258,6 +313,7 @@ fi
 				? ([
 						["wrong-base", head, 1],
 						["partial-coverage", mergeBase, 2],
+						["incomplete-response", mergeBase, 3],
 					] as const)
 				: ([
 						["wrong-base", head, 1],
@@ -266,9 +322,11 @@ fi
 					] as const);
 			for (const [label, base, expectedCalls] of failures) {
 				const failedRun = await start(label, base);
-				expect(await awaitFrame(`${label} outcome`, isOutcome)).toMatchObject({
-					type: "command_output",
-					text: FAILURE,
+				expect(await awaitFrame(`${label} outcome`, isOutcome)).toEqual({
+					type: "owner_review_failed",
+					version: 1,
+					runId: failedRun,
+					status: "failed",
 				});
 				expect(await take(`${label}-lookup`, failedRun)).toEqual({ receipt: null });
 				expect(isOcr ? codexRequests : requests, label).toHaveLength(expectedCalls);

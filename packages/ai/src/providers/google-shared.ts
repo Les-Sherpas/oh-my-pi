@@ -520,6 +520,7 @@ function resetGoogleStreamOutputForRetry(output: AssistantMessage): void {
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
 	output.stopReason = "stop";
+	delete output.providerIncomplete;
 	output.errorMessage = undefined;
 	output.timestamp = Date.now();
 }
@@ -1037,6 +1038,7 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 		if (candidate?.finishReason) {
 			sawFinishReason = true;
 			const mapped = mapStopReason(candidate.finishReason);
+			if (mapped === "length") output.providerIncomplete = true;
 			// Only let a trailing tool call upgrade benign finishes; SAFETY/MALFORMED_FUNCTION_CALL
 			// and friends must surface as errors even when earlier chunks carried valid tool calls.
 			if ((mapped === "stop" || mapped === "length") && output.content.some(b => b.type === "toolCall")) {

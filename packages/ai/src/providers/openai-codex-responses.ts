@@ -1299,6 +1299,7 @@ function resetOutputState(output: AssistantMessage): void {
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
 	output.stopReason = "stop";
+	delete output.providerIncomplete;
 	output.stopDetails = undefined;
 }
 
@@ -2843,6 +2844,9 @@ class CodexStreamProcessor {
 		const status = response && "status" in response ? parseCodexResponseStatus(response.status) : undefined;
 		const endTurn = response && "end_turn" in response ? response.end_turn : undefined;
 
+		if (rawEvent.type === "response.incomplete" || status === "incomplete") {
+			output.providerIncomplete = true;
+		}
 		populateResponsesUsageFromResponse(output, usage);
 		if (response && "input_transformations" in response) {
 			recordResponsesInputTransformations(output, response.input_transformations);

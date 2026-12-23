@@ -6406,7 +6406,7 @@ func (v CommandOutputEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"command_output"`, nil)
 }
 
-// Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone.
+// Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone. On blocking clients, schedule the lookup outside the receive callback so the reader can deliver its reply.
 type OwnerReviewReceiptEvent struct {
 	// Receipt format version. This implementation emits 1.
 	Version      int64                          `json:"version"`
@@ -6495,6 +6495,56 @@ func (v *OwnerReviewReceiptEventVerdict) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	return unknownValue("OwnerReviewReceiptEventVerdict", s)
+}
+
+// Terminal notice for an admitted run that cannot yield a receipt. Not approval evidence.
+type OwnerReviewFailedEvent struct {
+	Version int64                        `json:"version"`
+	RunID   string                       `json:"runId"`
+	Status  OwnerReviewFailedEventStatus `json:"status"`
+}
+
+func (v *OwnerReviewFailedEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "OwnerReviewFailedEvent", v.decodeFrom)
+}
+
+func (v *OwnerReviewFailedEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out OwnerReviewFailedEvent
+	d := fieldDecoder{raw: raw, owner: "OwnerReviewFailedEvent"}
+	d.constant("type", "owner_review_failed")
+	d.required("version", &out.Version)
+	d.required("runId", &out.RunID)
+	d.required("status", &out.Status)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v OwnerReviewFailedEvent) MarshalJSON() ([]byte, error) {
+	type plain OwnerReviewFailedEvent
+	return encodeObject(plain(v), `"type":"owner_review_failed"`, nil)
+}
+
+type OwnerReviewFailedEventStatus string
+
+const (
+	OwnerReviewFailedEventStatusFailed    OwnerReviewFailedEventStatus = "failed"
+	OwnerReviewFailedEventStatusCancelled OwnerReviewFailedEventStatus = "cancelled"
+)
+
+func (v *OwnerReviewFailedEventStatus) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "OwnerReviewFailedEventStatus")
+	if err != nil {
+		return err
+	}
+	switch value := OwnerReviewFailedEventStatus(s); value {
+	case OwnerReviewFailedEventStatusFailed, OwnerReviewFailedEventStatusCancelled:
+		*v = value
+		return nil
+	}
+	return unknownValue("OwnerReviewFailedEventStatus", s)
 }
 
 // Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`).
@@ -8153,6 +8203,7 @@ func (ComposerPredictionEvent) isRpcNotification()      {}
 func (McpReauthResultEvent) isRpcNotification()         {}
 func (CommandOutputEvent) isRpcNotification()           {}
 func (OwnerReviewReceiptEvent) isRpcNotification()      {}
+func (OwnerReviewFailedEvent) isRpcNotification()       {}
 func (SessionInfoUpdateEvent) isRpcNotification()       {}
 func (ConfigUpdateEvent) isRpcNotification()            {}
 func (LoopUpdatedEvent) isRpcNotification()             {}
@@ -8253,6 +8304,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[CommandOutputEvent](raw)
 	case "owner_review_receipt":
 		value, err = decodeVariant[OwnerReviewReceiptEvent](raw)
+	case "owner_review_failed":
+		value, err = decodeVariant[OwnerReviewFailedEvent](raw)
 	case "session_info_update":
 		value, err = decodeVariant[SessionInfoUpdateEvent](raw)
 	case "config_update":
@@ -8382,6 +8435,7 @@ func (ComposerPredictionEvent) isRpcServerFrame()      {}
 func (McpReauthResultEvent) isRpcServerFrame()         {}
 func (CommandOutputEvent) isRpcServerFrame()           {}
 func (OwnerReviewReceiptEvent) isRpcServerFrame()      {}
+func (OwnerReviewFailedEvent) isRpcServerFrame()       {}
 func (SessionInfoUpdateEvent) isRpcServerFrame()       {}
 func (ConfigUpdateEvent) isRpcServerFrame()            {}
 func (LoopUpdatedEvent) isRpcServerFrame()             {}
@@ -8492,6 +8546,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[CommandOutputEvent](raw)
 	case "owner_review_receipt":
 		value, err = decodeVariant[OwnerReviewReceiptEvent](raw)
+	case "owner_review_failed":
+		value, err = decodeVariant[OwnerReviewFailedEvent](raw)
 	case "session_info_update":
 		value, err = decodeVariant[SessionInfoUpdateEvent](raw)
 	case "config_update":

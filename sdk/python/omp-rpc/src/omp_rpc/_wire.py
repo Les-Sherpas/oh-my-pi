@@ -1779,7 +1779,7 @@ class CommandOutputEvent:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class OwnerReviewReceiptEvent:
-    """Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone."""
+    """Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone. On blocking clients, schedule the lookup outside the receive callback so the reader can deliver its reply."""
     type: Literal["owner_review_receipt"] = "owner_review_receipt"
     version: int
     """Receipt format version. This implementation emits 1."""
@@ -1795,6 +1795,15 @@ class OwnerReviewReceiptEvent:
     verdict: Literal["clean", "findings"]
     open_findings: int
     summary: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class OwnerReviewFailedEvent:
+    """Terminal notice for an admitted run that cannot yield a receipt. Not approval evidence."""
+    type: Literal["owner_review_failed"] = "owner_review_failed"
+    version: int
+    run_id: str
+    status: Literal["failed", "cancelled"]
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2187,7 +2196,7 @@ RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | Tu
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
-RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | McpReauthResultEvent | CommandOutputEvent | OwnerReviewReceiptEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
+RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | McpReauthResultEvent | CommandOutputEvent | OwnerReviewReceiptEvent | OwnerReviewFailedEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
 """Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`."""
 
 
@@ -3662,6 +3671,16 @@ def parse_owner_review_receipt_event(value: object, path: str = "OwnerReviewRece
     )
 
 
+def parse_owner_review_failed_event(value: object, path: str = "OwnerReviewFailedEvent") -> OwnerReviewFailedEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["owner_review_failed"]]', literal(frozenset({"owner_review_failed"}))), path)
+    return OwnerReviewFailedEvent(
+        version=required(payload, "version", decode_int, path),
+        run_id=required(payload, "runId", decode_str, path),
+        status=required(payload, "status", cast('Decoder[Literal["failed", "cancelled"]]', literal(frozenset({"failed", "cancelled"}))), path),
+    )
+
+
 def parse_loop_updated_event(value: object, path: str = "LoopUpdatedEvent") -> LoopUpdatedEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["loop_updated"]]', literal(frozenset({"loop_updated"}))), path)
@@ -4157,6 +4176,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "mcp_reauth_result": parse_mcp_reauth_result_event,
         "command_output": parse_command_output_event,
         "owner_review_receipt": parse_owner_review_receipt_event,
+        "owner_review_failed": parse_owner_review_failed_event,
         "session_info_update": parse_session_info_update_event,
         "config_update": parse_config_update_event,
         "loop_updated": parse_loop_updated_event,
@@ -4848,8 +4868,12 @@ class WireClient:
         return self._listen("command_output", listener)
 
     def on_owner_review_receipt(self, listener: Callable[[OwnerReviewReceiptEvent], None]) -> Callable[[], None]:
-        """Subscribe to `owner_review_receipt`: Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone."""
+        """Subscribe to `owner_review_receipt`: Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone. On blocking clients, schedule the lookup outside the receive callback so the reader can deliver its reply."""
         return self._listen("owner_review_receipt", listener)
+
+    def on_owner_review_failed(self, listener: Callable[[OwnerReviewFailedEvent], None]) -> Callable[[], None]:
+        """Subscribe to `owner_review_failed`: Terminal notice for an admitted run that cannot yield a receipt. Not approval evidence."""
+        return self._listen("owner_review_failed", listener)
 
     def on_session_info_update(self, listener: Callable[[SessionInfoUpdateEvent], None]) -> Callable[[], None]:
         """Subscribe to `session_info_update`: A builtin slash command changed the session title."""
@@ -5166,6 +5190,7 @@ __all__ = [
     "NotifyUiRequest",
     "OpenSessionResult",
     "OpenUrlUiRequest",
+    "OwnerReviewFailedEvent",
     "OwnerReviewReceiptEvent",
     "OwnerReviewResult",
     "ParentIrc",
@@ -5390,6 +5415,7 @@ __all__ = [
     "parse_notify_ui_request",
     "parse_open_session_result",
     "parse_open_url_ui_request",
+    "parse_owner_review_failed_event",
     "parse_owner_review_receipt_event",
     "parse_owner_review_result",
     "parse_parent_irc",

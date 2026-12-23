@@ -86,6 +86,7 @@ const notificationDefs = {
 			"McpReauthResultEvent",
 			"CommandOutputEvent",
 			"OwnerReviewReceiptEvent",
+			"OwnerReviewFailedEvent",
 			"SessionInfoUpdateEvent",
 			"ConfigUpdateEvent",
 			"LoopUpdatedEvent",

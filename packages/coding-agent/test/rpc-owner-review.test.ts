@@ -31,7 +31,8 @@ function reviewHost(overrides: Partial<Runtime> = {}) {
 	const session = { sessionId: Bun.randomUUIDv7(), cwd: "/workspace" };
 	const review = new RpcOwnerReview({
 		currentSession: () => session,
-		resolveRevision: async () => ({ head: HEAD, base: BASE }),
+		resolveRevision: async () => ({ head: HEAD, base: BASE, changedFiles: 1 }),
+		comparePaths: async () => new Set(["app.ts"]),
 		loadPatch: async () => PATCH,
 		prepareDelegate: async () => ({ eligiblePaths: ["app.ts"], excluded: [], rules: [] }),
 		analyze: async () => clean(),
@@ -95,7 +96,7 @@ describe("owner review receipts", () => {
 	});
 
 	test.each(["head", "base"] as const)("discards a completed analysis if the PR %s moved", async field => {
-		let ref = { head: HEAD, base: BASE };
+		let ref = { head: HEAD, base: BASE, changedFiles: 1 };
 		const { review, events } = reviewHost({
 			resolveRevision: async () => ref,
 			analyze: async () => {
@@ -147,30 +148,68 @@ describe("owner review receipts", () => {
 
 	test("rejects invalid PR bindings and binary patches without presenting a verdict", async () => {
 		const { review, events } = reviewHost({
+			comparePaths: async () => new Set(["image"]),
 			loadPatch: async () => "diff --git a/image b/image\nBinary files a/image and b/image differ\n",
 		});
 		const args = request();
 		expect(() => review.start({ ...args, head: HEAD.slice(0, 7) })).toThrow("full head and merge-base SHAs");
-		await expect(review.start(args)).rejects.toThrow("complete, nonempty text patch");
+		await expect(review.start(args)).rejects.toThrow("complete text patch");
 		expect(review.lookup(args.runId)).toBeNull();
 		expect(events).toEqual([]);
 	});
 
-	test("OCR must cover the entire pinned patch even when delegate excludes a path", async () => {
-		const other = PATCH.replaceAll("app.ts", "excluded.ts");
+	test("OCR sends only eligible paths and demands complete coverage of those paths", async () => {
+		const other = PATCH.replaceAll("app.ts", "other.ts");
+		const excluded = PATCH.replaceAll("app.ts", "unsupported.note");
 		const args = { ...request(), method: "ocr-delegate" as const };
 		const { review, events } = reviewHost({
-			loadPatch: async () => PATCH + other,
+			comparePaths: async () => new Set(["app.ts", "other.ts", "unsupported.note"]),
+			loadPatch: async () => PATCH + other + excluded,
 			prepareDelegate: async () => ({
-				eligiblePaths: ["app.ts"],
-				excluded: [{ path: "excluded.ts", reason: "project exclusion" }],
-				rules: [{ paths: ["app.ts"], content: "Advisory" }],
+				eligiblePaths: ["app.ts", "other.ts"],
+				excluded: [{ path: "unsupported.note", reason: "unsupported_ext" }],
+				rules: [{ paths: ["app.ts", "other.ts"], content: "Advisory" }],
 			}),
-			analyze: async () => submitted({ complete: true, findings: [], reviewedPaths: ["app.ts"] }),
+			analyze: async ({ patch }) => {
+				expect(patch).toBe(PATCH + other);
+				return submitted({ complete: true, findings: [], reviewedPaths: ["app.ts"] });
+			},
 		});
 		await expect(review.start(args)).rejects.toThrow("did not cover the full pinned patch");
 		expect(review.lookup(args.runId)).toBeNull();
 		expect(events).toEqual([]);
+	});
+
+	test("secret exclusions stop before the patch is loaded or the model is called", async () => {
+		const args = { ...request(), method: "ocr-delegate" as const };
+		const { review, events } = reviewHost({
+			comparePaths: async () => new Set(["app.ts", "fixture.note"]),
+			loadPatch: async () => {
+				throw new Error("Patch loading must not run");
+			},
+			prepareDelegate: async () => ({
+				eligiblePaths: ["app.ts"],
+				excluded: [{ path: "fixture.note", reason: "secret_exclude" }],
+				rules: [],
+			}),
+		});
+		await expect(review.start(args)).rejects.toThrow("excluded protected material; no review patch was loaded");
+		expect(review.lookup(args.runId)).toBeNull();
+		expect(events).toEqual([]);
+	});
+
+	test("matches Git's quoted rename destination to its decoded manifest path", async () => {
+		const renamed = 'new"name.ts';
+		const { review } = reviewHost({
+			comparePaths: async () => new Set([renamed]),
+			loadPatch: async () =>
+				'diff --git a/app.ts "b/new\\"name.ts"\nsimilarity index 100%\nrename from app.ts\nrename to "new\\"name.ts"\n',
+			prepareDelegate: async () => ({ eligiblePaths: [renamed], excluded: [], rules: [] }),
+			analyze: async () => submitted({ complete: true, findings: [], reviewedPaths: [renamed] }),
+		});
+		const args = { ...request(), method: "ocr-delegate" as const };
+		await review.start(args);
+		expect(review.lookup(args.runId)).toMatchObject({ verdict: "clean" });
 	});
 
 	test("OCR preview/rules without analysis cannot produce a receipt, but full coverage can", async () => {

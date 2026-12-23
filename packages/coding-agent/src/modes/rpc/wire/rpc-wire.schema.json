@@ -6051,7 +6051,35 @@
 				"openFindings",
 				"summary"
 			],
-			"description": "Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone."
+			"description": "Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone. On blocking clients, schedule the lookup outside the receive callback so the reader can deliver its reply."
+		},
+		"OwnerReviewFailedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "owner_review_failed"
+				},
+				"version": {
+					"type": "integer"
+				},
+				"runId": {
+					"type": "string"
+				},
+				"status": {
+					"enum": [
+						"failed",
+						"cancelled"
+					],
+					"type": "string"
+				}
+			},
+			"required": [
+				"type",
+				"version",
+				"runId",
+				"status"
+			],
+			"description": "Terminal notice for an admitted run that cannot yield a receipt. Not approval evidence."
 		},
 		"LoopUpdatedEvent": {
 			"type": "object",
@@ -7355,6 +7383,9 @@
 				},
 				{
 					"$ref": "#/$defs/OwnerReviewReceiptEvent"
+				},
+				{
+					"$ref": "#/$defs/OwnerReviewFailedEvent"
 				},
 				{
 					"$ref": "#/$defs/SessionInfoUpdateEvent"

@@ -1508,7 +1508,7 @@ export interface CommandOutputEvent {
 	text: string;
 }
 
-/** Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone. */
+/** Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone. On blocking clients, schedule the lookup outside the receive callback so the reader can deliver its reply. */
 export interface OwnerReviewReceiptEvent {
 	type: "owner_review_receipt";
 	/** Receipt format version. This implementation emits 1. */
@@ -1525,6 +1525,14 @@ export interface OwnerReviewReceiptEvent {
 	verdict: "clean" | "findings";
 	openFindings: number;
 	summary: string;
+}
+
+/** Terminal notice for an admitted run that cannot yield a receipt. Not approval evidence. */
+export interface OwnerReviewFailedEvent {
+	type: "owner_review_failed";
+	version: number;
+	runId: string;
+	status: "failed" | "cancelled";
 }
 
 /** Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`). */
@@ -1909,7 +1917,7 @@ export interface McpReauthResultEvent {
 }
 
 /** Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`. */
-export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | McpReauthResultEvent | CommandOutputEvent | OwnerReviewReceiptEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent;
+export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | McpReauthResultEvent | CommandOutputEvent | OwnerReviewReceiptEvent | OwnerReviewFailedEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent;
 
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;

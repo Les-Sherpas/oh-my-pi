@@ -511,7 +511,6 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"abort_branch_summary",
 	"mcp_test",
 	"mcp_reauth",
-	"owner_review",
 ]);
 
 /**
@@ -590,6 +589,7 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 
 const USER_INPUT_TYPES: Record<string, true> = {
 	prompt: true,
+	owner_review: true,
 	steer: true,
 	follow_up: true,
 	abort_and_prompt: true,
@@ -2596,6 +2596,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// and can persist credentials after the client asked to abort.
 	const builtinCommandAborts = new Set<AbortController>();
 	const abortBuiltinCommands = (reason: string): void => {
+		ownerReview.cancel();
 		for (const controller of builtinCommandAborts) controller.abort(reason);
 		builtinCommandAborts.clear();
 	};
@@ -2637,21 +2638,29 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "owner_review": {
-				if (ownerReviewTransportClosed || shutdownState.requested || sessionChangesInProgress > 0) {
-					return error(id, "owner_review", "The review session is closing or changing.");
+				if (
+					!(await isCurrentInput(command)) ||
+					ownerReviewTransportClosed ||
+					shutdownState.requested ||
+					sessionChangesInProgress > 0
+				) {
+					return error(id, "owner_review", "The review session changed, closed, or was interrupted.");
 				}
+				const { runId } = command;
 				const completion = ownerReview.start(command);
 				shutdownCoordinator.track(
-					completion.catch(() => {
+					completion.catch((cause: unknown) => {
 						if (!ownerReviewTransportClosed && !shutdownState.requested) {
 							output({
-								type: "command_output",
-								text: "Owner review did not complete; no receipt was recorded.",
+								type: "owner_review_failed",
+								version: OWNER_REVIEW_RECEIPT_VERSION,
+								runId,
+								status: cause instanceof DOMException && cause.name === "AbortError" ? "cancelled" : "failed",
 							});
 						}
 					}),
 				);
-				return success(id, "owner_review", { runId: command.runId });
+				return success(id, "owner_review", { runId });
 			}
 
 			case "take_owner_review_receipt":
@@ -2708,6 +2717,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "abort_and_deliver_queue": {
+				ownerReview.cancel();
 				// The TUI's empty Enter. Ordered behind earlier input, so a message sent just
 				// before is queued by the time this runs and is the one the continuation takes.
 				const aborted = await inputGate.enqueue(async () => {

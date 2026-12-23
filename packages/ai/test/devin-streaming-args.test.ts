@@ -59,6 +59,17 @@ describe("streamDevin args streaming", () => {
 		).toThrow("Tool call arguments are not valid JSON");
 	});
 
+	it("preserves max-token terminal metadata when tool calls remain usable", async () => {
+		const authPayload = toBinary(GetUserJwtResponseSchema, create(GetUserJwtResponseSchema, { userJwt: "jwt" }));
+		const fetchImpl = (async (input: string | URL | Request) =>
+			String(input).includes("GetUserJwt")
+				? new Response(authPayload)
+				: new Response(toolCallDelta('{"agent":"task"}', StopReason.MAX_TOKENS))) as typeof fetch;
+		const result = await streamDevin(devinModel, context, { apiKey: "token", fetch: fetchImpl }).result();
+		expect(result.stopReason).toBe("toolUse");
+		expect(result.providerIncomplete).toBe(true);
+	});
+
 	it("throttles tiny mid-stream arg reparses but flushes final args", async () => {
 		const authPayload = toBinary(GetUserJwtResponseSchema, create(GetUserJwtResponseSchema, { userJwt: "jwt" }));
 		const chunks = [

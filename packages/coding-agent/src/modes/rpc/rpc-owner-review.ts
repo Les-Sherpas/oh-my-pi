@@ -3,7 +3,6 @@ import type { AssistantMessage, Model, Tool } from "@oh-my-pi/pi-ai";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
-import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import reviewPrompt from "../../prompts/owner-review.md" with { type: "text" };
@@ -12,7 +11,8 @@ import type { AgentSession } from "../../session/agent-session";
 import { journalCompletion } from "../../session/model-usage-journal";
 import { assertSessionIdFormat } from "../../session/session-listing";
 import { toReasoningEffort } from "../../thinking/levels";
-import { parsePrUnifiedDiff } from "../../tools/gh-pr-diff";
+import { cfgProvidersMaxInFlightRequests, validateProviderMaxInFlightRequests } from "../../session/settings";
+import { parseGitDiffSectionPaths, splitPatchSections } from "../../utils/git-diff-paths";
 import { github } from "../../utils/github";
 import { prepareOcrDelegateReview, type OcrDelegateReview } from "./owner-review-ocr";
 import type { OwnerReviewParams, OwnerReviewReceiptEvent } from "./wire/rpc-wire.generated";
@@ -22,6 +22,7 @@ const REPOSITORY = /^[a-z\d][a-z\d-]*\/[a-z\d_.-]+$/i;
 const SHA = /^[a-f\d]{40}$/;
 const TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_PATCH_BYTES = 192 * 1024;
+const COMPARE_FILES = "{mergeBase: .merge_base_commit.sha, paths: [.files[].filename]}";
 const SUBMIT = "submit_review";
 const findingsSchema = type({ path: "string > 0", line: "number.integer > 0", detail: "string > 0" });
 const resultFields = { complete: "boolean", findings: findingsSchema.array() } as const;
@@ -44,6 +45,7 @@ interface ReviewAnalysis {
 interface PrRevision {
 	base: string;
 	head: string;
+	changedFiles: number;
 }
 
 interface ReviewSession {
@@ -54,6 +56,12 @@ interface ReviewSession {
 interface OwnerReviewRuntime {
 	currentSession(): ReviewSession;
 	resolveRevision(cwd: string, target: OwnerReviewTarget, signal: AbortSignal): Promise<PrRevision>;
+	comparePaths(
+		cwd: string,
+		target: OwnerReviewTarget,
+		revision: PrRevision,
+		signal: AbortSignal,
+	): Promise<ReadonlySet<string>>;
 	loadPatch(cwd: string, target: OwnerReviewTarget, base: string, signal: AbortSignal): Promise<string>;
 	prepareDelegate: typeof prepareOcrDelegateReview;
 	analyze(input: ReviewAnalysis, signal: AbortSignal): Promise<AssistantMessage>;
@@ -100,6 +108,7 @@ function countFindings(message: AssistantMessage, files: ReadonlySet<string>, re
 	const calls = message.content.filter(block => block.type === "toolCall");
 	const call = calls[0];
 	if (
+		message.providerIncomplete ||
 		(message.stopReason !== "toolUse" && message.stopReason !== "stop") ||
 		calls.length !== 1 ||
 		call?.name !== SUBMIT
@@ -115,6 +124,29 @@ function countFindings(message: AssistantMessage, files: ReadonlySet<string>, re
 		throw new Error("Reviewer did not submit a complete structured result for this patch.");
 	}
 	return result.findings.length;
+}
+
+/** Match every patch section to the independently pinned file manifest, then keep the selected text. */
+function selectReviewPatch(patch: string, paths: ReadonlySet<string>, selected: ReadonlySet<string>): string {
+	if (!patch.startsWith("diff --git ") || Buffer.byteLength(patch) > MAX_PATCH_BYTES) {
+		throw new Error("Owner review requires a complete, nonempty patch within the size limit.");
+	}
+	const remaining = new Set(paths);
+	const filtered: string[] | undefined = selected.size < paths.size ? [] : undefined;
+	for (const section of splitPatchSections(patch)) {
+		const { oldPath, newPath } = parseGitDiffSectionPaths(section);
+		const path = newPath ?? oldPath;
+		if (path === undefined || !remaining.delete(path)) {
+			throw new Error("Owner review patch does not match the pinned GitHub file list.");
+		}
+		if (!selected.has(path)) continue;
+		if (/^(?:Binary files .* differ|GIT binary patch)$/m.test(section)) {
+			throw new Error("Owner review requires a complete text patch for every selected file.");
+		}
+		filtered?.push(section);
+	}
+	if (remaining.size !== 0) throw new Error("Owner review patch omits files from the pinned GitHub file list.");
+	return filtered ? filtered.join("") : patch;
 }
 
 /** Only native RPC admission can start a run; receipt state is neither transcript-backed nor replayed. */
@@ -133,9 +165,14 @@ export class RpcOwnerReview {
 		this.reset();
 		const controller = new AbortController();
 		this.#active = controller;
-		return this.#run(target, runId, method, controller).finally(() => {
-			if (this.#active === controller) this.#active = undefined;
-		});
+		return this.#run(target, runId, method, controller)
+			.catch(error => {
+				controller.signal.throwIfAborted();
+				throw error;
+			})
+			.finally(() => {
+				if (this.#active === controller) this.#active = undefined;
+			});
 	}
 
 	lookup(runId: string): Readonly<OwnerReviewReceiptEvent> | null {
@@ -171,25 +208,35 @@ export class RpcOwnerReview {
 		const revision = await this.runtime.resolveRevision(cwd, target, signal);
 		checkCurrent();
 		if (revision.head !== target.head) throw new Error("Pull request head changed before review.");
-		const patch = await this.runtime.loadPatch(cwd, target, revision.base, signal);
+		const paths = await this.runtime.comparePaths(cwd, target, revision, signal);
 		checkCurrent();
-		// These markers mean content is not present for analysis. Never convert a partial patch into a clean result.
-		if (!patch.startsWith("diff --git ") || /^(?:Binary files .* differ|GIT binary patch)$/m.test(patch)) {
-			throw new Error("Owner review requires a complete, nonempty text patch.");
-		}
-		const paths = new Set(parsePrUnifiedDiff(patch).files.map(file => file.path));
 		const delegate =
 			method === "ocr-delegate"
 				? await this.runtime.prepareDelegate(cwd, target.head, target.mergeBase, paths, signal)
 				: undefined;
 		checkCurrent();
 		if (delegate?.eligiblePaths.length === 0) throw new Error("OCR delegate selected no files for review.");
+		if (delegate?.excluded.some(file => file.reason === "secret_exclude")) {
+			throw new Error("OCR delegate excluded protected material; no review patch was loaded.");
+		}
+		// These exclusions can come from the mutable checkout. Do not let them reduce the pinned review.
+		if (delegate?.excluded.some(file => file.reason === "user_exclude" || file.reason === "gitignore")) {
+			throw new Error("OCR delegate exclusions depend on local policy; no review patch was loaded.");
+		}
+		const selectedPaths = delegate ? new Set(delegate.eligiblePaths) : paths;
+		const rawPatch = await this.runtime.loadPatch(cwd, target, revision.base, signal);
+		checkCurrent();
+		const patch = selectReviewPatch(rawPatch, paths, selectedPaths);
 		const result = await this.runtime.analyze({ runId, patch, delegate }, signal);
 		checkCurrent();
-		const openFindings = countFindings(result, paths, delegate !== undefined);
+		const openFindings = countFindings(result, selectedPaths, delegate !== undefined);
 		const latest = await this.runtime.resolveRevision(cwd, target, signal);
 		checkCurrent();
-		if (latest.head !== target.head || latest.base !== revision.base) {
+		if (
+			latest.head !== target.head ||
+			latest.base !== revision.base ||
+			latest.changedFiles !== revision.changedFiles
+		) {
 			throw new Error("Pull request revisions changed during review.");
 		}
 		const receipt: OwnerReviewReceiptEvent = {
@@ -221,6 +268,9 @@ async function resolveRevision(cwd: string, target: OwnerReviewTarget, signal: A
 		!isRecord(pr) ||
 		pr.state !== "open" ||
 		pr.number !== target.pullRequest ||
+		typeof pr.changed_files !== "number" ||
+		!Number.isSafeInteger(pr.changed_files) ||
+		pr.changed_files < 1 ||
 		!isRecord(pr.head) ||
 		typeof pr.head.sha !== "string" ||
 		!SHA.test(pr.head.sha) ||
@@ -233,18 +283,45 @@ async function resolveRevision(cwd: string, target: OwnerReviewTarget, signal: A
 	) {
 		throw new Error("GitHub did not return the requested open pull request and full revisions.");
 	}
-	return { head: pr.head.sha, base: pr.base.sha };
+	return { head: pr.head.sha, base: pr.base.sha, changedFiles: pr.changed_files };
 }
 
-async function loadPatch(cwd: string, target: OwnerReviewTarget, base: string, signal: AbortSignal): Promise<string> {
-	const repository = vcs.git(cwd);
-	if (!repository) throw new Error("Owner review requires a Git checkout with the PR commits present.");
-	const mergeBase = await repository.mergeBase(base, target.head, signal);
-	if (mergeBase !== target.mergeBase) throw new Error("The requested merge base does not match the PR revisions.");
-	return repository.diffText(
-		{ base: mergeBase, head: target.head, maxBytes: MAX_PATCH_BYTES, maxInputBytes: 16 * MAX_PATCH_BYTES },
+function compareArgs(target: OwnerReviewTarget, base: string): string[] {
+	return ["api", "--hostname", "github.com", `/repos/${target.repository}/compare/${base}...${target.head}`];
+}
+
+async function comparePaths(
+	cwd: string,
+	target: OwnerReviewTarget,
+	revision: PrRevision,
+	signal: AbortSignal,
+): Promise<ReadonlySet<string>> {
+	// Server comparison of immutable objects. Never substitute a worktree's object lookup or mutable PR diff.
+	const comparison = await github.json<unknown>(
+		cwd,
+		[...compareArgs(target, revision.base), "--jq", COMPARE_FILES],
 		signal,
+		{ repoProvided: true },
 	);
+	if (!isRecord(comparison) || comparison.mergeBase !== target.mergeBase) {
+		throw new Error("The requested merge base does not match the PR revisions.");
+	}
+	if (!Array.isArray(comparison.paths) || comparison.paths.length !== revision.changedFiles) {
+		throw new Error("GitHub did not return the full pinned file list.");
+	}
+	const paths = new Set<string>();
+	for (const item of comparison.paths) {
+		if (typeof item !== "string" || !item || paths.has(item)) throw new Error("Invalid pinned GitHub file list.");
+		paths.add(item);
+	}
+	return paths;
+}
+
+function loadPatch(cwd: string, target: OwnerReviewTarget, base: string, signal: AbortSignal): Promise<string> {
+	return github.text(cwd, [...compareArgs(target, base), "--header", "Accept: application/vnd.github.diff"], signal, {
+		repoProvided: true,
+		trimOutput: false,
+	});
 }
 
 async function analyzePatch(
@@ -255,7 +332,7 @@ async function analyzePatch(
 ): Promise<AssistantMessage> {
 	const maxReplyTokens = delegate ? 16384 : 8192;
 	const maxTokens = Math.min(maxReplyTokens, model.maxTokens ?? maxReplyTokens);
-	const manifest = delegate === undefined ? undefined : JSON.stringify(delegate);
+	const manifest = delegate && JSON.stringify({ eligiblePaths: delegate.eligiblePaths, rules: delegate.rules });
 	// Budget conservatively by bytes. Refuse rather than truncate or compact this input.
 	const inputBytes = Buffer.byteLength(patch) + (manifest === undefined ? 0 : Buffer.byteLength(manifest));
 	if (model.contextWindow === null || inputBytes + maxTokens + 2048 > model.contextWindow) {
@@ -292,17 +369,16 @@ async function analyzePatch(
 				tools: [tool],
 			}),
 			{
-				...session.prepareSimpleStreamOptions(
-					{
-						signal,
-						sessionId: requestSession,
-						apiKey: session.modelRegistry.resolver(model, session.sessionId),
-						maxTokens,
-						reasoning,
-						toolChoice: { type: "tool", name: SUBMIT },
-					},
-					model.provider,
+				// This request certifies its frozen input. Do not apply session hooks that can replace the payload.
+				signal,
+				sessionId: requestSession,
+				apiKey: session.modelRegistry.resolver(model, session.sessionId),
+				maxTokens,
+				maxInFlightRequests: validateProviderMaxInFlightRequests(
+					cfgProvidersMaxInFlightRequests.get(session.settings),
 				),
+				reasoning,
+				toolChoice: { type: "tool", name: SUBMIT },
 				onAttempt: message => {
 					costGate.record(message.usage.cost.total);
 					journal?.(message);
@@ -330,6 +406,7 @@ export function createRpcOwnerReview(session: AgentSession, emit: OwnerReviewRun
 			cwd: session.sessionManager.getCwd(),
 		}),
 		resolveRevision,
+		comparePaths,
 		loadPatch,
 		prepareDelegate: prepareOcrDelegateReview,
 		analyze: (input, signal) => {

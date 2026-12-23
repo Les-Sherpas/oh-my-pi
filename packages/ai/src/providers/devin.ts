@@ -574,8 +574,10 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 				});
 			}
 
+			const reachedMaxTokens = latestStopReason === StopReason.MAX_TOKENS;
+			if (reachedMaxTokens) output.providerIncomplete = true;
 			const doneReason: "stop" | "length" | "toolUse" =
-				toolBlocks.size > 0 ? "toolUse" : latestStopReason === StopReason.MAX_TOKENS ? "length" : "stop";
+				toolBlocks.size > 0 ? "toolUse" : reachedMaxTokens ? "length" : "stop";
 			output.stopReason = doneReason;
 
 			calculateUsageCost(cost, output.usage, output.timestamp);
