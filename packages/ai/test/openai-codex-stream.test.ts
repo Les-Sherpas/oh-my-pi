@@ -31,7 +31,7 @@ import type {
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, untilAborted } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
 import {
 	CHATGPT_BACKEND,
@@ -982,16 +982,25 @@ describe("openai-codex streaming", () => {
 
 	it("waits for caller abort when SSE streams only no-progress status events", async () => {
 		const controller = new AbortController();
+		const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(4_000)]);
+		const statusFrame = Promise.withResolvers<void>();
 		const stream = streamOpenAICodexResponses(createSseTestModel(), createCodexTestContext(), {
 			apiKey: createCodexTestToken(),
 			fetch: captureFetch(request => createNoProgressCodexSse(request.signal)),
-			signal: controller.signal,
+			onSseEvent: ({ data }) => {
+				if (JSON.parse(data).type === "response.in_progress") statusFrame.resolve();
+			},
+			signal,
 		});
 		for await (const event of stream) {
-			if (event.type === "toolcall_start") controller.abort();
+			if (event.type !== "toolcall_start") continue;
+			await untilAborted(signal, statusFrame.promise);
+			await scheduler.yield(); // Let the adapter process the status frame before interrupting the reader.
+			controller.abort();
 		}
 		const result = await stream.result();
 
+		expect(controller.signal.aborted).toBe(true);
 		expect(result.stopReason).toBe("aborted");
 		expect(result.errorMessage).not.toBe("OpenAI Codex SSE stream stalled while waiting for the next event");
 		expect(JSON.parse(JSON.stringify(result.content))).toEqual([
@@ -2553,13 +2562,21 @@ describe("openai-codex streaming", () => {
 
 	it("waits for caller abort when a prewarmed websocket is silent before its first event", async () => {
 		const controller = new AbortController();
-		const ws = installScriptedWebSocket(() => controller.abort());
+		const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(4_000)]);
+		const sent = Promise.withResolvers<MockWebSocket>();
+		const ws = installScriptedWebSocket(sent.resolve);
 		const fetchMock = captureFetch();
-		using options = wsSession("ws-idle-timeout-session", { fetch: fetchMock });
+		using options = wsSession("ws-idle-timeout-session", { fetch: fetchMock, signal });
 		const model = createCodexTestModel(CHATGPT_BACKEND);
 		await prewarmOpenAICodexResponses(model, options);
-		const result = await runCodex(model, createCodexTestContext(), { ...options, signal: controller.signal });
+		const prewarmed = ws.sockets[0];
+		const turn = runCodex(model, createCodexTestContext(), options);
+		const sendingSocket = await untilAborted(signal, sent.promise);
+		await scheduler.yield(); // Abort while the transport waits for a frame, not inside send().
+		controller.abort();
+		const result = await turn;
 
+		expect(sendingSocket).toBe(prewarmed);
 		expect(ws.requests.length).toBeGreaterThanOrEqual(1);
 		expect(result.stopReason).toBe("aborted");
 		expect(fetchMock.requests).toHaveLength(0);

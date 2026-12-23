@@ -600,10 +600,14 @@ globalThis.WebSocket = class {
 
 			const raceReceipts: Frame[] = [];
 			await Bun.write(delayNavigation, "");
-			const usageCount = async () =>
-				parseSessionEntries(await Bun.file(journalPath).text()).filter(
-					entry => entry.type === "model_usage" && entry.purpose === "owner-review",
-				).length;
+			const usageCount = () =>
+				untilAborted(
+					deadline,
+					async () =>
+						parseSessionEntries(await Bun.file(journalPath).text()).filter(
+							entry => entry.type === "model_usage" && entry.purpose === "owner-review",
+						).length,
+				);
 			for (const race of navigationRaces) {
 				const racedRunId = await start(race.name);
 				await untilAborted(deadline, race.entered.promise);
@@ -625,15 +629,12 @@ globalThis.WebSocket = class {
 				// Wait for persisted usage before answering the navigation confirmation. Darwin can miss the file event.
 				const before = await usageCount();
 				race.finish.resolve();
-				for (;;) {
-					const count = await usageCount();
-					if (deadline.aborted) {
-						throw new Error(`${race.name}: review usage did not advance (${before} → ${count})`, {
-							cause: deadline.reason,
-						});
-					}
-					if (count > before) break;
-					await Bun.sleep(10);
+				let count = before;
+				try {
+					while ((count = await usageCount()) <= before) await Bun.sleep(10);
+				} catch (cause) {
+					if (!deadline.aborted) throw cause;
+					throw new Error(`${race.name}: review usage did not advance (${before} → ${count})`, { cause });
 				}
 				child.stdin.write(
 					`${JSON.stringify({ type: "extension_ui_response", id: confirm.id, confirmed: race.commit })}\n`,
