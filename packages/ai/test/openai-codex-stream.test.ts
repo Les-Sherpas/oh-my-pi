@@ -2630,14 +2630,18 @@ describe("openai-codex streaming", () => {
 		try {
 			await untilAborted(deadline, prewarm);
 			const prewarmed = ws.sockets[0];
+			const connection = getCodexProviderSessionState(options.providerSessionState)
+				?.webSocketSessions.values()
+				.next().value?.connection;
 			expect(prewarmed?.readyState).toBe(MockWebSocket.OPEN);
 			const turn = runCodex(model, createCodexTestContext(), options);
 			pending = turn;
 			const sendingSocket = await waitForCodexFixtureMilestone(deadline, turn, sent.promise, "the WebSocket send");
 			await scheduler.yield(); // Abort while the transport waits for a frame, not inside send().
 			expect(sendingSocket).toBe(prewarmed);
-			// A retryable receive failure closes this attempt before reconnect backoff.
 			expect(sendingSocket.readyState).toBe(MockWebSocket.OPEN);
+			// A provider retry can leave the socket open, but releases the receive attempt before backoff.
+			expect(connection?.hasActiveRequest()).toBe(true);
 			controller.abort(abortReason);
 			const result = await untilAborted(deadline, turn);
 

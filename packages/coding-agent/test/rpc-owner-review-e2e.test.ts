@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { redactSensitiveCredentials, withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type } from "@oh-my-pi/omptype";
@@ -362,7 +363,12 @@ globalThis.WebSocket = class {
 				stderr: "pipe",
 			},
 		);
-		const stderr = new Response(child.stderr).text();
+		const stderr = new Response(child.stderr).text().then(text => {
+			const clean = Bun.stripANSI(text).replaceAll(temp.path(), "<fixture>").replaceAll(AUTH_TOKEN, "[redacted]");
+			return withCredentialRedaction(true, () => redactSensitiveCredentials(clean))
+				.slice(-2048)
+				.trim();
+		});
 		const frames = readJsonl<Frame>(child.stdout, deadline);
 		const receipts: Frame[] = [];
 		const seenFailures: unknown[] = [];
@@ -600,9 +606,12 @@ globalThis.WebSocket = class {
 
 			const raceReceipts: Frame[] = [];
 			await Bun.write(delayNavigation, "");
+			const childExit = new AbortController();
+			void child.exited.then(code => childExit.abort(code));
+			const journalDeadline = AbortSignal.any([deadline, childExit.signal]);
 			const usageCount = () =>
 				untilAborted(
-					deadline,
+					journalDeadline,
 					async () =>
 						parseSessionEntries(await Bun.file(journalPath).text()).filter(
 							entry => entry.type === "model_usage" && entry.purpose === "owner-review",
@@ -627,14 +636,29 @@ globalThis.WebSocket = class {
 
 				expect(confirm).toMatchObject({ type: "extension_ui_request", method: "confirm" });
 				// Wait for persisted usage before answering the navigation confirmation. Darwin can miss the file event.
-				const before = await usageCount();
-				race.finish.resolve();
-				let count = before;
+				let before: number | undefined;
+				let count: number | undefined;
 				try {
+					before = count = await usageCount();
+					race.finish.resolve();
 					while ((count = await usageCount()) <= before) await Bun.sleep(10);
 				} catch (cause) {
+					if (childExit.signal.aborted) {
+						const diagnostic = await untilAborted(deadline, stderr).catch(() => "<stderr unavailable>");
+						throw new Error(
+							`RPC exited (${await child.exited}) awaiting ${race.name} review usage: ${diagnostic}`,
+							{
+								cause,
+							},
+						);
+					}
 					if (!deadline.aborted) throw cause;
-					throw new Error(`${race.name}: review usage did not advance (${before} → ${count})`, { cause });
+					throw new Error(
+						`${race.name}: review usage did not advance (${before ?? "unread"} → ${count ?? "unread"})`,
+						{
+							cause,
+						},
+					);
 				}
 				child.stdin.write(
 					`${JSON.stringify({ type: "extension_ui_response", id: confirm.id, confirmed: race.commit })}\n`,
