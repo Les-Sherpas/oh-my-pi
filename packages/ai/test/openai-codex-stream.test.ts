@@ -981,6 +981,7 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("waits for caller abort when SSE streams only no-progress status events", async () => {
+		const abortReason = "Interrupted by SSE caller";
 		const controller = new AbortController();
 		const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(4_000)]);
 		const statusFrame = Promise.withResolvers<void>();
@@ -992,17 +993,23 @@ describe("openai-codex streaming", () => {
 			},
 			signal,
 		});
-		for await (const event of stream) {
-			if (event.type !== "toolcall_start") continue;
-			await untilAborted(signal, statusFrame.promise);
-			await scheduler.yield(); // Let the adapter process the status frame before interrupting the reader.
+		const turn = stream.result();
+		try {
+			for await (const event of stream) {
+				if (event.type !== "toolcall_start") continue;
+				await untilAborted(signal, statusFrame.promise);
+				await scheduler.yield(); // Let the adapter process the status frame before interrupting the reader.
+				controller.abort(abortReason);
+			}
+		} catch (error) {
 			controller.abort();
+			await Promise.allSettled([turn]);
+			throw error;
 		}
-		const result = await stream.result();
+		const result = await turn;
 
-		expect(controller.signal.aborted).toBe(true);
 		expect(result.stopReason).toBe("aborted");
-		expect(result.errorMessage).not.toBe("OpenAI Codex SSE stream stalled while waiting for the next event");
+		expect(result.errorMessage).toBe(abortReason);
 		expect(JSON.parse(JSON.stringify(result.content))).toEqual([
 			{ type: "toolCall", id: "call_stalled|fc_stalled", name: "todo", arguments: {} },
 		]);
@@ -2561,6 +2568,7 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("waits for caller abort when a prewarmed websocket is silent before its first event", async () => {
+		const abortReason = "Interrupted by WebSocket caller";
 		const controller = new AbortController();
 		const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(4_000)]);
 		const sent = Promise.withResolvers<MockWebSocket>();
@@ -2571,14 +2579,22 @@ describe("openai-codex streaming", () => {
 		await prewarmOpenAICodexResponses(model, options);
 		const prewarmed = ws.sockets[0];
 		const turn = runCodex(model, createCodexTestContext(), options);
-		const sendingSocket = await untilAborted(signal, sent.promise);
-		await scheduler.yield(); // Abort while the transport waits for a frame, not inside send().
-		controller.abort();
+		let sendingSocket: MockWebSocket;
+		try {
+			sendingSocket = await untilAborted(signal, sent.promise);
+			await scheduler.yield(); // Abort while the transport waits for a frame, not inside send().
+			controller.abort(abortReason);
+		} catch (error) {
+			controller.abort();
+			await Promise.allSettled([turn]);
+			throw error;
+		}
 		const result = await turn;
 
 		expect(sendingSocket).toBe(prewarmed);
 		expect(ws.requests.length).toBeGreaterThanOrEqual(1);
 		expect(result.stopReason).toBe("aborted");
+		expect(result.errorMessage).toBe(abortReason);
 		expect(fetchMock.requests).toHaveLength(0);
 	});
 
