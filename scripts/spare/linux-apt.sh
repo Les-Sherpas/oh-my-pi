@@ -4,23 +4,16 @@
 # (.github/workflows/fork-release.yml, job linux: linux-deb.sh attaches omp_<version>_{amd64,arm64}.deb to the tap
 # release omp-<tag> of Les-Sherpas/homebrew-tap); this script downloads them from that release. GitHub-hosted runners
 # cannot reach the credential broker, which serves the tailnet alone, so the apt publish runs on a Woodpecker agent.
-# Twins: the mimic repository's .woodpecker/scripts/linux-apt.sh (suite mimic, mimic-proxyd) and the overlord repository's
-# (suite overlord, overlord, amd64 only): the same logic, only the suite, package, architectures, tag parsing and the
-# release the debs come from differ; a change to the publish belongs there too.
+# Related publishers: mimic's .woodpecker/scripts/linux-apt.sh and overlord's scripts/ci/linux-apt.sh.
 #
 # The repository is the bucket APT_BUCKET (sherpas-apt, eu-west-3, private, served through CloudFront). Its pool/<suite>/
-# holds the debs; this script syncs the pool down, adds the new debs, keeps the newest five versions per package and
-# architecture, rebuilds the indexes (Packages, Packages.gz per architecture; Release), has them signed (InRelease, and
-# Release.gpg detached and armored), then publishes in an order that never leaves cached indexes pointing at a missing
-# deb: the pool without --delete, dists/, a check, the invalidation (waited for), and only then the removal of the pruned
-# debs from the pool. A deb already in the pool is replaced, so re-running for the same tag is harmless.
-# Two publishes on the same suite at once can each upload indexes that lack the other's deb: after the dists upload the
-# script reads back each architecture's Packages from the bucket and fails if the new deb is not listed (a lost race is
-# then visible, and re-running the pipeline fixes it).
+# holds immutable debs. The indexes list the newest five versions per package and architecture plus the published tag.
+# This script uploads the pool before the signed indexes, checks both indexes, then waits for /dists invalidation.
+# Concurrent publishes can replace each other's indexes: the read-back detects a missing new deb at that point, but
+# another publish can still replace the indexes later. Never delete remote pool objects here: an overlapping backfill
+# can publish an index that names an old deb even after the invalidation completes.
 # Retention sorts versions with sort -V, which orders the fork's X.Y.Z-spare.N versions as dpkg does.
-# Debs are immutable: a deb's name carries its package, version and architecture, so a publish never replaces one, and a
-# deb of that name already in the pool with other content fails the run (a packaging change needs a new version). Only
-# /dists is invalidated: no pool object changes under a cached index, and the pruned debs are removed only after it.
+# A deb already in the pool with the same name must have the same bytes; changed content needs a new version.
 # It runs on the pushed v<upstream>-spare.<n> tag alone: the broker signs only for a tag pipeline, and only a tag that
 # points at a commit of les-sherpas (CI_COMMIT_TAG and CI_COMMIT_SHA, which `sesame apt-sign` sends). The tag starts this
 # pipeline and fork-release.yml at once, so unless the release already holds both debs, it follows fork-release.yml's
@@ -138,24 +131,19 @@ for arch in $arches; do
   cp "$deb" "$pool/"
 done
 
-# Retention: the newest five versions of each package and architecture stay, and so does every deb of the version being
-# published, so a backfilled older tag keeps its own. The rest leave the local pool now and the bucket after the publish;
-# their names go to $work/pruned, NUL-separated.
+# Index retention: prune only the local copy. Always keep the published version so a backfilled older tag is indexed.
 inventory="$work/inventory"
 : > "$inventory"
 for deb in "$pool"/*.deb; do
   printf '%s\t%s\t%s\t%s\n' "$(dpkg-deb -f "$deb" Package)" "$(dpkg-deb -f "$deb" Architecture)" \
     "$(dpkg-deb -f "$deb" Version)" "$(basename "$deb")" >> "$inventory"
 done
-pruned="$work/pruned"
-: > "$pruned"
 prev="" rank=0
 while IFS=$'\t' read -r pkg arch ver name; do
   if [ "$pkg $arch" != "$prev" ]; then prev="$pkg $arch" rank=0; fi
   rank=$((rank + 1))
   if [ "$rank" -gt 5 ] && [ "$ver" != "$version" ]; then
     rm -f -- "$pool/$name"
-    printf '%s\0' "$name" >> "$pruned"
   fi
 done < <(sort -t$'\t' -k1,1 -k2,2 -k3,3Vr "$inventory")
 
@@ -203,8 +191,7 @@ cat "dists/$suite/Release"
 echo "== pool/$suite"
 ls -l "pool/$suite"
 
-# The pool first, without --delete: a client that reads the new indexes finds their debs already there, and the old
-# indexes still cached by CloudFront keep finding theirs.
+# Publish the pool first, without --delete: new, cached, and overlapping backfill indexes must all resolve.
 aws s3 sync --no-progress "pool/$suite/" "s3://$APT_BUCKET/pool/$suite/"
 aws s3 sync --no-progress "dists/$suite/" "s3://$APT_BUCKET/dists/$suite/" --delete
 # Another publish may have uploaded its own indexes in between: the bucket must list the new debs.
@@ -225,9 +212,4 @@ done
 invalidation="$(aws cloudfront create-invalidation --distribution-id "$APT_DISTRIBUTION_ID" --paths "/dists/$suite/*" \
   --query Invalidation.Id --output text)"
 aws cloudfront wait invalidation-completed --distribution-id "$APT_DISTRIBUTION_ID" --id "$invalidation"
-# Only now, with no cached index naming them, do the debs pruned above leave the bucket: exactly those keys, so a deb a
-# concurrent publish added survives.
-while IFS= read -r -d '' name; do
-  aws s3 rm --no-progress "s3://$APT_BUCKET/pool/$suite/$name"
-done < "$pruned"
 echo "published $package $version to $suite"
