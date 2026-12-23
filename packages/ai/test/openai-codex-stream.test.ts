@@ -31,7 +31,7 @@ import type {
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, untilAborted } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
 import {
 	CHATGPT_BACKEND,
@@ -107,6 +107,35 @@ async function runCodexSseEvents(events: unknown[], context = createCodexTestCon
 	const emitted: AssistantMessageEvent[] = [];
 	for await (const event of stream) emitted.push(event);
 	return { result: await stream.result(), emitted, requests: fetchImpl.requests };
+}
+
+function waitForCodexFixtureMilestone<T>(
+	deadline: AbortSignal,
+	turn: Promise<AssistantMessage>,
+	milestone: Promise<T>,
+	description: string,
+): Promise<T> {
+	return untilAborted(
+		deadline,
+		Promise.race([
+			milestone,
+			turn.then(({ stopReason, errorMessage }) => {
+				const detail = errorMessage ? `: ${errorMessage}` : "";
+				throw new Error(`Codex turn ended (${stopReason}) before ${description}${detail}`);
+			}),
+		]),
+	);
+}
+
+async function rethrowAfterCodexFixtureCleanup(error: unknown, ...pending: Promise<unknown>[]): Promise<never> {
+	try {
+		// The operation gets 4 s; give failed fixtures a separate, bounded join before Bun's 5 s test timeout.
+		await untilAborted(AbortSignal.timeout(500), Promise.allSettled(pending));
+	} catch (cause) {
+		const cleanupError = new Error("Codex test fixture did not settle after closing", { cause });
+		throw new AggregateError([error, cleanupError], "Codex test and cleanup failed", { cause: error });
+	}
+	throw error;
 }
 
 /** Streams one Codex request over a websocket that answers it with `event`. */
@@ -981,18 +1010,52 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("waits for caller abort when SSE streams only no-progress status events", async () => {
+		const abortReason = "Interrupted by SSE caller";
 		const controller = new AbortController();
-		setTimeout(() => controller.abort(), 30);
-		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
-			fetch: captureFetch(request => createNoProgressCodexSse(request.signal)),
-			signal: controller.signal,
+		const fixture = new AbortController();
+		const deadline = AbortSignal.timeout(4_000);
+		const signal = AbortSignal.any([controller.signal, deadline]);
+		const statusFrame = Promise.withResolvers<void>();
+		let toolStarted = false;
+		const stream = streamOpenAICodexResponses(createSseTestModel(), createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			fetch: captureFetch(({ signal: requestSignal }) =>
+				createNoProgressCodexSse(requestSignal ? AbortSignal.any([requestSignal, fixture.signal]) : fixture.signal),
+			),
+			onSseEvent: ({ data }) => {
+				if (toolStarted && JSON.parse(data).type === "response.in_progress") statusFrame.resolve();
+			},
+			signal,
 		});
+		const turn = stream.result();
+		const toolStart = (async () => {
+			for await (const event of stream) {
+				if (event.type !== "toolcall_start") continue;
+				toolStarted = true;
+				return;
+			}
+		})();
+		try {
+			await waitForCodexFixtureMilestone(
+				deadline,
+				turn,
+				Promise.all([toolStart, statusFrame.promise]),
+				"an SSE status frame after toolcall_start",
+			);
+			await scheduler.yield(); // Let the adapter process the status frame before interrupting the reader.
+			controller.abort(abortReason);
+			const result = await untilAborted(deadline, turn);
 
-		expect(result.stopReason).toBe("aborted");
-		expect(result.errorMessage).not.toBe("OpenAI Codex SSE stream stalled while waiting for the next event");
-		expect(JSON.parse(JSON.stringify(result.content))).toEqual([
-			{ type: "toolCall", id: "call_stalled|fc_stalled", name: "todo", arguments: {} },
-		]);
+			expect(result.stopReason).toBe("aborted");
+			expect(result.errorMessage).toBe(abortReason);
+			expect(JSON.parse(JSON.stringify(result.content))).toEqual([
+				{ type: "toolCall", id: "call_stalled|fc_stalled", name: "todo", arguments: {} },
+			]);
+		} catch (error) {
+			fixture.abort();
+			controller.abort();
+			await rethrowAfterCodexFixtureCleanup(error, toolStart, turn);
+		}
 	});
 
 	it.each(["sse", "websocket"] as const)(
@@ -2548,18 +2611,74 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("waits for caller abort when a prewarmed websocket is silent before its first event", async () => {
-		const ws = installScriptedWebSocket(() => {});
-		const fetchMock = captureFetch();
+		const abortReason = "Interrupted by WebSocket caller";
 		const controller = new AbortController();
-		using options = wsSession("ws-idle-timeout-session", { fetch: fetchMock });
+		const deadline = AbortSignal.timeout(4_000);
+		const signal = AbortSignal.any([controller.signal, deadline]);
+		const sent = Promise.withResolvers<MockWebSocket>();
+		const ws = installScriptedWebSocket(sent.resolve);
+		const fetchMock = captureFetch();
 		const model = createCodexTestModel(CHATGPT_BACKEND);
-		await prewarmOpenAICodexResponses(model, options);
-		setTimeout(() => controller.abort(), 30);
-		const result = await runCodex(model, createCodexTestContext(), { ...options, signal: controller.signal });
+		// The channel registers its pending receive before arming this timer. It cannot beat the test deadline.
+		const firstEventTimeoutMs = 10_001;
+		const receiveArmed = Promise.withResolvers<void>();
+		const realSetTimeout = globalThis.setTimeout;
+		const receiveTimer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			fn: () => void,
+			delay?: number,
+			...args: unknown[]
+		) => {
+			const timer = realSetTimeout(fn, delay, ...args);
+			if (delay === firstEventTimeoutMs) {
+				timer.unref();
+				receiveArmed.resolve();
+			}
+			return timer;
+		}) as typeof setTimeout);
+		using options = wsSession("ws-idle-timeout-session", {
+			fetch: fetchMock,
+			signal,
+			streamFirstEventTimeoutMs: firstEventTimeoutMs,
+		});
+		const prewarm = prewarmOpenAICodexResponses(model, options);
+		let pending: Promise<unknown> = prewarm;
+		try {
+			await untilAborted(deadline, prewarm);
+			const prewarmed = ws.sockets[0];
+			const connection = getCodexProviderSessionState(options.providerSessionState)
+				?.webSocketSessions.values()
+				.next().value?.connection;
+			expect(prewarmed?.readyState).toBe(MockWebSocket.OPEN);
+			const turn = runCodex(model, createCodexTestContext(), options);
+			pending = turn;
+			const [sendingSocket] = await waitForCodexFixtureMilestone(
+				deadline,
+				turn,
+				Promise.all([sent.promise, receiveArmed.promise]),
+				"the first WebSocket receive",
+			);
+			expect(sendingSocket).toBe(prewarmed);
+			expect(sendingSocket.readyState).toBe(MockWebSocket.OPEN);
+			// A provider retry can leave the socket open or start a new receive on it.
+			expect(connection?.hasActiveRequest()).toBe(true);
+			expect(ws.requests).toHaveLength(1);
+			controller.abort(abortReason);
+			const result = await untilAborted(deadline, turn);
 
-		expect(ws.requests.length).toBeGreaterThanOrEqual(1);
-		expect(result.stopReason).toBe("aborted");
-		expect(fetchMock.requests).toHaveLength(0);
+			expect(ws.requests).toHaveLength(1);
+			expect(result.stopReason).toBe("aborted");
+			expect(result.errorMessage).toBe(abortReason);
+			expect(fetchMock.requests).toHaveLength(0);
+		} catch (error) {
+			for (const socket of ws.sockets) {
+				socket.close();
+				socket.emit("close", new CloseEvent("close", { code: 1000 }));
+			}
+			controller.abort();
+			await rethrowAfterCodexFixtureCleanup(error, pending);
+		} finally {
+			receiveTimer.mockRestore();
+		}
 	});
 
 	const stalledCall = (id: string, args = "") =>

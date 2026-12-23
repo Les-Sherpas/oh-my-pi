@@ -362,7 +362,17 @@ globalThis.WebSocket = class {
 				stderr: "pipe",
 			},
 		);
-		const stderr = new Response(child.stderr).text();
+		const stderrLimit = 64 * 1024;
+		let stderrBytes = 0;
+		const stderr = child.stderr.pipeTo(
+			new WritableStream<Uint8Array>({
+				write(chunk) {
+					stderrBytes = Math.min(stderrBytes + chunk.byteLength, stderrLimit + 1);
+				},
+			}),
+		);
+		const stderrSummary = () =>
+			`stderr discarded (${stderrBytes > stderrLimit ? `>${stderrLimit}` : stderrBytes} bytes observed)`;
 		const frames = readJsonl<Frame>(child.stdout, deadline);
 		const receipts: Frame[] = [];
 		const seenFailures: unknown[] = [];
@@ -381,7 +391,9 @@ globalThis.WebSocket = class {
 				const { done, value } = await frames.next();
 				if (done) {
 					child.kill("SIGKILL");
-					throw new Error(`RPC ${deadline.aborted ? "timed out" : "closed"} awaiting ${label}: ${await stderr}`);
+					throw new Error(
+						`RPC ${deadline.aborted ? "timed out" : "closed"} awaiting ${label}; ${stderrSummary()}`,
+					);
 				}
 				observe(value);
 				if (matches(value)) return value;
@@ -600,13 +612,28 @@ globalThis.WebSocket = class {
 
 			const raceReceipts: Frame[] = [];
 			await Bun.write(delayNavigation, "");
-			const usageCount = async () =>
-				parseSessionEntries(await Bun.file(journalPath).text()).filter(
-					entry => entry.type === "model_usage" && entry.purpose === "owner-review",
-				).length;
+			const childExit = new AbortController();
+			void child.exited.then(code => childExit.abort(code));
+			const raceDeadline = AbortSignal.any([deadline, childExit.signal]);
+			const awaitRace = async <T>(label: string, pending: Promise<T> | (() => Promise<T>)): Promise<T> => {
+				try {
+					return await untilAborted(raceDeadline, pending);
+				} catch (cause) {
+					if (!childExit.signal.aborted) throw cause;
+					throw new Error(`RPC exited (${await child.exited}) awaiting ${label}; ${stderrSummary()}`, { cause });
+				}
+			};
+			const usageCount = (label: string) =>
+				awaitRace(
+					label,
+					async () =>
+						parseSessionEntries(await Bun.file(journalPath).text()).filter(
+							entry => entry.type === "model_usage" && entry.purpose === "owner-review",
+						).length,
+				);
 			for (const race of navigationRaces) {
 				const racedRunId = await start(race.name);
-				await untilAborted(deadline, race.entered.promise);
+				await awaitRace(`${race.name} provider entry`, race.entered.promise);
 				const navId = `${race.name}-navigation`;
 				const targetLeaf = race.extension && race.commit ? activeLeaf : earlierLeaf;
 				const navigation = race.extension
@@ -622,16 +649,23 @@ globalThis.WebSocket = class {
 				);
 
 				expect(confirm).toMatchObject({ type: "extension_ui_request", method: "confirm" });
-				// Wait for the real side turn to append usage while the navigation is still vetoable.
-				const before = await usageCount();
-				const journalWritten = (async () => {
-					for await (const _event of fs.watch(journalPath, { signal: deadline })) {
-						if ((await usageCount()) > before) return;
-					}
-					throw new Error("Review usage did not settle during navigation");
-				})();
-				race.finish.resolve();
-				await journalWritten;
+				// Wait for persisted usage before answering the navigation confirmation. Darwin can miss the file event.
+				const usage = `${race.name} review usage`;
+				let before: number | undefined;
+				let count: number | undefined;
+				try {
+					before = count = await usageCount(usage);
+					race.finish.resolve();
+					while ((count = await usageCount(usage)) <= before) await Bun.sleep(10);
+				} catch (cause) {
+					if (childExit.signal.aborted || !deadline.aborted) throw cause;
+					throw new Error(
+						`${race.name}: review usage did not advance (${before ?? "unread"} → ${count ?? "unread"})`,
+						{
+							cause,
+						},
+					);
+				}
 				child.stdin.write(
 					`${JSON.stringify({ type: "extension_ui_response", id: confirm.id, confirmed: race.commit })}\n`,
 				);
@@ -717,7 +751,7 @@ globalThis.WebSocket = class {
 			expect(providerCalls).toBe(replyKinds.length);
 			await child.stdin.end();
 			for await (const frame of frames) observe(frame);
-			expect(await untilAborted(deadline, child.exited), await stderr).toBe(0);
+			expect(await untilAborted(deadline, child.exited), stderrSummary()).toBe(0);
 			expect(providerCalls).toBe(replyKinds.length);
 			expect(receipts).toEqual([receipt, treeReceipt, findingsReceipt, ...raceReceipts]);
 			expect(seenFailures).toEqual(expectedFailures);
