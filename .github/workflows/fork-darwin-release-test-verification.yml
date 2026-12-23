@@ -1,0 +1,36 @@
+name: fork Darwin release test verification
+
+on:
+  push:
+    branches: [diagnostic/omp-darwin-release-test-gate-verify]
+
+permissions:
+  contents: read
+
+jobs:
+  focused-tests:
+    if: github.repository == 'Les-Sherpas/oh-my-pi' && github.ref == 'refs/heads/diagnostic/omp-darwin-release-test-gate-verify'
+    runs-on: macos-15
+    timeout-minutes: 8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: c87460482a7ddda99b33a83dee37b7591551d5ff
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.5.0'
+      - name: Prepare exact corrected checkout
+        run: |
+          test "$(git rev-parse HEAD)" = 'c87460482a7ddda99b33a83dee37b7591551d5ff'
+          bun install --frozen-lockfile
+          bun scripts/spare/fetch-natives.ts
+      - name: Verify the three repaired Darwin cases
+        run: >-
+          bun scripts/hermetic-test-env.ts bun test
+          packages/ai/test/openai-codex-stream.test.ts
+          packages/coding-agent/test/rpc-owner-review-e2e.test.ts
+          -t 'waits for caller abort when (SSE streams only|a prewarmed websocket)|receipts over real RPC stdio'
