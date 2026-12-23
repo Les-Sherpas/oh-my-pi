@@ -43,7 +43,7 @@ session.agent.streamFn = createMockModel({
 		content: ["Main answer."],
 	}),
 }).stream;
-session.runEphemeralTurn = async () => {
+session.runEphemeralTurn = async ({ onUsage }) => {
 	fs.appendFileSync(path.join(cwd, "ephemeral-turns"), "turn\n");
 	const replyText = "run the tests\nshow the diff";
 	const assistantMessage = {
@@ -63,6 +63,7 @@ session.runEphemeralTurn = async () => {
 		stopReason: "stop" as const,
 		timestamp: Date.now(),
 	};
+	onUsage?.(assistantMessage);
 	return { replyText, assistantMessage, messages: [assistantMessage] };
 };
 await runRpcMode(session);

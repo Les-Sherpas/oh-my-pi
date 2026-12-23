@@ -216,6 +216,30 @@ describe("buildSystemPrompt sources", () => {
 		]);
 	});
 
+	it("keeps catalog spans at an instruction's anchor and file spans off duplicate fallback text", async () => {
+		using dir = TempDir.createSync("omp-prompt-sources-model-instruction-");
+		const appendFile = dir.join("APPEND.md");
+		const repeated = "Shared instruction content";
+		fs.writeFileSync(appendFile, repeated);
+		const result = await build(dir.path(), {
+			systemPromptTemplate: "{% block general %}\n{{toolCommandDocs}}\n{% endblock %}",
+			toolCommandDocs: repeated,
+			appendSystemPrompt: appendFile,
+			modelInstructions: [
+				{ at: "general", text: repeated },
+				{ at: "critical", text: repeated },
+			],
+		});
+		const sources = result.sources!;
+		const catalog = sources.sources.find(source => source.kind === "tool-commands")!;
+		expect(catalog.start).toBe(result.systemPrompt[0].indexOf(repeated));
+		expect(result.systemPrompt[0].lastIndexOf(repeated)).toBeGreaterThan(catalog.end);
+		const append = sources.sources.find(source => source.kind === "append-prompt" && source.path === appendFile)!;
+		const project = result.systemPrompt[append.block];
+		expect(append.start).toBe(project.indexOf(repeated));
+		expect(project.lastIndexOf(repeated)).toBeGreaterThan(append.end);
+	});
+
 	it("labels a skill that fills a loop-only template as the skill, not the template", async () => {
 		using dir = TempDir.createSync("omp-prompt-sources-loop-");
 		const result = await build(dir.path(), {

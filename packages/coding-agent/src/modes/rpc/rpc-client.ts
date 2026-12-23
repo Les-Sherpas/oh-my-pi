@@ -48,6 +48,7 @@ import type {
 	RpcHostToolResult,
 	RpcHostToolUpdate,
 	RpcLiveFrame,
+	RpcLoopUpdatedFrame,
 	RpcNavigateTreeResult,
 	RpcOpenSessionResult,
 	RpcPromptResultFrame,
@@ -189,6 +190,7 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	ttsr_triggered: true,
 	todo_reminder: true,
 	todo_auto_clear: true,
+	todo_updated: true,
 	irc_message: true,
 	notice: true,
 	thinking_level_changed: true,
@@ -270,6 +272,7 @@ function isRpcLiveFrame(value: unknown): value is RpcLiveFrame {
 const DICTATION_FRAME_TYPES: Record<string, true> = {
 	dictation_state: true,
 	dictation_transcript: true,
+	dictation_levels: true,
 	dictation_end: true,
 };
 
@@ -289,6 +292,10 @@ function isRpcBtwDeltaFrame(value: unknown): value is RpcBtwDeltaFrame {
 		typeof value.recordId === "string" &&
 		typeof value.delta === "string"
 	);
+}
+
+function isRpcLoopUpdatedFrame(value: unknown): value is RpcLoopUpdatedFrame {
+	return isRecord(value) && value.type === "loop_updated" && (value.loop === null || isRecord(value.loop));
 }
 
 function isRpcBtwRecordFrame(value: unknown): value is RpcBtwRecordFrame {
@@ -368,6 +375,7 @@ export class RpcClient {
 	#availableCommandsUpdateListeners = new Set<RpcAvailableCommandsUpdateListener>();
 	#btwDeltaListeners = new Set<(frame: RpcBtwDeltaFrame) => void>();
 	#btwRecordListeners = new Set<(record: RpcBtwHistoryRecord, inject?: string) => void>();
+	#loopUpdatedListeners = new Set<(loop: RpcLoopUpdatedFrame["loop"]) => void>();
 	#composerPredictionListeners = new Set<(choices: readonly string[] | null) => void>();
 	#promptResultListeners = new Set<RpcPromptResultListener>();
 	#sessionSettledListeners = new Set<RpcSessionSettledListener>();
@@ -696,6 +704,12 @@ export class RpcClient {
 		return () => this.#btwDeltaListeners.delete(listener);
 	}
 
+	/** Subscribe to `loop_updated` frames: loop mode's new state, or `null` once it ended. */
+	onLoopUpdated(listener: (loop: RpcLoopUpdatedFrame["loop"]) => void): () => void {
+		this.#loopUpdatedListeners.add(listener);
+		return () => this.#loopUpdatedListeners.delete(listener);
+	}
+
 	/**
 	 * Subscribe to `btw_record` frames: a side question's full record on every lifecycle change,
 	 * plus the steering prompt parsed from a completed `inject` turn's `<inject>` block.
@@ -741,7 +755,7 @@ export class RpcClient {
 		};
 	}
 
-	/** Subscribe to draft-only dictation state, full preview, and terminal frames. */
+	/** Subscribe to draft-only dictation state, full preview, microphone level, and terminal frames. */
 	onDictation(listener: RpcDictationListener): () => void {
 		this.#dictationListeners.add(listener);
 		return () => {
@@ -1778,6 +1792,11 @@ export class RpcClient {
 
 		if (isRpcBtwRecordFrame(data)) {
 			for (const listener of this.#btwRecordListeners) listener(data.record, data.inject);
+			return;
+		}
+
+		if (isRpcLoopUpdatedFrame(data)) {
+			for (const listener of this.#loopUpdatedListeners) listener(data.loop);
 			return;
 		}
 

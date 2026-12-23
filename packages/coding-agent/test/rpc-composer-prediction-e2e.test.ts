@@ -63,6 +63,54 @@ describe("RPC composer predictions", () => {
 		expect(await rpc.getComposerPrediction()).toBeNull();
 	}, 30_000);
 
+	test("bills one offer after a loop settles, none between its turns", async () => {
+		const { rpc, offers, offerCount, sideTurns } = await start();
+		expect(await rpc.getComposerPrediction()).toBeNull();
+
+		await rpc.prompt("/loop 2 say hello");
+		await rpc.waitForSettled();
+		await offerCount(1);
+
+		expect((await rpc.getState()).loop).toBeNull();
+		expect(offers).toEqual([["run the tests", "show the diff"]]);
+		expect(await sideTurns()).toBe(1);
+	}, 30_000);
+
+	test("restores a journaled offer when a pending loop ends after navigating back", async () => {
+		const { rpc, offers, offerCount, sideTurns } = await start();
+		await rpc.getComposerPrediction();
+		await rpc.prompt("hello");
+		await offerCount(1);
+		const entryId = (await rpc.getEntries()).entries.findLast(entry => entry.type === "model_usage")!.id;
+
+		const conditionStarted = Promise.withResolvers<void>();
+		const halt = Promise.withResolvers<void>();
+		await using gate = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			async fetch() {
+				conditionStarted.resolve();
+				await halt.promise;
+				return new Response(null, { status: 409 });
+			},
+		});
+		await Bun.write(
+			path.join(directory!, "loop-condition.ts"),
+			`process.exit((await fetch(${JSON.stringify(gate.url.href)})).ok ? 0 : 1);`,
+		);
+		try {
+			await rpc.prompt("/loop 2 --while 'bun loop-condition.ts' again");
+			await conditionStarted.promise;
+			expect(await rpc.navigateTree(entryId)).toEqual({ cancelled: false });
+			expect(await rpc.getComposerPrediction()).toBeNull();
+		} finally {
+			halt.resolve();
+		}
+		await rpc.waitForSettled();
+		expect(await rpc.getComposerPrediction()).toEqual(offers[0]);
+		expect(await sideTurns()).toBe(1);
+	}, 30_000);
+
 	test("pushes each completed turn's offer, retires it when the next turn starts, and takes shown and accepted reports", async () => {
 		const { rpc, offers, offerCount, sideTurns } = await start();
 		expect(await rpc.getComposerPrediction()).toBeNull();

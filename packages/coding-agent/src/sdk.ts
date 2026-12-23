@@ -279,10 +279,12 @@ import {
 	dropUnreadableContextImages,
 	ImageEvictionMemory,
 } from "./session/provider-image-budget";
+import { clampProviderContextAudio } from "./session/provider-audio-budget";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
 	installRetryFallbackRole,
+	parseRetryFallbackSelector,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
@@ -484,6 +486,12 @@ import {
 	configuredCacheRetention,
 	systemPromptTemplatePatterns,
 } from "./session/settings";
+import {
+	type CompiledModelInstruction,
+	loadModelInstructions,
+	type ModelInstruction,
+	resolveModelInstructions,
+} from "./session/model-instructions";
 import { cfgInterruptMode } from "./modes/settings";
 import { cfgFollowUpMode } from "./modes/settings";
 import { cfgSteeringMode } from "./modes/settings";
@@ -702,12 +710,6 @@ function logMCPLoadErrors(errors: MCPLoadResult["errors"]): void {
 	}
 }
 
-function applyMCPEnvironment(result: { exaApiKeys: string[] }): void {
-	if (result.exaApiKeys.length > 0 && !$env.EXA_API_KEY) {
-		Bun.env.EXA_API_KEY = result.exaApiKeys[0];
-	}
-}
-
 // Types
 export interface CreateAgentSessionOptions {
 	/** Working directory for project-local discovery. Default: getProjectDir() */
@@ -844,6 +846,10 @@ export interface CreateAgentSessionOptions {
 	scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	/** The cycling scope was derived from enabledModels rather than an explicit override. */
 	scopedModelsFromSettings?: boolean;
+	/** @internal The CLI seeded `model` from the startup scope or `default` role, not `--model`. */
+	modelFromSettings?: boolean;
+	/** @internal The CLI seeded `thinkingLevel` from the startup scope or `default` role, not `--thinking`. */
+	thinkingLevelFromSettings?: boolean;
 	/** Prewalk from the starting model to a fast/cheap target at the first edit/write once the todo list exists. */
 	prewalk?: Prewalk;
 	/** CLI prewalk selector awaiting extension provider registration; patterns retain role fallback order. */
@@ -3420,8 +3426,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			onStatus: onMCPStatus,
 			startupTimeoutMs: cfgMcpStartupTimeoutMs.get(settings),
 			enableProjectConfig: cfgMcpEnableProjectConfig.get(settings),
-			// Always filter Exa - we have native integration
+			// Filter Exa MCP servers native Exa search already covers; the session's own settings and credentials decide that.
 			filterExa: true,
+			settings,
 			// Filter browser MCP only when Eval can expose the built-in browser prelude.
 			filterBrowser: initialBrowserPreludeAvailable,
 			builtinTransforms: resolveMCPTransformContext(settings, {
@@ -3463,7 +3470,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								await deferredMCPManager.disconnectAll();
 								return;
 							}
-							applyMCPEnvironment(mcpResult);
 							logMCPLoadErrors(mcpResult.errors);
 							// Connected MCP tools are
 							// enabled and mounted as tool commands right away, so a turn whose
@@ -3504,7 +3510,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (cfgMcpNotifications.get(settings)) {
 					discoveredMCPManager.setNotificationsEnabled(true);
 				}
-				applyMCPEnvironment(mcpResult);
 
 				// Log MCP errors
 				for (const { path, error } of mcpResult.errors) {
@@ -4915,6 +4920,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return last;
 			}
 		};
+		// Discovered `model-instructions/*.md`, refreshed on every rebuild. Both the build and the
+		// session's prompt key select them for the model the session chose: a retry fallback keeps its
+		// primary's instructions, so the hop can reuse the rendered prompt and its cache.
+		let modelInstructions: readonly CompiledModelInstruction[] = [];
+		// A session starting on a fallback builds its first prompt before `session` exists; resolve that
+		// primary the way `TurnRecovery.retryFallbackPrimary()` does once it is seeded.
+		const initialPrimarySelector =
+			initialRetryFallback && parseRetryFallbackSelector(initialRetryFallback.originalSelector, modelRegistry);
+		const initialFallbackPrimary =
+			initialPrimarySelector && modelRegistry.find(initialPrimarySelector.provider, initialPrimarySelector.id);
+		const selectModelInstructions = (active: Model | undefined): readonly ModelInstruction[] =>
+			resolveModelInstructions(
+				modelInstructions,
+				(session ? session.retryFallbackPrimary() : initialFallbackPrimary) ?? active,
+			);
 		const rebuildSystemPrompt: SystemPromptRebuilder = async (
 			toolNames,
 			tools,
@@ -4922,6 +4942,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			hiddenSkillNames,
 		): Promise<BuildSystemPromptResult> => {
 			const promptCwd = sessionManager.getCwd();
+			const modelInstructionsLoad = loadModelInstructions(promptCwd, agentDir);
 			let activeRepoContext = initialActiveRepoContext;
 			// Re-discover rules and context files from disk on every session-scoped
 			// rebuild. The rule buckets are otherwise frozen at
@@ -5127,6 +5148,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				appendInput?.text,
 			);
 			if (appendInput?.text.trim()) appendParts.push(userAppendPromptPart(appendInput));
+			modelInstructions = await modelInstructionsLoad;
 			// Owned/in-band tool dialects (non-native) require the full functions-
 			// namespace catalog; native tool calling lets the compact name list suffice.
 			const nativeTools =
@@ -5191,6 +5213,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? options.promptFiles?.systemPromptTemplateFile
 					: options.systemPromptTemplatePath,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
+				modelInstructions: selectModelInstructions(agent?.state.model ?? model),
 				skills: cfgSkillful.get(settings) ? (session?.skills ?? skills) : [],
 				hiddenSkills: hiddenSkillNames,
 				contextFiles,
@@ -5557,6 +5580,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				let transformed = await imageDescriptions.transform(context, transformModel, signal);
+				// Before the obfuscator, so it also redacts the source paths the dropped recordings' notes name.
+				transformed = clampProviderContextAudio(transformed, transformModel, cfgImagesEvictionStep.get(settings));
 				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
@@ -6226,7 +6251,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							await owningMcpManager.disconnectAll();
 							return undefined;
 						}
-						applyMCPEnvironment(result);
 						logMCPLoadErrors(result.errors);
 						return result;
 					};
@@ -6262,6 +6286,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorConfigDir: agentDir,
 			agent,
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
+			// A seed from settings is re-derived for each fresh transcript, never pinned as a launch choice;
+			// neither is a `--models` scope (a pattern list), whose first entry a fresh transcript takes again.
+			launchModel:
+				hasExplicitModel && !options.modelFromSettings && !Array.isArray(options.modelPattern) ? model : undefined,
+			launchModelPreset: options.modelPreset,
+			launchThinkingLevel: options.thinkingLevelFromSettings ? undefined : options.thinkingLevel,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			assertDispatchModel: options.assertDispatchModel,
 			disableModelFallback: options.disableModelFallback,
@@ -6355,6 +6385,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
+			modelInstructions: selectModelInstructions,
 			systemPromptSources,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,

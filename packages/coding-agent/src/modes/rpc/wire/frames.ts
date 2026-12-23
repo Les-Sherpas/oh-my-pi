@@ -123,6 +123,10 @@ export const frameDefs = {
 		{ type: "'dictation_transcript'", captureId: "string", text: "string" },
 		"Full accumulated draft preview; replaces the previous preview for this capture.",
 	),
+	DictationLevelsEvent: doc(
+		{ type: "'dictation_levels'", captureId: "string", level: "number" },
+		"Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends.",
+	),
 	DictationEndEvent: doc(
 		{ type: "'dictation_end'", captureId: "string", text: "string", "error?": "string" },
 		"Exactly one terminal frame per capture; text is the accumulated result.",
@@ -147,6 +151,10 @@ export const frameDefs = {
 		"The composer's next-prompt offer changed: alternatives (most likely first, one unless `composer.predictionAlternatives`) after a completed turn, or null when retired (typing past it, a new turn, a session change, predictions turned off). Show it over an empty draft or a prefix of the offered text; Tab or Right inserts it without sending.",
 	),
 	CommandOutputEvent: doc({ type: "'command_output'", text: "string" }, "Output of a builtin slash command."),
+	LoopUpdatedEvent: doc(
+		{ type: "'loop_updated'", loop: "LoopState | null" },
+		"Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`).",
+	),
 	SessionInfoUpdateEvent: doc(
 		{ type: "'session_info_update'", "title?": "string", sessionId: "string" },
 		"A builtin slash command changed the session title.",
