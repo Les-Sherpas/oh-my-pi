@@ -2619,11 +2619,26 @@ describe("openai-codex streaming", () => {
 		const ws = installScriptedWebSocket(sent.resolve);
 		const fetchMock = captureFetch();
 		const model = createCodexTestModel(CHATGPT_BACKEND);
-		// Only caller cancellation should wake the silent receive; the test deadline bounds the join.
+		// The channel registers its pending receive before arming this timer. It cannot beat the test deadline.
+		const firstEventTimeoutMs = 10_001;
+		const receiveArmed = Promise.withResolvers<void>();
+		const realSetTimeout = globalThis.setTimeout;
+		const receiveTimer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			fn: () => void,
+			delay?: number,
+			...args: unknown[]
+		) => {
+			const timer = realSetTimeout(fn, delay, ...args);
+			if (delay === firstEventTimeoutMs) {
+				timer.unref();
+				receiveArmed.resolve();
+			}
+			return timer;
+		}) as typeof setTimeout);
 		using options = wsSession("ws-idle-timeout-session", {
 			fetch: fetchMock,
 			signal,
-			streamFirstEventTimeoutMs: 0,
+			streamFirstEventTimeoutMs: firstEventTimeoutMs,
 		});
 		const prewarm = prewarmOpenAICodexResponses(model, options);
 		let pending: Promise<unknown> = prewarm;
@@ -2636,8 +2651,12 @@ describe("openai-codex streaming", () => {
 			expect(prewarmed?.readyState).toBe(MockWebSocket.OPEN);
 			const turn = runCodex(model, createCodexTestContext(), options);
 			pending = turn;
-			const sendingSocket = await waitForCodexFixtureMilestone(deadline, turn, sent.promise, "the WebSocket send");
-			await scheduler.yield(); // Abort while the transport waits for a frame, not inside send().
+			const [sendingSocket] = await waitForCodexFixtureMilestone(
+				deadline,
+				turn,
+				Promise.all([sent.promise, receiveArmed.promise]),
+				"the first WebSocket receive",
+			);
 			expect(sendingSocket).toBe(prewarmed);
 			expect(sendingSocket.readyState).toBe(MockWebSocket.OPEN);
 			// A provider retry can leave the socket open or start a new receive on it.
@@ -2657,6 +2676,8 @@ describe("openai-codex streaming", () => {
 			}
 			controller.abort();
 			await rethrowAfterCodexFixtureCleanup(error, pending);
+		} finally {
+			receiveTimer.mockRestore();
 		}
 	});
 
