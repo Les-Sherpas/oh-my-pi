@@ -4745,6 +4745,9 @@ pub struct ReadyEvent {
 	/// `get_composer_prediction` and `composer_prediction` frames exist; require exactly true before offering next-prompt predictions.
 	#[serde(rename = "supportsComposerPredictions", default, skip_serializing_if = "Option::is_none")]
 	pub supports_composer_predictions: Option<bool>,
+	/// Owner-review receipt protocol supported by this host.
+	#[serde(rename = "ownerReviewReceiptVersion", default, skip_serializing_if = "Option::is_none")]
+	pub owner_review_receipt_version: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -5042,6 +5045,33 @@ pub struct ComposerPredictionEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandOutputEvent {
 	pub text: String,
+}
+
+/// Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnerReviewReceiptEvent {
+	pub r#type: LitOwnerReviewReceipt,
+	/// Receipt format version. This implementation emits 1.
+	pub version: i64,
+	#[serde(rename = "runId")]
+	pub run_id: String,
+	#[serde(rename = "sessionId")]
+	pub session_id: String,
+	pub repository: String,
+	#[serde(rename = "pullRequest")]
+	pub pull_request: i64,
+	pub head: String,
+	#[serde(rename = "mergeBase")]
+	pub merge_base: String,
+	pub method: OwnerReviewReceiptEventMethod,
+	#[serde(rename = "startedAt")]
+	pub started_at: String,
+	#[serde(rename = "completedAt")]
+	pub completed_at: String,
+	pub verdict: OwnerReviewReceiptEventVerdict,
+	#[serde(rename = "openFindings")]
+	pub open_findings: i64,
+	pub summary: String,
 }
 
 /// Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`).
@@ -5939,6 +5969,8 @@ pub enum RpcNotification {
 	McpReauthResult(McpReauthResultEvent),
 	/// Output of a builtin slash command.
 	CommandOutput(CommandOutputEvent),
+	/// Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone.
+	OwnerReviewReceipt(OwnerReviewReceiptEvent),
 	/// A builtin slash command changed the session title.
 	SessionInfoUpdate(SessionInfoUpdateEvent),
 	/// A builtin slash command changed the model configuration.
@@ -5979,6 +6011,7 @@ impl RpcNotification {
 			Some("composer_prediction") => |value| serde_json::from_value(value).map(Self::ComposerPrediction),
 			Some("mcp_reauth_result") => |value| serde_json::from_value(value).map(Self::McpReauthResult),
 			Some("command_output") => |value| serde_json::from_value(value).map(Self::CommandOutput),
+			Some("owner_review_receipt") => |value| serde_json::from_value(value).map(Self::OwnerReviewReceipt),
 			Some("session_info_update") => |value| serde_json::from_value(value).map(Self::SessionInfoUpdate),
 			Some("config_update") => |value| serde_json::from_value(value).map(Self::ConfigUpdate),
 			Some("loop_updated") => |value| serde_json::from_value(value).map(Self::LoopUpdated),
@@ -6015,6 +6048,7 @@ impl Serialize for RpcNotification {
 			Self::ComposerPrediction(member) => serialize_tagged(member, &[("type", "composer_prediction")], serializer),
 			Self::McpReauthResult(member) => serialize_tagged(member, &[("type", "mcp_reauth_result")], serializer),
 			Self::CommandOutput(member) => serialize_tagged(member, &[("type", "command_output")], serializer),
+			Self::OwnerReviewReceipt(member) => serialize_tagged(member, &[("type", "owner_review_receipt")], serializer),
 			Self::SessionInfoUpdate(member) => serialize_tagged(member, &[("type", "session_info_update")], serializer),
 			Self::ConfigUpdate(member) => serialize_tagged(member, &[("type", "config_update")], serializer),
 			Self::LoopUpdated(member) => serialize_tagged(member, &[("type", "loop_updated")], serializer),
@@ -6050,7 +6084,7 @@ impl RpcServerFrame {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
 			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
-			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_levels" | "dictation_end" | "btw_delta" | "btw_record" | "composer_prediction" | "mcp_reauth_result" | "command_output" | "session_info_update" | "config_update" | "loop_updated" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
+			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_levels" | "dictation_end" | "btw_delta" | "btw_record" | "composer_prediction" | "mcp_reauth_result" | "command_output" | "owner_review_receipt" | "session_info_update" | "config_update" | "loop_updated" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -6094,6 +6128,37 @@ pub struct PromptParams {
 	pub images: Option<Vec<ImageContent>>,
 	#[serde(rename = "streamingBehavior", default, skip_serializing_if = "Option::is_none")]
 	pub streaming_behavior: Option<StreamingBehavior>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnerReviewParams {
+	#[serde(rename = "runId")]
+	pub run_id: String,
+	pub repository: String,
+	#[serde(rename = "pullRequest")]
+	pub pull_request: i64,
+	pub head: String,
+	#[serde(rename = "mergeBase")]
+	pub merge_base: String,
+	pub method: OwnerReviewParamsMethod,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnerReviewResult {
+	#[serde(rename = "runId")]
+	pub run_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TakeOwnerReviewReceiptParams {
+	#[serde(rename = "runId")]
+	pub run_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TakeOwnerReviewReceiptResult {
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub receipt: Option<OwnerReviewReceiptEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7037,6 +7102,63 @@ impl DictationStateEventState {
 	}
 }
 
+/// The constant `"owner_review_receipt"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitOwnerReviewReceipt;
+
+impl Serialize for LitOwnerReviewReceipt {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("owner_review_receipt")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitOwnerReviewReceipt {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("owner_review_receipt") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"owner_review_receipt\", got {value}")))
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OwnerReviewReceiptEventMethod {
+	#[serde(rename = "omp-review")]
+	OmpReview,
+	#[serde(rename = "ocr-delegate")]
+	OcrDelegate,
+}
+
+impl OwnerReviewReceiptEventMethod {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::OmpReview => "omp-review",
+			Self::OcrDelegate => "ocr-delegate",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OwnerReviewReceiptEventVerdict {
+	#[serde(rename = "clean")]
+	Clean,
+	#[serde(rename = "findings")]
+	Findings,
+}
+
+impl OwnerReviewReceiptEventVerdict {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Clean => "clean",
+			Self::Findings => "findings",
+		}
+	}
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SelectUiRequestSelectionMarker {
 	#[serde(rename = "radio")]
@@ -7111,6 +7233,24 @@ impl McpReauthResultEventState {
 		match self {
 			Self::Completed => "completed",
 			Self::Failed => "failed",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OwnerReviewParamsMethod {
+	#[serde(rename = "omp-review")]
+	OmpReview,
+	#[serde(rename = "ocr-delegate")]
+	OcrDelegate,
+}
+
+impl OwnerReviewParamsMethod {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::OmpReview => "omp-review",
+			Self::OcrDelegate => "ocr-delegate",
 		}
 	}
 }
@@ -7299,6 +7439,47 @@ impl Command for PromptCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<PromptAck>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnerReviewCommand {
+	#[serde(rename = "runId")]
+	pub run_id: String,
+	pub repository: String,
+	#[serde(rename = "pullRequest")]
+	pub pull_request: i64,
+	pub head: String,
+	#[serde(rename = "mergeBase")]
+	pub merge_base: String,
+	pub method: OwnerReviewParamsMethod,
+}
+
+impl Command for OwnerReviewCommand {
+	const NAME: &'static str = "owner_review";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = OwnerReviewResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<OwnerReviewResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Read a completed review from this child's native memory. Repeated reads return the same receipt while current; unknown, failed and superseded runs return null.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TakeOwnerReviewReceiptCommand {
+	#[serde(rename = "runId")]
+	pub run_id: String,
+}
+
+impl Command for TakeOwnerReviewReceiptCommand {
+	const NAME: &'static str = "take_owner_review_receipt";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = TakeOwnerReviewReceiptResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<TakeOwnerReviewReceiptResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

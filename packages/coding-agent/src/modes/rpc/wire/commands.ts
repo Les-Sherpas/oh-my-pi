@@ -45,6 +45,25 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		result: "PromptAck",
 		completion: "prompt_result",
 	},
+	{
+		name: "owner_review",
+		doc: "Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion.",
+		params: {
+			runId: "string",
+			repository: "string",
+			pullRequest: "number.integer",
+			head: "string",
+			mergeBase: "string",
+			method: "'omp-review' | 'ocr-delegate'",
+		},
+		result: { runId: "string" },
+	},
+	{
+		name: "take_owner_review_receipt",
+		doc: "Read a completed review from this child's native memory. Repeated reads return the same receipt while current; unknown, failed and superseded runs return null.",
+		params: { runId: "string" },
+		result: { receipt: "OwnerReviewReceiptEvent | null" },
+	},
 	{ name: "steer", doc: "Queue a steering message.", params: { message: "string", "images?": IMAGES } },
 	{ name: "follow_up", doc: "Queue a follow-up message.", params: { message: "string", "images?": IMAGES } },
 	{

@@ -23,6 +23,9 @@ gate_ts() {
     packages/browser-relay/test/panel-rpc-session.test.ts \
     packages/coding-agent/test/rpc-composer-prediction.test.ts \
     packages/coding-agent/test/rpc-composer-prediction-e2e.test.ts \
+    packages/coding-agent/test/rpc-owner-review.test.ts \
+    packages/coding-agent/test/rpc-owner-review-e2e.test.ts \
+    packages/coding-agent/test/owner-review-ocr.test.ts \
     packages/coding-agent/test/composer-prediction-controller.test.ts \
     packages/coding-agent/test/rpc-wire \
     packages/coding-agent/test/*mcp*.test.ts \

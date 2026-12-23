@@ -32,6 +32,28 @@
 				"clientOmit": []
 			},
 			{
+				"name": "owner_review",
+				"doc": "Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion.",
+				"params": "OwnerReviewParams",
+				"result": "OwnerReviewResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "take_owner_review_receipt",
+				"doc": "Read a completed review from this child's native memory. Repeated reads return the same receipt while current; unknown, failed and superseded runs return null.",
+				"params": "TakeOwnerReviewReceiptParams",
+				"result": "TakeOwnerReviewReceiptResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "steer",
 				"doc": "Queue a steering message.",
 				"params": "SteerParams",
@@ -5403,6 +5425,10 @@
 				"supportsComposerPredictions": {
 					"type": "boolean",
 					"description": "`get_composer_prediction` and `composer_prediction` frames exist; require exactly true before offering next-prompt predictions."
+				},
+				"ownerReviewReceiptVersion": {
+					"type": "integer",
+					"description": "Owner-review receipt protocol supported by this host."
 				}
 			},
 			"required": [
@@ -5953,6 +5979,79 @@
 				"text"
 			],
 			"description": "Output of a builtin slash command."
+		},
+		"OwnerReviewReceiptEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "owner_review_receipt"
+				},
+				"version": {
+					"type": "integer",
+					"description": "Receipt format version. This implementation emits 1."
+				},
+				"runId": {
+					"type": "string"
+				},
+				"sessionId": {
+					"type": "string"
+				},
+				"repository": {
+					"type": "string"
+				},
+				"pullRequest": {
+					"type": "integer"
+				},
+				"head": {
+					"type": "string"
+				},
+				"mergeBase": {
+					"type": "string"
+				},
+				"method": {
+					"enum": [
+						"omp-review",
+						"ocr-delegate"
+					],
+					"type": "string"
+				},
+				"startedAt": {
+					"type": "string"
+				},
+				"completedAt": {
+					"type": "string"
+				},
+				"verdict": {
+					"enum": [
+						"clean",
+						"findings"
+					],
+					"type": "string"
+				},
+				"openFindings": {
+					"type": "integer"
+				},
+				"summary": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"type",
+				"version",
+				"runId",
+				"sessionId",
+				"repository",
+				"pullRequest",
+				"head",
+				"mergeBase",
+				"method",
+				"startedAt",
+				"completedAt",
+				"verdict",
+				"openFindings",
+				"summary"
+			],
+			"description": "Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone."
 		},
 		"LoopUpdatedEvent": {
 			"type": "object",
@@ -7255,6 +7354,9 @@
 					"$ref": "#/$defs/CommandOutputEvent"
 				},
 				{
+					"$ref": "#/$defs/OwnerReviewReceiptEvent"
+				},
+				{
 					"$ref": "#/$defs/SessionInfoUpdateEvent"
 				},
 				{
@@ -7327,6 +7429,81 @@
 			},
 			"required": [
 				"message"
+			]
+		},
+		"OwnerReviewParams": {
+			"type": "object",
+			"properties": {
+				"runId": {
+					"type": "string"
+				},
+				"repository": {
+					"type": "string"
+				},
+				"pullRequest": {
+					"type": "integer"
+				},
+				"head": {
+					"type": "string"
+				},
+				"mergeBase": {
+					"type": "string"
+				},
+				"method": {
+					"enum": [
+						"omp-review",
+						"ocr-delegate"
+					],
+					"type": "string"
+				}
+			},
+			"required": [
+				"runId",
+				"repository",
+				"pullRequest",
+				"head",
+				"mergeBase",
+				"method"
+			]
+		},
+		"OwnerReviewResult": {
+			"type": "object",
+			"properties": {
+				"runId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"runId"
+			]
+		},
+		"TakeOwnerReviewReceiptParams": {
+			"type": "object",
+			"properties": {
+				"runId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"runId"
+			]
+		},
+		"TakeOwnerReviewReceiptResult": {
+			"type": "object",
+			"properties": {
+				"receipt": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/OwnerReviewReceiptEvent"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"receipt"
 			]
 		},
 		"SteerParams": {

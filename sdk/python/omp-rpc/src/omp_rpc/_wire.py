@@ -1577,6 +1577,8 @@ class ReadyEvent:
     """`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."""
     supports_composer_predictions: bool | None = None
     """`get_composer_prediction` and `composer_prediction` frames exist; require exactly true before offering next-prompt predictions."""
+    owner_review_receipt_version: int | None = None
+    """Owner-review receipt protocol supported by this host."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1773,6 +1775,26 @@ class CommandOutputEvent:
     """Output of a builtin slash command."""
     type: Literal["command_output"] = "command_output"
     text: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class OwnerReviewReceiptEvent:
+    """Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone."""
+    type: Literal["owner_review_receipt"] = "owner_review_receipt"
+    version: int
+    """Receipt format version. This implementation emits 1."""
+    run_id: str
+    session_id: str
+    repository: str
+    pull_request: int
+    head: str
+    merge_base: str
+    method: Literal["omp-review", "ocr-delegate"]
+    started_at: str
+    completed_at: str
+    verdict: Literal["clean", "findings"]
+    open_findings: int
+    summary: str
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2084,6 +2106,16 @@ class NegotiateProtocolResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class OwnerReviewResult:
+    run_id: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class TakeOwnerReviewReceiptResult:
+    receipt: OwnerReviewReceiptEvent | None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class AbortAndDeliverQueueResult:
     aborted: bool
 
@@ -2155,7 +2187,7 @@ RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | Tu
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
-RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | McpReauthResultEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
+RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | McpReauthResultEvent | CommandOutputEvent | OwnerReviewReceiptEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
 """Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`."""
 
 
@@ -3388,6 +3420,7 @@ def parse_ready_event(value: object, path: str = "ReadyEvent") -> ReadyEvent:
         max_reassembled_frame_bytes=optional(payload, "maxReassembledFrameBytes", decode_int, path),
         supports_bash_exclude_from_context=optional(payload, "supportsBashExcludeFromContext", decode_bool, path),
         supports_composer_predictions=optional(payload, "supportsComposerPredictions", decode_bool, path),
+        owner_review_receipt_version=optional(payload, "ownerReviewReceiptVersion", decode_int, path),
     )
 
 
@@ -3606,6 +3639,26 @@ def parse_command_output_event(value: object, path: str = "CommandOutputEvent") 
     required(payload, "type", cast('Decoder[Literal["command_output"]]', literal(frozenset({"command_output"}))), path)
     return CommandOutputEvent(
         text=required(payload, "text", decode_str, path),
+    )
+
+
+def parse_owner_review_receipt_event(value: object, path: str = "OwnerReviewReceiptEvent") -> OwnerReviewReceiptEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["owner_review_receipt"]]', literal(frozenset({"owner_review_receipt"}))), path)
+    return OwnerReviewReceiptEvent(
+        version=required(payload, "version", decode_int, path),
+        run_id=required(payload, "runId", decode_str, path),
+        session_id=required(payload, "sessionId", decode_str, path),
+        repository=required(payload, "repository", decode_str, path),
+        pull_request=required(payload, "pullRequest", decode_int, path),
+        head=required(payload, "head", decode_str, path),
+        merge_base=required(payload, "mergeBase", decode_str, path),
+        method=required(payload, "method", cast('Decoder[Literal["omp-review", "ocr-delegate"]]', literal(frozenset({"omp-review", "ocr-delegate"}))), path),
+        started_at=required(payload, "startedAt", decode_str, path),
+        completed_at=required(payload, "completedAt", decode_str, path),
+        verdict=required(payload, "verdict", cast('Decoder[Literal["clean", "findings"]]', literal(frozenset({"clean", "findings"}))), path),
+        open_findings=required(payload, "openFindings", decode_int, path),
+        summary=required(payload, "summary", decode_str, path),
     )
 
 
@@ -3936,6 +3989,20 @@ def parse_negotiate_protocol_result(value: object, path: str = "NegotiateProtoco
     )
 
 
+def parse_owner_review_result(value: object, path: str = "OwnerReviewResult") -> OwnerReviewResult:
+    payload = expect_object(value, path)
+    return OwnerReviewResult(
+        run_id=required(payload, "runId", decode_str, path),
+    )
+
+
+def parse_take_owner_review_receipt_result(value: object, path: str = "TakeOwnerReviewReceiptResult") -> TakeOwnerReviewReceiptResult:
+    payload = expect_object(value, path)
+    return TakeOwnerReviewReceiptResult(
+        receipt=required(payload, "receipt", nullable(parse_owner_review_receipt_event), path),
+    )
+
+
 def parse_abort_and_deliver_queue_result(value: object, path: str = "AbortAndDeliverQueueResult") -> AbortAndDeliverQueueResult:
     payload = expect_object(value, path)
     return AbortAndDeliverQueueResult(
@@ -4089,6 +4156,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "composer_prediction": parse_composer_prediction_event,
         "mcp_reauth_result": parse_mcp_reauth_result_event,
         "command_output": parse_command_output_event,
+        "owner_review_receipt": parse_owner_review_receipt_event,
         "session_info_update": parse_session_info_update_event,
         "config_update": parse_config_update_event,
         "loop_updated": parse_loop_updated_event,
@@ -4142,6 +4210,23 @@ class WireClient:
 
     def _listen(self, frame_type: str, listener: Callable[..., None]) -> Callable[[], None]:
         raise NotImplementedError
+
+    def owner_review(self, run_id: str, repository: str, pull_request: int, head: str, merge_base: str, method: Literal["omp-review", "ocr-delegate"]) -> OwnerReviewResult:
+        """Start a supervisor-admitted review of a pinned GitHub pull request. The response is admission, not completion."""
+        params: dict[str, object] = {}
+        params["runId"] = run_id
+        params["repository"] = repository
+        params["pullRequest"] = pull_request
+        params["head"] = head
+        params["mergeBase"] = merge_base
+        params["method"] = method
+        return parse_owner_review_result(self._command("owner_review", params), "owner_review")
+
+    def take_owner_review_receipt(self, run_id: str) -> TakeOwnerReviewReceiptResult:
+        """Read a completed review from this child's native memory. Repeated reads return the same receipt while current; unknown, failed and superseded runs return null."""
+        params: dict[str, object] = {}
+        params["runId"] = run_id
+        return parse_take_owner_review_receipt_result(self._command("take_owner_review_receipt", params), "take_owner_review_receipt")
 
     def steer(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
         """Queue a steering message."""
@@ -4762,6 +4847,10 @@ class WireClient:
         """Subscribe to `command_output`: Output of a builtin slash command."""
         return self._listen("command_output", listener)
 
+    def on_owner_review_receipt(self, listener: Callable[[OwnerReviewReceiptEvent], None]) -> Callable[[], None]:
+        """Subscribe to `owner_review_receipt`: Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone."""
+        return self._listen("owner_review_receipt", listener)
+
     def on_session_info_update(self, listener: Callable[[SessionInfoUpdateEvent], None]) -> Callable[[], None]:
         """Subscribe to `session_info_update`: A builtin slash command changed the session title."""
         return self._listen("session_info_update", listener)
@@ -5077,6 +5166,8 @@ __all__ = [
     "NotifyUiRequest",
     "OpenSessionResult",
     "OpenUrlUiRequest",
+    "OwnerReviewReceiptEvent",
+    "OwnerReviewResult",
     "ParentIrc",
     "PromoteQueuedMessageResult",
     "PromptAck",
@@ -5135,6 +5226,7 @@ __all__ = [
     "SystemPromptSourceKind",
     "SystemPromptSources",
     "SystemPromptSpan",
+    "TakeOwnerReviewReceiptResult",
     "TextContent",
     "ThinkingConfig",
     "ThinkingContent",
@@ -5298,6 +5390,8 @@ __all__ = [
     "parse_notify_ui_request",
     "parse_open_session_result",
     "parse_open_url_ui_request",
+    "parse_owner_review_receipt_event",
+    "parse_owner_review_result",
     "parse_parent_irc",
     "parse_promote_queued_message_result",
     "parse_prompt_ack",
@@ -5344,6 +5438,7 @@ __all__ = [
     "parse_system_prompt_block_sources",
     "parse_system_prompt_sources",
     "parse_system_prompt_span",
+    "parse_take_owner_review_receipt_result",
     "parse_text_content",
     "parse_thinking_config",
     "parse_thinking_content",

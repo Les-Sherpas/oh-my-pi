@@ -116,6 +116,7 @@ import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker, type RpcModelPickerResult }
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
 import { RpcOutputWriter, streamDeltaOf } from "./rpc-output";
+import { createRpcOwnerReview, OWNER_REVIEW_RECEIPT_VERSION } from "./rpc-owner-review";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
@@ -510,6 +511,7 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"abort_branch_summary",
 	"mcp_test",
 	"mcp_reauth",
+	"owner_review",
 ]);
 
 /**
@@ -1846,6 +1848,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
 			supportsBashExcludeFromContext: true,
 			supportsComposerPredictions: true,
+			ownerReviewReceiptVersion: OWNER_REVIEW_RECEIPT_VERSION,
 		}),
 	);
 	const encodeFrames = (frame: object) => frameEncoder.encodeFrames(frame);
@@ -1856,6 +1859,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
 			frameEncoder.setProtocolVersion(2);
 	};
+	const ownerReview = createRpcOwnerReview(session, output);
+	let ownerReviewTransportClosed = false;
 	const emitRpcTitles = shouldEmitRpcTitles();
 
 	const success = <T extends RpcCommand["type"]>(
@@ -1991,6 +1996,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	let sessionChangesInProgress = 0;
 	const withSessionChange = async <T>(change: () => Promise<T>): Promise<T> => {
 		sessionChangesInProgress++;
+		ownerReview.reset();
 		// The whole change is one unit of settlement: every prompt_result it causes comes before session_settled.
 		const releaseSettle = settleWatcher.hold();
 		try {
@@ -2242,10 +2248,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// A transport error during startup must not be an unhandled rejection; the final await below still throws it.
 	// Input ending while startup still runs means no client is left to answer a dialog it awaits: reject them.
 	const inputRead = readRpcInputFrames(input, receiveFrame, message => output(error(undefined, "parse", message)));
-	const rejectStartupDialogs = (): void => {
+	const onInputClosed = (): void => {
+		ownerReviewTransportClosed = true;
+		ownerReview.reset();
 		if (heldFrames) pendingExtensionRequests.rejectAll("RPC client disconnected during startup");
 	};
-	inputRead.then(rejectStartupDialogs, rejectStartupDialogs);
+	inputRead.then(onInputClosed, onInputClosed);
 
 	// Set up extensions with RPC-based UI context
 	await initializeExtensions(session, {
@@ -2295,6 +2303,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		onShutdown: () => {
 			shutdownState.requested = true;
 			dictationBridge.dispose();
+			ownerReview.reset();
 		},
 		trackAgentInvokingMessage: task => {
 			extensionUserMessageTracker.trackAgentMessageTask(task);
@@ -2626,6 +2635,27 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					throw promptSetupError;
 				}
 			}
+
+			case "owner_review": {
+				if (ownerReviewTransportClosed || shutdownState.requested || sessionChangesInProgress > 0) {
+					return error(id, "owner_review", "The review session is closing or changing.");
+				}
+				const completion = ownerReview.start(command);
+				shutdownCoordinator.track(
+					completion.catch(() => {
+						if (!ownerReviewTransportClosed && !shutdownState.requested) {
+							output({
+								type: "command_output",
+								text: "Owner review did not complete; no receipt was recorded.",
+							});
+						}
+					}),
+				);
+				return success(id, "owner_review", { runId: command.runId });
+			}
+
+			case "take_owner_review_receipt":
+				return success(id, "take_owner_review_receipt", { receipt: ownerReview.lookup(command.runId) });
 
 			case "steer":
 			case "follow_up": {
@@ -3730,7 +3760,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const inputDispatcher = new RpcInputDispatcher({
 		deps: dispatchFrameDeps,
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
-		acceptInput: command => inputGate.accept(command),
+		acceptInput: command => {
+			inputGate.accept(command);
+			// A review runs outside the prompt queue. An arriving abort or session switch invalidates it
+			// before the queued command handler's first await can let the review publish.
+			if (Object.hasOwn(SESSION_CHANGE_TYPES, command.type)) ownerReview.reset();
+			else if (
+				command.type === "abort" ||
+				command.type === "abort_and_prompt" ||
+				command.type === "abort_and_restore_queue" ||
+				command.type === "abort_and_deliver_queue"
+			)
+				ownerReview.cancel();
+		},
 	});
 
 	// Startup is over: run the frames held back meanwhile, then every later frame, through the dispatcher.
