@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, readJsonl, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
@@ -130,7 +131,24 @@ exit 1
 			"missing-context",
 			"unsupported-media-type",
 		] as const;
-		const replyKinds = ["clean", "tree-clean", "context", "findings", ...failedReplyKinds] as const;
+		const navigationRaces = [
+			{ name: "host-veto", extension: false, commit: false },
+			{ name: "extension-veto", extension: true, commit: false },
+			{ name: "host-move", extension: false, commit: true },
+			{ name: "extension-move", extension: true, commit: true },
+		].map(race => ({
+			...race,
+			entered: Promise.withResolvers<void>(),
+			finish: Promise.withResolvers<void>(),
+		}));
+		const replyKinds = [
+			"clean",
+			"tree-clean",
+			"context",
+			"findings",
+			...failedReplyKinds,
+			...navigationRaces.map(race => race.name),
+		];
 		const requests: CodexReviewRequest[] = [];
 		let providerCalls = 0;
 		const endpoint = new URL(CODEX_URL).pathname;
@@ -152,6 +170,11 @@ exit 1
 				requests.push(codexReviewRequest.assert(body));
 				const kind = replyKinds[index - 1];
 				if (kind === undefined) return new Response("Unexpected review request", { status: 400 });
+				const race = navigationRaces.find(candidate => candidate.name === kind);
+				if (race) {
+					race.entered.resolve();
+					await untilAborted(request.signal, race.finish.promise);
+				}
 				if (kind === "unsupported-media-type") return new Response("Unsupported media type", { status: 415 });
 				const responseId = `response_${index}`;
 				const read = kind === "context" || kind === "missing-context" || kind === "invalid-context-evidence";
@@ -226,12 +249,17 @@ exit 1
 		const cancelledLeaf = seeded.appendMessage(assistantMessage("cancelled target"));
 		const earlierLeaf = seeded.appendMessage(assistantMessage("earlier target"));
 		const activeLeaf = seeded.appendMessage(assistantMessage("current target"));
+		const journalPath = seeded.getSessionFile()!;
 		await seeded.close();
 		const treeExtension = temp.join("tree-extension.ts");
+		const delayNavigation = temp.join("delay-navigation");
 		await Bun.write(
 			treeExtension,
 			`export default function (pi) {
-  pi.on("session_before_tree", event => {
+  pi.on("session_before_tree", async (event, ctx) => {
+    if (await Bun.file(${JSON.stringify(delayNavigation)}).exists()) {
+      return { cancel: !(await ctx.ui.confirm("fixture-review-nav", "Commit the fixture navigation?")) };
+    }
     if (event.preparation.targetId === ${JSON.stringify(cancelledLeaf)}) return { cancel: true };
   });
   pi.registerCommand("fixture-tree", {
@@ -279,7 +307,6 @@ globalThis.WebSocket = class {
 				"--mode",
 				"rpc",
 				"--offline",
-				"--no-ui",
 				"--no-extensions",
 				"--extension",
 				treeExtension,
@@ -324,10 +351,13 @@ globalThis.WebSocket = class {
 		const receipts: Frame[] = [];
 		const seenFailures: unknown[] = [];
 		const expectedFailures: string[] = [];
+		const outcomes = new Map<unknown, Frame>();
 		const promptResults = new Map<unknown, Frame>();
 		const observe = (frame: Frame) => {
 			if (frame.type === "owner_review_receipt") receipts.push(frame);
 			if (frame.type === "owner_review_failed") seenFailures.push(frame.runId);
+			if (frame.type === "owner_review_receipt" || frame.type === "owner_review_failed")
+				outcomes.set(frame.runId, frame);
 			if (frame.type === "prompt_result") promptResults.set(frame.id, frame);
 		};
 		const awaitFrame = async (label: string, matches: (frame: Frame) => boolean): Promise<Frame> => {
@@ -543,6 +573,68 @@ globalThis.WebSocket = class {
 			}
 
 			expect(requests[3].input.some(item => item.output === CALLER_TEXT)).toBe(true);
+
+			const raceReceipts: Frame[] = [];
+			await Bun.write(delayNavigation, "");
+			const usageCount = async () =>
+				parseSessionEntries(await Bun.file(journalPath).text()).filter(
+					entry => entry.type === "model_usage" && entry.purpose === "owner-review",
+				).length;
+			for (const race of navigationRaces) {
+				const racedRunId = await start(race.name);
+				await untilAborted(deadline, race.entered.promise);
+				const navId = `${race.name}-navigation`;
+				const targetLeaf = race.extension && race.commit ? activeLeaf : earlierLeaf;
+				const navigation = race.extension
+					? { type: "prompt", id: navId, message: `/fixture-tree ${targetLeaf}` }
+					: { type: "navigate_tree", id: navId, entryId: targetLeaf };
+				child.stdin.write(`${JSON.stringify(navigation)}\n`);
+				await child.stdin.flush();
+				const confirm = await awaitFrame(
+					navId,
+					frame =>
+						(frame.type === "extension_ui_request" && frame.title === "fixture-review-nav") ||
+						(frame.type === "response" && frame.id === navId && (!race.extension || frame.success === false)),
+				);
+
+				expect(confirm).toMatchObject({ type: "extension_ui_request", method: "confirm" });
+				// Wait for the real side turn to append usage while the navigation is still vetoable.
+				const before = await usageCount();
+				const journalWritten = (async () => {
+					for await (const _event of fs.watch(journalPath, { signal: deadline })) {
+						if ((await usageCount()) > before) return;
+					}
+					throw new Error("Review usage did not settle during navigation");
+				})();
+				race.finish.resolve();
+				await journalWritten;
+				child.stdin.write(
+					`${JSON.stringify({ type: "extension_ui_response", id: confirm.id, confirmed: race.commit })}\n`,
+				);
+				await child.stdin.flush();
+
+				const settled = await awaitFrame(
+					navId,
+					frame => frame.id === navId && frame.type === (race.extension ? "prompt_result" : "response"),
+				);
+				expect(settled).toMatchObject(
+					race.extension
+						? { status: "completed", agentInvoked: false }
+						: { success: true, data: { cancelled: !race.commit } },
+				);
+				const outcome =
+					outcomes.get(racedRunId) ??
+					(await awaitFrame(`${race.name} outcome`, frame => frame.runId === racedRunId && isOutcome(frame)));
+				if (race.commit) {
+					expectedFailures.push(racedRunId);
+					expect(outcome).toMatchObject({ type: "owner_review_failed", status: "cancelled" });
+					expect(await take(`${race.name}-lookup`, racedRunId)).toEqual({ receipt: null });
+				} else {
+					expect(outcome).toMatchObject({ type: "owner_review_receipt", verdict: "clean" });
+					expect(await take(`${race.name}-lookup`, racedRunId)).toEqual({ receipt: outcome });
+					raceReceipts.push(outcome);
+				}
+			}
 			// Credential-pattern filtering in the built-in encoder must stop the run, not send a redacted diff.
 			const dummyCredential = `ghp_${"AbCd1234EfGh5678IjKl9012MnOp3456QrSt"}`;
 			await Bun.write(
@@ -592,7 +684,7 @@ globalThis.WebSocket = class {
 			for await (const frame of frames) observe(frame);
 			expect(await untilAborted(deadline, child.exited), await stderr).toBe(0);
 			expect(providerCalls).toBe(replyKinds.length);
-			expect(receipts).toEqual([receipt, treeReceipt, findingsReceipt]);
+			expect(receipts).toEqual([receipt, treeReceipt, findingsReceipt, ...raceReceipts]);
 			expect(seenFailures).toEqual(expectedFailures);
 		} finally {
 			child.kill("SIGKILL");

@@ -1862,11 +1862,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const captureReviewContext = (): (() => boolean) => {
 		const sessionId = session.sessionManager.getSessionId();
 		const file = session.sessionFile;
-		const leaf = session.sessionManager.getLeafId();
+		const branchRevision = session.sessionManager.branchNavigationRevision;
 		return () =>
 			session.sessionManager.getSessionId() !== sessionId ||
 			session.sessionFile !== file ||
-			session.sessionManager.getLeafId() !== leaf;
+			session.sessionManager.branchNavigationRevision !== branchRevision;
 	};
 	let ownerReviewTransportClosed = false;
 	const closeOwnerReviewTransport = (): void => {
@@ -2918,8 +2918,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
 						throw err;
 					} finally {
-						// No-op and ask probes can return cancelled:false. A post-commit failure
-						// can also throw while rebuilding the new branch, so check the leaf itself.
+						// A veto or no-op leaves the navigation revision unchanged, even if a side turn journals usage.
 						if (reviewContextMoved()) {
 							inputGate.commitSessionChange(command);
 							ownerReview.reset();
