@@ -2635,10 +2635,12 @@ describe("openai-codex streaming", () => {
 			pending = turn;
 			const sendingSocket = await waitForCodexFixtureMilestone(deadline, turn, sent.promise, "the WebSocket send");
 			await scheduler.yield(); // Abort while the transport waits for a frame, not inside send().
+			expect(sendingSocket).toBe(prewarmed);
+			// A retryable receive failure closes this attempt before reconnect backoff.
+			expect(sendingSocket.readyState).toBe(MockWebSocket.OPEN);
 			controller.abort(abortReason);
 			const result = await untilAborted(deadline, turn);
 
-			expect(sendingSocket).toBe(prewarmed);
 			expect(ws.requests.length).toBeGreaterThanOrEqual(1);
 			expect(result.stopReason).toBe("aborted");
 			expect(result.errorMessage).toBe(abortReason);
