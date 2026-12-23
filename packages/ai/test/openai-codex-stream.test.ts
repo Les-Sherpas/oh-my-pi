@@ -982,11 +982,15 @@ describe("openai-codex streaming", () => {
 
 	it("waits for caller abort when SSE streams only no-progress status events", async () => {
 		const controller = new AbortController();
-		setTimeout(() => controller.abort(), 30);
-		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
+		const stream = streamOpenAICodexResponses(createSseTestModel(), createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
 			fetch: captureFetch(request => createNoProgressCodexSse(request.signal)),
 			signal: controller.signal,
 		});
+		for await (const event of stream) {
+			if (event.type === "toolcall_start") controller.abort();
+		}
+		const result = await stream.result();
 
 		expect(result.stopReason).toBe("aborted");
 		expect(result.errorMessage).not.toBe("OpenAI Codex SSE stream stalled while waiting for the next event");
@@ -2548,13 +2552,12 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("waits for caller abort when a prewarmed websocket is silent before its first event", async () => {
-		const ws = installScriptedWebSocket(() => {});
-		const fetchMock = captureFetch();
 		const controller = new AbortController();
+		const ws = installScriptedWebSocket(() => controller.abort());
+		const fetchMock = captureFetch();
 		using options = wsSession("ws-idle-timeout-session", { fetch: fetchMock });
 		const model = createCodexTestModel(CHATGPT_BACKEND);
 		await prewarmOpenAICodexResponses(model, options);
-		setTimeout(() => controller.abort(), 30);
 		const result = await runCodex(model, createCodexTestContext(), { ...options, signal: controller.signal });
 
 		expect(ws.requests.length).toBeGreaterThanOrEqual(1);
