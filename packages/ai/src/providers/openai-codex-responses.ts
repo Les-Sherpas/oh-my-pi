@@ -1530,30 +1530,66 @@ function createCodexRequestContext(
 	};
 }
 
-/** Verify every pinned text message survived provider encoding exactly; do not send a partially redacted review. */
+/** Compare the entire pinned transcript, including the provenance of each returned blob, before sending it. */
 function assertCodexReviewInput(input: InputItem[] | undefined, context: Context): void {
-	let index = 0;
-	for (const encoded of input ?? []) {
-		if (encoded.role !== "user" && encoded.type !== "function_call_output") continue;
-		while (context.messages[index]?.role === "assistant") index++;
-		const message = context.messages[index++];
-		const userBlock =
-			encoded?.role === "user" && Array.isArray(encoded.content) && encoded.content.length === 1
-				? asRecord(encoded.content[0])
-				: null;
-		const toolBlock = message?.role === "toolResult" && message.content.length === 1 ? message.content[0] : undefined;
-		const isExact =
-			message?.role === "user"
-				? typeof message.content === "string" &&
-					userBlock?.type === "input_text" &&
-					userBlock.text === message.content
-				: toolBlock?.type === "text" &&
-					encoded?.type === "function_call_output" &&
-					encoded.output === toolBlock.text;
-		if (!isExact) throw new Error("Pinned review input was rewritten during Codex encoding.");
+	const mismatch = () => new Error("Pinned review input was rewritten during Codex encoding.");
+	const instructions = normalizeSystemPrompts(context.systemPrompt);
+	if (
+		!input ||
+		input.length !== instructions.length + context.messages.length ||
+		context.messages[0]?.role !== "user"
+	) {
+		throw mismatch();
 	}
-	while (context.messages[index]?.role === "assistant") index++;
-	if (index !== context.messages.length) throw new Error("Pinned review text is missing from the Codex request.");
+	for (let index = 0; index < instructions.length; index++) {
+		const item = input[index];
+		const part = Array.isArray(item.content) && item.content.length === 1 ? asRecord(item.content[0]) : null;
+		if (item.role !== "developer" || part?.type !== "input_text" || part.text !== instructions[index])
+			throw mismatch();
+	}
+	const seenCallIds = new Set<string>();
+	for (let index = 0; index < context.messages.length; index++) {
+		const encoded = input[instructions.length + index];
+		const message = context.messages[index];
+		if (index === 0 && message.role === "user") {
+			const block =
+				encoded.role === "user" && Array.isArray(encoded.content) && encoded.content.length === 1
+					? asRecord(encoded.content[0])
+					: null;
+			if (typeof message.content !== "string" || block?.type !== "input_text" || block.text !== message.content) {
+				throw mismatch();
+			}
+			continue;
+		}
+
+		const call = message.role === "assistant" && message.content.length === 1 ? message.content[0] : undefined;
+		const result = context.messages[index + 1];
+		const output = input[instructions.length + index + 1];
+		if (call?.type !== "toolCall" || result?.role !== "toolResult") throw mismatch();
+		const sep = call.id.indexOf("|");
+		const callId = call.id.slice(0, sep);
+		const text = result.content.length === 1 ? result.content[0] : undefined;
+		if (
+			sep <= 0 ||
+			seenCallIds.has(callId) ||
+			result.toolCallId !== call.id ||
+			result.toolName !== call.name ||
+			text?.type !== "text" ||
+			encoded.type !== "function_call" ||
+			encoded.call_id !== callId ||
+			(encoded.id !== undefined && encoded.id !== call.id.slice(sep + 1)) ||
+			encoded.name !== call.name ||
+			"namespace" in encoded ||
+			encoded.arguments !== JSON.stringify(call.arguments) ||
+			output?.type !== "function_call_output" ||
+			output.call_id !== callId ||
+			output.output !== text.text
+		) {
+			throw mismatch();
+		}
+		seenCallIds.add(callId);
+		index++;
+	}
 }
 
 async function buildCodexRequestContext(

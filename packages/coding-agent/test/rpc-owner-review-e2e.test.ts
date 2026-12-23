@@ -16,6 +16,8 @@ const SUBMIT = "submit_review";
 const FILE = "limits.ts";
 const CALLER = "caller.ts";
 const CALLER_TEXT = "export const fallback = 3;\n";
+const DUMMY_CREDENTIAL = `ghp_${"AbCd1234EfGh5678IjKl9012MnOp3456QrSt"}`;
+const REDACTED_CALLER = `${DUMMY_CREDENTIAL}.ts`;
 const READ = "read_review_context";
 
 type Frame = Record<string, unknown>;
@@ -104,7 +106,8 @@ PATCH
 fi
 if [ "$1" = api ] && [ "$2" = graphql ] && [ "$3" = --hostname ] && [ "$4" = github.com ]; then
   printf '%s\\n' "\${12}" >> '${contextReads}'
-  if [ "$8" = owner=owner ] && [ "\${10}" = name=repo ] && [ "\${12}" = 'expression=${head}:${CALLER}' ]; then
+  if [ "$8" = owner=owner ] && [ "\${10}" = name=repo ] &&
+     { [ "\${12}" = 'expression=${head}:${CALLER}' ] || [ "\${12}" = 'expression=${head}:${REDACTED_CALLER}' ]; }; then
     printf '%s\\n' '${JSON.stringify({ data: { repository: { object: { text: CALLER_TEXT, byteSize: Buffer.byteLength(CALLER_TEXT), isBinary: false } } } })}'
     exit 0
   fi
@@ -148,6 +151,7 @@ exit 1
 			"findings",
 			...failedReplyKinds,
 			...navigationRaces.map(race => race.name),
+			"redacted-context-path",
 		];
 		const requests: CodexReviewRequest[] = [];
 		let providerCalls = 0;
@@ -177,12 +181,24 @@ exit 1
 				}
 				if (kind === "unsupported-media-type") return new Response("Unsupported media type", { status: 415 });
 				const responseId = `response_${index}`;
-				const read = kind === "context" || kind === "missing-context" || kind === "invalid-context-evidence";
+				const read =
+					kind === "context" ||
+					kind === "missing-context" ||
+					kind === "invalid-context-evidence" ||
+					kind === "redacted-context-path";
 				const findings =
 					kind === "findings" ? [{ path: FILE, line: 1, detail: "The zero limit disables batching." }] : [];
 				const args = JSON.stringify(
 					read
-						? { side: "head", path: kind === "missing-context" ? "missing.ts" : CALLER }
+						? {
+								side: "head",
+								path:
+									kind === "missing-context"
+										? "missing.ts"
+										: kind === "redacted-context-path"
+											? REDACTED_CALLER
+											: CALLER,
+							}
 						: { complete: true, findings, reviewedPaths: kind === "partial-coverage" ? [] : [FILE] },
 				);
 				if (kind === "text-only") return sse(textEvents(args, responseId));
@@ -572,7 +588,15 @@ globalThis.WebSocket = class {
 				expect(parts).toEqual([patch]);
 			}
 
-			expect(requests[3].input.some(item => item.output === CALLER_TEXT)).toBe(true);
+			expect(requests[3].input.filter(item => item.role !== "developer" && item.role !== "user")).toMatchObject([
+				{
+					type: "function_call",
+					call_id: "call_3",
+					name: READ,
+					arguments: JSON.stringify({ side: "head", path: CALLER }),
+				},
+				{ type: "function_call_output", call_id: "call_3", output: CALLER_TEXT },
+			]);
 
 			const raceReceipts: Frame[] = [];
 			await Bun.write(delayNavigation, "");
@@ -635,11 +659,22 @@ globalThis.WebSocket = class {
 					raceReceipts.push(outcome);
 				}
 			}
+			// The pinned blob is fetched, but a transformed call label must not reach a second inference.
+			const redactedContext = await start("redacted-context-path");
+			expectedFailures.push(redactedContext);
+			expect(await awaitFrame("provider context path redaction outcome", isOutcome)).toMatchObject({
+				type: "owner_review_failed",
+				runId: redactedContext,
+				status: "failed",
+			});
+			expect((await Bun.file(contextReads).text()).endsWith(`expression=${head}:${REDACTED_CALLER}\n`)).toBe(true);
+			expect(await take("redacted-context-path-lookup", redactedContext)).toEqual({ receipt: null });
+			expect(providerCalls).toBe(replyKinds.length);
+
 			// Credential-pattern filtering in the built-in encoder must stop the run, not send a redacted diff.
-			const dummyCredential = `ghp_${"AbCd1234EfGh5678IjKl9012MnOp3456QrSt"}`;
 			await Bun.write(
 				alternatePatch,
-				`${patch.replace("+export const batchLimit = 0;", `+export const batchLimit = 0; // ${dummyCredential}`)}\n`,
+				`${patch.replace("+export const batchLimit = 0;", `+export const batchLimit = 0; // ${DUMMY_CREDENTIAL}`)}\n`,
 			);
 			const providerRedaction = await start("provider-redaction");
 			expectedFailures.push(providerRedaction);
