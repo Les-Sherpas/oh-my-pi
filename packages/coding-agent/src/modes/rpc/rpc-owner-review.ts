@@ -459,21 +459,17 @@ async function analyzePatch(
 		for (;;) {
 			signal.throwIfAborted();
 			if (usedReads.size !== 0) costGate.admit();
-			const { message, call } = await completeNativeCodexToolTurn(
-				model,
-				obfuscateProviderContext(session.obfuscator, {
-					systemPrompt: [reviewPrompt],
-					messages,
-					tools: [tool, readOwnerReviewContextTool],
-				}),
-				{
-					signal,
-					sessionId: requestSession,
-					apiKey,
-					maxTokens,
-					maxInFlightRequests,
-				},
-			);
+			const context = { systemPrompt: [reviewPrompt], messages, tools: [tool, readOwnerReviewContextTool] };
+			if (obfuscateProviderContext(session.obfuscator, context) !== context) {
+				throw new Error("Pinned review input requires redaction and cannot be reviewed in full.");
+			}
+			const { message, call } = await completeNativeCodexToolTurn(model, context, {
+				signal,
+				sessionId: requestSession,
+				apiKey,
+				maxTokens,
+				maxInFlightRequests,
+			});
 			costGate.record(message.usage.cost.total);
 			journal?.(message);
 			if (call?.name !== readOwnerReviewContextTool.name) return call;
@@ -522,17 +518,25 @@ export function createRpcOwnerReview(
 			const selected = session.model;
 			const spec = selected ? `${selected.provider}/${selected.id}` : "";
 			if (
+				!selected ||
 				!roleDefaultModels()["owner-review"]?.includes(spec) ||
 				toReasoningEffort(session.thinkingLevel) !== Effort.High
 			) {
 				throw new Error("Managed owner review requires the configured bundled SOL model at high effort.");
 			}
 			const { model } = resolveBundledModelSpec(spec, "owner review model");
+			// A workspace override can preserve the selection label while changing its request route.
 			if (
 				model.api !== "openai-codex-responses" ||
 				model.baseUrl !== CODEX_BASE_URL ||
-				model.id !== selected?.id ||
-				(model.requestModelId !== undefined && model.requestModelId !== model.id)
+				model.transport !== undefined ||
+				(model.requestModelId ?? model.id) !== model.id ||
+				selected.api !== model.api ||
+				selected.baseUrl !== model.baseUrl ||
+				selected.transport !== model.transport ||
+				(selected.headers !== undefined && Object.keys(selected.headers).length !== 0) ||
+				(selected.providerType ?? selected.provider) !== (model.providerType ?? model.provider) ||
+				(selected.requestModelId ?? selected.id) !== model.id
 			) {
 				throw new Error("Managed owner review requires the official full Codex Responses route.");
 			}

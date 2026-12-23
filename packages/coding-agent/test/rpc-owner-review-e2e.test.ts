@@ -66,6 +66,7 @@ test.skipIf(process.platform === "win32")(
 		};
 		const compare = `/repos/owner/repo/compare/${baseTip}...${head}`;
 		const limitedFiles = temp.join("truncated-compare");
+		const alternatePatch = temp.join("alternate-pinned-patch");
 		const contextReads = temp.join("context-reads");
 		await Bun.write(contextReads, "");
 		const gh = temp.join("bin", "gh");
@@ -87,6 +88,10 @@ if [ "$1" = api ] && [ "$2" = --hostname ] && [ "$3" = github.com ]; then
       exit 0
     fi
     if [ "$5" = --header ] && [ "$6" = 'Accept: application/vnd.github.diff' ]; then
+      if [ -f '${alternatePatch}' ]; then
+        cat '${alternatePatch}'
+        exit 0
+      fi
       cat <<'PATCH'
 ${patch}
 PATCH
@@ -474,6 +479,41 @@ globalThis.WebSocket = class {
 			}
 
 			expect(requests[2].input.some(item => item.output === CALLER_TEXT)).toBe(true);
+			// Credential-pattern filtering in the built-in encoder must stop the run, not send a redacted diff.
+			const dummyCredential = `ghp_${"AbCd1234EfGh5678IjKl9012MnOp3456QrSt"}`;
+			await Bun.write(
+				alternatePatch,
+				`${patch.replace("+export const batchLimit = 0;", `+export const batchLimit = 0; // ${dummyCredential}`)}\n`,
+			);
+			const providerRedaction = await start("provider-redaction");
+			expectedFailures.push(providerRedaction);
+			expect(await awaitFrame("provider redaction outcome", isOutcome)).toMatchObject({
+				type: "owner_review_failed",
+				runId: providerRedaction,
+				status: "failed",
+			});
+			expect(await take("provider-redaction-lookup", providerRedaction)).toEqual({ receipt: null });
+			expect(providerCalls).toBe(replyKinds.length);
+			await fs.rm(alternatePatch);
+
+			// Session redaction has the same fail-closed effect using a harmless fixture word.
+			await request({
+				type: "register_secret",
+				id: "redact-fixture-text",
+				secret: "review-dummy",
+				value: "batchLimit",
+				expiresAt: Date.now() + 30_000,
+				tools: ["bash"],
+			});
+			const sessionRedaction = await start("session-redaction");
+			expectedFailures.push(sessionRedaction);
+			expect(await awaitFrame("session redaction outcome", isOutcome)).toMatchObject({
+				type: "owner_review_failed",
+				runId: sessionRedaction,
+				status: "failed",
+			});
+			expect(await take("session-redaction-lookup", sessionRedaction)).toEqual({ receipt: null });
+			expect(providerCalls).toBe(replyKinds.length);
 			await Bun.write(limitedFiles, "");
 			const truncatedRun = await start("truncated-compare");
 			expectedFailures.push(truncatedRun);

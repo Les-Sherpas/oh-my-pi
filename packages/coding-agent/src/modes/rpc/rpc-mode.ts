@@ -603,6 +603,7 @@ const SESSION_CHANGE_TYPES: Record<string, true> = {
 	switch_session: true,
 	branch: true,
 	fork: true,
+	navigate_tree: true,
 	open_session: true,
 };
 
@@ -2423,11 +2424,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	await emitAvailableCommandsUpdate();
 
 	const inputGate = new RpcUserInputGate();
-	// A pre-clear hook or queued admission can finish *during* reset (e.g. while session_clear
-	// extensions run). Wait for its outcome before admitting that frame or discarding it.
-	let clearingContext: Promise<void> | undefined;
+	// An admission already in flight can finish its preparation during an in-place
+	// context change. Wait for the outcome before admitting or discarding that frame.
+	let changingContext: Promise<void> | undefined;
 	const isCurrentInput = async (command: RpcCommand): Promise<boolean> => {
-		if (clearingContext) await clearingContext;
+		if (changingContext) await changingContext;
 		return inputGate.isCurrent(command);
 	};
 	type OrderedUserInput = Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" | "abort_and_prompt" }>;
@@ -2796,7 +2797,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					while (session.isCompacting) await Bun.sleep(10);
 				}
 				const clear = Promise.withResolvers<void>();
-				clearingContext = clear.promise;
+				changingContext = clear.promise;
 				try {
 					const result = await session.resetSessionContext();
 					if (!result) {
@@ -2809,7 +2810,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					void settleWatcher.check();
 					return success(id, "clear_context", { droppedCount: result.droppedCount });
 				} finally {
-					clearingContext = undefined;
+					changingContext = undefined;
 					clear.resolve();
 				}
 			}
@@ -2882,14 +2883,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const busy = new SessionBusyError("navigate the session tree");
 					return error(id, "navigate_tree", busy.message, "session_busy");
 				}
-				// Held from the first await to the response, as a session change holds it.
-				const releaseSettle = settleWatcher.hold();
-				composerPredictions.beforeSessionChange();
+				const navigation = Promise.withResolvers<void>();
+				changingContext = navigation.promise;
 				try {
+					composerPredictions.beforeSessionChange();
 					await btw.close();
 					// A goal continuation waiting to start is held until the navigation ends, then resumes (same session).
 					await goalController.beginSessionChange();
-					let result: NavigateTreeResult;
+					const priorLeaf = session.sessionManager.getLeafId();
+					let result: NavigateTreeResult | undefined;
 					try {
 						result = await session.navigateTree(command.entryId, {
 							summarize: command.summarize === true,
@@ -2905,6 +2907,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
 						throw err;
 					} finally {
+						// No-op and ask probes can return cancelled:false. A post-commit failure
+						// can also throw while rebuilding the new branch, so check the leaf itself.
+						if (!result?.cancelled && !result?.reopenAsk && session.sessionManager.getLeafId() !== priorLeaf) {
+							inputGate.commitSessionChange(command);
+							ownerReview.reset();
+						}
 						await goalController.endSessionChange();
 						// Respond only once a resumed continuation is scheduled.
 						await goalController.settled();
@@ -2923,8 +2931,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						editorText: result.editorText,
 					});
 				} finally {
+					changingContext = undefined;
+					navigation.resolve();
 					restoreComposerOffer();
-					releaseSettle();
 				}
 			}
 

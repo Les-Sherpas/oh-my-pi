@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import type { ToolCall } from "@oh-my-pi/pi-ai";
-import { RpcOwnerReview } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-owner-review";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
+import type { Model, ToolCall } from "@oh-my-pi/pi-ai";
+import { resolveBundledModelSpec } from "@oh-my-pi/pi-catalog/models";
+import { createRpcOwnerReview, RpcOwnerReview } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-owner-review";
 import type {
 	OwnerReviewParams,
 	OwnerReviewReceiptEvent,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/wire/rpc-wire.generated";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 
 const PATCH = "diff --git a/app.ts b/app.ts\n--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-return false;\n+return true;\n";
 const HEAD = "a".repeat(40);
@@ -54,6 +57,48 @@ function reviewHost({
 	});
 	return { review, events, session };
 }
+
+describe("owner review route admission", () => {
+	const { model } = resolveBundledModelSpec("openai-codex/gpt-6.2-sol");
+	const afterAdmission = new Error("Synthetic stop before repository or provider access");
+	function select(overrides: Partial<Model>, thinkingLevel: ThinkingLevel = ThinkingLevel.High) {
+		const session = {
+			model: { ...model, ...overrides },
+			thinkingLevel,
+			get sessionManager(): never {
+				throw afterAdmission;
+			},
+		} as unknown as AgentSession;
+		return createRpcOwnerReview(
+			session,
+			() => {},
+			async () => () => true,
+		);
+	}
+
+	const alternateRoutes: Record<string, Partial<Model>> = {
+		endpoint: { baseUrl: "https://review.example.invalid/api" },
+		API: { api: "openai-responses" },
+		"wire ID": { requestModelId: "synthetic-alternate-model" },
+		transport: { transport: "pi-native" },
+		backend: { providerType: "synthetic-alternate-backend" },
+		headers: { headers: { "X-Fixture-Lane": "alternate" } },
+	};
+	for (const [dimension, override] of Object.entries(alternateRoutes)) {
+		test(`refuses a same-label selection with a different ${dimension}`, () => {
+			expect(() => select(override).start(request())).toThrow("requires the official full Codex Responses route");
+		});
+	}
+
+	test("admits a high-effort selection with matching effective route despite local metadata", async () => {
+		const review = select({ name: "Local display name", requestModelId: model.id });
+		await expect(review.start(request())).rejects.toBe(afterAdmission);
+	});
+
+	test("refuses the official route at a different effort", () => {
+		expect(() => select({}, ThinkingLevel.Medium).start(request())).toThrow("at high effort");
+	});
+});
 
 describe("owner review receipts", () => {
 	test("publishes only after structured completion and makes the same immutable verdict available for lookup", async () => {

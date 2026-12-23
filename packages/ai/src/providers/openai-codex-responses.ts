@@ -196,7 +196,12 @@ import {
 	ResponsesWebSocketConnection,
 	ResponsesWebSocketTransportError,
 } from "./responses-websocket-connection";
-import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
+import {
+	normalizeToolCallId,
+	redactSensitiveInObject,
+	transformMessages,
+	withCredentialRedaction,
+} from "./transform-messages";
 
 export interface OpenAICodexResponsesOptions extends StreamOptions {
 	/** In-process terminal evidence for the direct managed review caller only. */
@@ -1525,6 +1530,32 @@ function createCodexRequestContext(
 	};
 }
 
+/** Verify every pinned text message survived provider encoding exactly; do not send a partially redacted review. */
+function assertCodexReviewInput(input: InputItem[] | undefined, context: Context): void {
+	let index = 0;
+	for (const encoded of input ?? []) {
+		if (encoded.role !== "user" && encoded.type !== "function_call_output") continue;
+		while (context.messages[index]?.role === "assistant") index++;
+		const message = context.messages[index++];
+		const userBlock =
+			encoded?.role === "user" && Array.isArray(encoded.content) && encoded.content.length === 1
+				? asRecord(encoded.content[0])
+				: null;
+		const toolBlock = message?.role === "toolResult" && message.content.length === 1 ? message.content[0] : undefined;
+		const isExact =
+			message?.role === "user"
+				? typeof message.content === "string" &&
+					userBlock?.type === "input_text" &&
+					userBlock.text === message.content
+				: toolBlock?.type === "text" &&
+					encoded?.type === "function_call_output" &&
+					encoded.output === toolBlock.text;
+		if (!isExact) throw new Error("Pinned review input was rewritten during Codex encoding.");
+	}
+	while (context.messages[index]?.role === "assistant") index++;
+	if (index !== context.messages.length) throw new Error("Pinned review text is missing from the Codex request.");
+}
+
 async function buildCodexRequestContext(
 	model: Model<"openai-codex-responses">,
 	context: Context,
@@ -1532,7 +1563,13 @@ async function buildCodexRequestContext(
 ): Promise<CodexRequestContext> {
 	const responsesLite = resolveCodexResponsesLite(options?.responsesLite);
 	const resolvedOptions = options?.responsesLite === responsesLite ? options : { ...options, responsesLite };
-	const body = await buildCodexRequestBody(model, context, resolvedOptions, getOpenAIPromptCacheKey(options));
+	const requireExactReviewInput = options?.[codexAuthoritativeTool] !== undefined;
+	const body = requireExactReviewInput
+		? await withCredentialRedaction(true, () =>
+				buildCodexRequestBody(model, context, resolvedOptions, getOpenAIPromptCacheKey(options)),
+			)
+		: await buildCodexRequestBody(model, context, resolvedOptions, getOpenAIPromptCacheKey(options));
+	if (requireExactReviewInput) assertCodexReviewInput(body.input, context);
 	const isSameSessionFork =
 		options?.cursorRole === "fork" &&
 		(options.parentSessionId === undefined || options.parentSessionId === options.sessionId);
