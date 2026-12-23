@@ -19,7 +19,7 @@ import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
 import { InvalidSecretGrantError, SecretsDisabledError } from "../../secrets/session-secrets";
@@ -116,6 +116,7 @@ import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker, type RpcModelPickerResult }
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
 import { RpcOutputWriter, streamDeltaOf } from "./rpc-output";
+import { createRpcOwnerReview, OWNER_REVIEW_RECEIPT_VERSION } from "./rpc-owner-review";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
@@ -588,6 +589,7 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 
 const USER_INPUT_TYPES: Record<string, true> = {
 	prompt: true,
+	owner_review: true,
 	steer: true,
 	follow_up: true,
 	abort_and_prompt: true,
@@ -601,6 +603,7 @@ const SESSION_CHANGE_TYPES: Record<string, true> = {
 	switch_session: true,
 	branch: true,
 	fork: true,
+	navigate_tree: true,
 	open_session: true,
 };
 
@@ -1829,7 +1832,49 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const stdout = process.platform === "win32" ? fs.createWriteStream("", { fd: 1, autoClose: false }) : process.stdout;
 	// The writer can fail before the bridge is constructed.
 	let dictationBridge: RpcDictationBridge | undefined = undefined;
+	const encodeFrames = (frame: object) => frameEncoder.encodeFrames(frame);
+	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
+		const delta = streamDeltaOf(obj, encodeFrames);
+		if (delta) outputWriter.writeDelta(delta);
+		else outputWriter.write(frameEncoder.encodeFrames(obj));
+		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
+			frameEncoder.setProtocolVersion(2);
+	};
+	const pendingReviewChanges = new Set<Promise<void>>();
+	let reviewChangeEpoch = 0;
+	const reviewChangeFrames = new WeakMap<RpcCommand, () => void>();
+	const holdReviewPublication = (): (() => void) => {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		pendingReviewChanges.add(promise);
+		reviewChangeEpoch++;
+		return () => {
+			pendingReviewChanges.delete(promise);
+			resolve();
+		};
+	};
+	const ownerReview = createRpcOwnerReview(session, output, async signal => {
+		while (pendingReviewChanges.size > 0) {
+			await untilAborted(signal, Promise.all(pendingReviewChanges));
+		}
+		const checkedEpoch = reviewChangeEpoch;
+		return () => checkedEpoch === reviewChangeEpoch;
+	});
+	const captureReviewContext = (): (() => boolean) => {
+		const sessionId = session.sessionManager.getSessionId();
+		const file = session.sessionFile;
+		const branchRevision = session.sessionManager.branchNavigationRevision;
+		return () =>
+			session.sessionManager.getSessionId() !== sessionId ||
+			session.sessionFile !== file ||
+			session.sessionManager.branchNavigationRevision !== branchRevision;
+	};
+	let ownerReviewTransportClosed = false;
+	const closeOwnerReviewTransport = (): void => {
+		ownerReviewTransportClosed = true;
+		ownerReview.reset();
+	};
 	const outputWriter = new RpcOutputWriter(stdout, failure => {
+		closeOwnerReviewTransport();
 		logger.error("RPC output delivery failed", { error: String(failure) });
 		dictationBridge?.dispose();
 		void session
@@ -1846,16 +1891,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
 			supportsBashExcludeFromContext: true,
 			supportsComposerPredictions: true,
+			ownerReviewReceiptVersion: OWNER_REVIEW_RECEIPT_VERSION,
 		}),
 	);
-	const encodeFrames = (frame: object) => frameEncoder.encodeFrames(frame);
-	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
-		const delta = streamDeltaOf(obj, encodeFrames);
-		if (delta) outputWriter.writeDelta(delta);
-		else outputWriter.write(frameEncoder.encodeFrames(obj));
-		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
-			frameEncoder.setProtocolVersion(2);
-	};
 	const emitRpcTitles = shouldEmitRpcTitles();
 
 	const success = <T extends RpcCommand["type"]>(
@@ -1991,12 +2029,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	let sessionChangesInProgress = 0;
 	const withSessionChange = async <T>(change: () => Promise<T>): Promise<T> => {
 		sessionChangesInProgress++;
+		const releaseReview = holdReviewPublication();
 		// The whole change is one unit of settlement: every prompt_result it causes comes before session_settled.
 		const releaseSettle = settleWatcher.hold();
 		try {
 			return await change();
 		} finally {
 			sessionChangesInProgress--;
+			releaseReview();
 			releaseSettle();
 		}
 	};
@@ -2242,10 +2282,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// A transport error during startup must not be an unhandled rejection; the final await below still throws it.
 	// Input ending while startup still runs means no client is left to answer a dialog it awaits: reject them.
 	const inputRead = readRpcInputFrames(input, receiveFrame, message => output(error(undefined, "parse", message)));
-	const rejectStartupDialogs = (): void => {
+	const onInputClosed = (): void => {
+		closeOwnerReviewTransport();
 		if (heldFrames) pendingExtensionRequests.rejectAll("RPC client disconnected during startup");
 	};
-	inputRead.then(rejectStartupDialogs, rejectStartupDialogs);
+	inputRead.then(onInputClosed, onInputClosed);
 
 	// Set up extensions with RPC-based UI context
 	await initializeExtensions(session, {
@@ -2261,11 +2302,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await btw.close();
 				await goalController.beginSessionChange();
 				using runEnd = watchRunEnd(session);
+				const reviewContextMoved = captureReviewContext();
 				let result: T | undefined;
 				try {
 					result = await change();
 					return result;
 				} finally {
+					// Explicit reload can replace context without changing the saved session or leaf.
+					if (reviewContextMoved() || (detachesRun && result?.cancelled === false)) ownerReview.reset();
 					// Reattaches only if the session actually changed, then re-checks settlement. A change that throws
 					// detached the run if it ended it or no turn streams any more; a refusal throws while it still streams.
 					await goalController.endSessionChange({
@@ -2295,6 +2339,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		onShutdown: () => {
 			shutdownState.requested = true;
 			dictationBridge.dispose();
+			closeOwnerReviewTransport();
 		},
 		trackAgentInvokingMessage: task => {
 			extensionUserMessageTracker.trackAgentMessageTask(task);
@@ -2390,11 +2435,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	await emitAvailableCommandsUpdate();
 
 	const inputGate = new RpcUserInputGate();
-	// A pre-clear hook or queued admission can finish *during* reset (e.g. while session_clear
-	// extensions run). Wait for its outcome before admitting that frame or discarding it.
-	let clearingContext: Promise<void> | undefined;
+	// An admission already in flight can finish its preparation during an in-place
+	// context change. Wait for the outcome before admitting or discarding that frame.
+	let changingContext: Promise<void> | undefined;
 	const isCurrentInput = async (command: RpcCommand): Promise<boolean> => {
-		if (clearingContext) await clearingContext;
+		if (changingContext) await changingContext;
 		return inputGate.isCurrent(command);
 	};
 	type OrderedUserInput = Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" | "abort_and_prompt" }>;
@@ -2587,6 +2632,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// and can persist credentials after the client asked to abort.
 	const builtinCommandAborts = new Set<AbortController>();
 	const abortBuiltinCommands = (reason: string): void => {
+		ownerReview.cancel();
 		for (const controller of builtinCommandAborts) controller.abort(reason);
 		builtinCommandAborts.clear();
 	};
@@ -2626,6 +2672,37 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					throw promptSetupError;
 				}
 			}
+
+			case "owner_review": {
+				if (
+					!(await isCurrentInput(command)) ||
+					ownerReviewTransportClosed ||
+					shutdownState.requested ||
+					sessionChangesInProgress > 0
+				) {
+					return error(id, "owner_review", "The review session changed, closed, or was interrupted.");
+				}
+				const { runId } = command;
+				const completion = ownerReview.start(command);
+				shutdownCoordinator.track(
+					completion.catch((cause: unknown) => {
+						if (!ownerReviewTransportClosed && !shutdownState.requested) {
+							output({
+								type: "owner_review_failed",
+								version: OWNER_REVIEW_RECEIPT_VERSION,
+								runId,
+								status: cause instanceof DOMException && cause.name === "AbortError" ? "cancelled" : "failed",
+							});
+						}
+					}),
+				);
+				return success(id, "owner_review", { runId });
+			}
+
+			case "take_owner_review_receipt":
+				return success(id, "take_owner_review_receipt", {
+					receipt: pendingReviewChanges.size === 0 ? ownerReview.lookup(command.runId) : null,
+				});
 
 			case "steer":
 			case "follow_up": {
@@ -2684,6 +2761,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (!(await isCurrentInput(command)) || !session.isStreaming || !session.hasInterruptibleInput) {
 						return false;
 					}
+					ownerReview.cancel();
 					await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true, detachTools: true });
 					return true;
 				});
@@ -2730,19 +2808,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					while (session.isCompacting) await Bun.sleep(10);
 				}
 				const clear = Promise.withResolvers<void>();
-				clearingContext = clear.promise;
+				changingContext = clear.promise;
 				try {
 					const result = await session.resetSessionContext();
 					if (!result) {
 						return error(id, "clear_context", new SessionBusyError("clear the context").message, "session_busy");
 					}
 					inputGate.commitSessionChange(command);
+					ownerReview.reset();
 					// Clearing can close a paused run without an agent_end for its prompts or settle subscribers.
 					promptResults.abortOpen();
 					void settleWatcher.check();
 					return success(id, "clear_context", { droppedCount: result.droppedCount });
 				} finally {
-					clearingContext = undefined;
+					changingContext = undefined;
 					clear.resolve();
 				}
 			}
@@ -2794,6 +2873,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				if (!result.data.cancelled) {
 					inputGate.commitSessionChange(command);
+					ownerReview.reset();
 					// `branch` leaves a live run streaming to its normal yield; new/switch detach it.
 					if (command.type !== "branch" && command.type !== "fork") promptResults.abortOpen();
 					// The detached run publishes no agent_end to settle on.
@@ -2814,14 +2894,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const busy = new SessionBusyError("navigate the session tree");
 					return error(id, "navigate_tree", busy.message, "session_busy");
 				}
-				// Held from the first await to the response, as a session change holds it.
-				const releaseSettle = settleWatcher.hold();
-				composerPredictions.beforeSessionChange();
+				const navigation = Promise.withResolvers<void>();
+				changingContext = navigation.promise;
 				try {
+					composerPredictions.beforeSessionChange();
 					await btw.close();
 					// A goal continuation waiting to start is held until the navigation ends, then resumes (same session).
 					await goalController.beginSessionChange();
-					let result: NavigateTreeResult;
+					const reviewContextMoved = captureReviewContext();
+					let result: NavigateTreeResult | undefined;
 					try {
 						result = await session.navigateTree(command.entryId, {
 							summarize: command.summarize === true,
@@ -2837,6 +2918,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
 						throw err;
 					} finally {
+						// A veto or no-op leaves the navigation revision unchanged, even if a side turn journals usage.
+						if (reviewContextMoved()) {
+							inputGate.commitSessionChange(command);
+							ownerReview.reset();
+						}
 						await goalController.endSessionChange();
 						// Respond only once a resumed continuation is scheduled.
 						await goalController.settled();
@@ -2855,8 +2941,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						editorText: result.editorText,
 					});
 				} finally {
+					changingContext = undefined;
+					navigation.resolve();
 					restoreComposerOffer();
-					releaseSettle();
 				}
 			}
 
@@ -2898,7 +2985,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					// Opening the session that is already open switches nothing and leaves a live run
 					// going. Any real open (switch or new) changes the file, even when an aliased path
 					// reopens a transcript with the same id.
-					if (session.sessionFile !== fileBeforeOpen) promptResults.abortOpen();
+					if (session.sessionFile !== fileBeforeOpen) {
+						ownerReview.reset();
+						promptResults.abortOpen();
+					}
 					void settleWatcher.check();
 					await emitAvailableCommandsUpdate();
 				}
@@ -3697,7 +3787,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
 		if (!Object.hasOwn(SESSION_CHANGE_TYPES, command.type)) return handleCommandImpl(command);
-		return withSessionChange(() => handleCommandImpl(command));
+		try {
+			return await withSessionChange(() => handleCommandImpl(command));
+		} finally {
+			reviewChangeFrames.get(command)?.();
+			reviewChangeFrames.delete(command);
+		}
 	};
 
 	// Deferred shutdown (pi.shutdown() from an extension) must not kill the
@@ -3730,7 +3825,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const inputDispatcher = new RpcInputDispatcher({
 		deps: dispatchFrameDeps,
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
-		acceptInput: command => inputGate.accept(command),
+		acceptInput: command => {
+			inputGate.accept(command);
+			// Hold proof until a queued session change succeeds or is refused. Host aborts are immediate.
+			if (Object.hasOwn(SESSION_CHANGE_TYPES, command.type)) {
+				reviewChangeFrames.set(command, holdReviewPublication());
+			} else if (
+				command.type === "abort" ||
+				command.type === "abort_and_prompt" ||
+				command.type === "abort_and_restore_queue"
+			)
+				ownerReview.cancel();
+		},
 	});
 
 	// Startup is over: run the frames held back meanwhile, then every later frame, through the dispatcher.

@@ -42,6 +42,7 @@ import type { RpcLoopState } from "./rpc-loop";
 import type { BtwHistoryRecord } from "../../session/btw-history";
 import type { McpServerTest } from "../../mcp/connection-test";
 import type { McpReauthFailure } from "../../mcp/reauth-outcome";
+import type { OwnerReviewReceiptEvent, OwnerReviewParams } from "./wire/rpc-wire.generated";
 
 // ============================================================================
 // RPC Commands (stdin)
@@ -59,6 +60,8 @@ export type RpcCommand =
 
 	// Prompting
 	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
+	| ({ id?: string; type: "owner_review" } & OwnerReviewParams)
+	| { id?: string; type: "take_owner_review_receipt"; runId: string }
 	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }
@@ -498,6 +501,8 @@ export interface RpcReadyFrame {
 	supportsBashExcludeFromContext?: boolean;
 	/** `get_composer_prediction` and `composer_prediction` frames exist; older runtimes omit this capability. Require exactly `true`. */
 	supportsComposerPredictions?: boolean;
+	/** Optional managed review receipt protocol advertised by the host. */
+	ownerReviewReceiptVersion?: number;
 }
 
 export interface RpcChunkFrame {
@@ -556,6 +561,14 @@ export type RpcResponse =
 
 	// Prompting (async - events follow)
 	| { id?: string; type: "response"; command: "prompt"; success: true; data?: { agentInvoked: boolean } }
+	| { id?: string; type: "response"; command: "owner_review"; success: true; data: { runId: string } }
+	| {
+			id?: string;
+			type: "response";
+			command: "take_owner_review_receipt";
+			success: true;
+			data: { receipt: OwnerReviewReceiptEvent | null };
+	  }
 	| { id?: string; type: "response"; command: "steer"; success: true }
 	| { id?: string; type: "response"; command: "follow_up"; success: true }
 	| {

@@ -291,6 +291,9 @@ export const streamKiro = createLazyProviderStream(
 	PROVIDER_HANDLED_STREAM_TIMEOUTS,
 );
 
+/** Private, per-attempt native completion callback carried through the lazy built-in adapter. */
+export const codexAuthoritativeTool = Symbol("codexAuthoritativeTool");
+
 /** Stream Codex with provider-owned timeout handling. */
 export const streamOpenAICodexResponses = createLazyProviderStream(
 	() => import("./openai-codex-responses"),

@@ -12,6 +12,7 @@ import {
 	type RpcInputFrameDeps,
 	RpcPendingExtensionRequests,
 	RpcShutdownCoordinator,
+	RpcUserInputGate,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import type {
 	RpcCommand,
@@ -246,6 +247,40 @@ describe("RpcInputDispatcher", () => {
 			await background;
 		}
 		expect(ids()).toEqual(["reset", "abort", "prompt"]);
+	});
+
+	test.each<[string, string[]]>([
+		["committed", ["after"]],
+		["unchanged", ["before", "after"]],
+	])("a %s tree navigation filters pending prompt admissions by frame order", async (outcome, expected) => {
+		const gate = new RpcUserInputGate();
+		const prepared = Promise.withResolvers<void>();
+		const navigated = Promise.withResolvers<void>();
+		const admitted: string[] = [];
+		const tasks: Promise<void>[] = [];
+		const { deps } = makeDeps({
+			prompt: command =>
+				gate.enqueue(async () => {
+					if (command.id === "before") await prepared.promise;
+					if (gate.isCurrent(command)) admitted.push(command.id!);
+				}),
+			navigate_tree: async command => {
+				await navigated.promise;
+				if (outcome === "committed") gate.commitSessionChange(command);
+				return { cancelled: false };
+			},
+		});
+		deps.trackBackgroundTask = task => tasks.push(task);
+		const dispatcher = new RpcInputDispatcher({ deps, acceptInput: command => gate.accept(command) });
+		dispatcher.dispatch({ id: "before", type: "prompt", message: "old branch" });
+		dispatcher.dispatch({ id: "move", type: "navigate_tree", entryId: "target" });
+		dispatcher.dispatch({ id: "after", type: "prompt", message: "next branch" });
+
+		navigated.resolve();
+		await dispatcher.drain();
+		prepared.resolve();
+		await Promise.all(tasks);
+		expect(admitted).toEqual(expected);
 	});
 
 	test("serial command rejection emits an error response and does not poison the queue", async () => {

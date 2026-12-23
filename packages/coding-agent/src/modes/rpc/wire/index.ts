@@ -85,6 +85,8 @@ const notificationDefs = {
 			"ComposerPredictionEvent",
 			"McpReauthResultEvent",
 			"CommandOutputEvent",
+			"OwnerReviewReceiptEvent",
+			"OwnerReviewFailedEvent",
 			"SessionInfoUpdateEvent",
 			"ConfigUpdateEvent",
 			"LoopUpdatedEvent",

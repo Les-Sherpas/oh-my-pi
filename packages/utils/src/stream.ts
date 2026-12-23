@@ -328,6 +328,7 @@ async function* readSseFrames<T>(
 	signal?: AbortSignal,
 	onEvent?: SseEventObserver,
 	onDone?: () => void,
+	requireFrameDelimiter = false,
 ): AsyncGenerator<SseFrame<T>> {
 	// The diagnostic observer is the only reader of `raw`; capture it exactly
 	// when one is attached so the hot path stays allocation-free.
@@ -336,6 +337,7 @@ async function* readSseFrames<T>(
 		: undefined;
 	for await (const sse of readSseEvents(stream, signal, options)) {
 		const isTrailing = trailingEvents.has(sse);
+		if (isTrailing && requireFrameDelimiter) return;
 		notifySseEventObserver(onEvent, sse);
 		const data = sse.data;
 		if (data === "" || data === "[DONE]") {
@@ -364,8 +366,9 @@ export async function* readSseJson<T>(
 	stream: ReadableStream<Uint8Array>,
 	signal?: AbortSignal,
 	onEvent?: SseEventObserver,
+	options?: { requireFrameDelimiter?: boolean },
 ): AsyncGenerator<T> {
-	for await (const frame of readSseFrames<T>(stream, signal, onEvent)) {
+	for await (const frame of readSseFrames<T>(stream, signal, onEvent, undefined, options?.requireFrameDelimiter)) {
 		if (!frame.ok) throw frame.error;
 		yield frame.value;
 	}
