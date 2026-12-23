@@ -39,17 +39,18 @@ Back to stock: `brew uninstall les-sherpas/tap/omp && brew install can1357/tap/o
 ## Gate
 
 `bash scripts/spare/gate.sh`: `bun run check:ts` plus the tests of what the stack changes, then `cargo check`, `go build`/`go vet` and an import of the Rust, Go and Python RPC SDKs, then the tests of the stack's `crates/natives` changes on a host addon built from the tree (`bun --cwd=packages/natives run build`: cargo, the `rust-toolchain.toml` nightly, cmake and ninja); `gate.sh ts|rust|go|python|natives` runs one section. Its tests, like every `bun run test` chunk, run through `scripts/hermetic-test-env.ts` (a fresh HOME, no `PI_*`/`OMP_*` variable, no credential), so a gate run inside an omp session never reaches that session's agent dir, MCP servers or daemon; run a single test file the same way: `bun scripts/hermetic-test-env.ts bun test <file>`.
-`.github/workflows/fork-check.yml` runs it on every pull request into `les-sherpas` and every push to it, one job per
-section, each in an image carrying its toolchain (see "GitHub Actions").
+`.github/workflows/fork-check.yml` keeps the Linux TS, source-built native addon and SDK checks and runs the read-only
+`fork-darwin-preflight.yml` alongside them on `macos-15`. It tests the same PR merge SHA as the Linux jobs, with the
+tree's Bun pin and host addon. It requires successful finishes for the synchronized Codex SSE and WebSocket cancellation
+cases and RPC receipt E2E, plus rejection of a real ad-hoc Mach-O by the fork's signing verifier. A skip is not a pass.
 
 ## GitHub Actions
 
 The repository is public, so GitHub's standard hosted runners cost nothing; the fork uses only those (`ubuntu-latest`,
 `macos-15`): larger runners are billed even on a public repository.
 
-- **The fork's workflows** are `.github/workflows/fork-*.yml`: `fork-check.yml` (the gate) and `fork-release.yml` (see
-  "Release"). The repository's Actions settings require actions pinned by commit SHA and allow only GitHub-owned ones and
-  `oven-sh/setup-bun`.
+- **The fork's workflows** are `.github/workflows/fork-*.yml`. The repository's Actions settings require actions pinned
+  by commit SHA and allow only GitHub-owned ones and `oven-sh/setup-bun`.
 - **Upstream's workflows** (`ci.yml`, `nix.yml`, `bun-cache-warm.yml`, `stale.yml`, …) stay in the tree unchanged, for
   clean rebases, and are disabled on the repository (`disabled_manually`): `scripts/spare/disable-upstream-workflows.sh`
   disables every active workflow under `.github/workflows/` not named `fork-*`. A disabled workflow stays disabled across
@@ -80,26 +81,27 @@ git switch les-sherpas && git pull
 git tag v19.4.9-spare.2 && git push origin v19.4.9-spare.2
 ```
 
-`.github/workflows/fork-release.yml` builds it in two jobs, neither waiting on the other's platform:
+`fork-release.yml` resolves the tag or dry-run commit once and verifies that it is on `les-sherpas`. For tag pushes it
+also checks the push SHA against the live tag. Both platforms check out that immutable SHA; later builds use that SHA
+and the same pinned upstream comparison commit, never a fresh lookup of the release tag.
 
-- `linux` (`ubuntu-latest`) depends on nothing. It fetches the tag and refuses one off `les-sherpas`
-  (`linux-release-tree.sh`, `check-tag.sh`), then gates and builds `omp-linux-x64` and `omp-linux-arm64` from the tag's
-  tree (`linux-build.sh`). It packages the debs (`linux-deb.sh`, see "apt"), attaches binaries and debs to the tap's
-  `omp-v<version>` release, which it creates, and publishes the debs to apt.
-- `darwin` (`macos-15`) runs after it. It imports the Developer ID Application identity into a throwaway keychain
-  (`import-signing-identity.sh`; see "Signing and credentials"), fetches the tags and refuses a tag off `les-sherpas`,
-  installs pinned bun, gates, and builds and signs darwin-arm64 and darwin-x64 (`build-release.ts --targets
-  darwin-arm64,darwin-x64` into `dist/spare/<version>/` with `SHA256SUMS`), and notarizes them (`notarize-darwin.sh`).
-  Then `publish-tap.ts` uploads the darwin binaries to that release and writes `Formula/omp.rb` from
-  `scripts/spare/omp.rb.template`, taking the Linux sha256 from the release's asset digests. Every script runs from the
-  run's own checkout (`scripts/spare`, copied to `scripts/spare-pipeline` in the tag's tree after the tag's gate), so a
-  manual run on `les-sherpas` tests the branch's scripts on an older tag. The `signing identity` step fails unless a
-  scratch binary signed as `sign-darwin.ts` signs verifies with team `APPLE_TEAM_ID` and its Developer ID authority.
-A darwin build, signing or notarization failure therefore never holds back the debs or the apt publish. A failed job is
-re-run from the tag's run on GitHub.
+- `linux-preflight` runs the full source TS gate on `ubuntu-latest`. `darwin-preflight` runs the same reusable
+  `macos-15` check as PRs. Manual TAG runs of historical releases older than `19.8.11` run their own full macOS TS gate:
+  those sources may predate RPC receipts or the fork's signing verifier, which is reported, not counted as a pass.
+- After green preflights, Linux builds and packages its binaries and debs while macOS runs the full Darwin TS gate
+  (already done for historical tags), verifies the Developer ID Application identity, builds, signs and notarizes.
+  Neither build waits for the other. The Darwin build uses the workflow's signing scripts with the release's tree.
+- `publish-linux` joins both builds. It rechecks the live tag and binds the four Linux assets to the commit in
+  `release-sha256.json`, then attaches the binaries and debs to the tap release. `publish-tap` runs on macOS only on
+  a tag push; it re-verifies the signed binaries and checks the actual Linux asset digests against the digests
+  verified by `publish-linux` before moving `Formula/omp.rb`. Woodpecker is the only APT publisher.
+- For a partial upload, rerun failed jobs in the original run to retain the staged artifacts. Rebuilt binaries
+  need not be byte-identical; a full rerun may reuse already attached assets only when attested for the same commit
+  and digests. A legacy asset without proof must match the fresh gated build byte-for-byte; never re-attest differing
+  bytes or overwrite them under the same version.
 
-A dry run builds a tag on both platforms, packages, signs and notarizes everything (notarizing changes no file and
-publishes nothing), prints the formula, and attaches, uploads and publishes nothing:
+A dry run builds a tag on both platforms, packages, signs and notarizes everything (notarizing changes no file),
+and prints the formula. Neither platform uploads workflow artifacts; neither publication job runs.
 
 ```sh
 gh workflow run fork-release.yml --repo Les-Sherpas/oh-my-pi --ref les-sherpas -f TAG=v19.4.9-spare.5 -f DRY_RUN=true
@@ -117,11 +119,29 @@ gh workflow run fork-release.yml --repo Les-Sherpas/oh-my-pi --ref les-sherpas \
 builds, gates, signs and notarizes exactly as the tag would, never reads the tap release (the debs are what this run
 built), and prints the formula with placeholders for the Linux sha256. Then tag that commit as above.
 
-By hand on a Mac that holds the Developer ID identity (all four targets, no Linux workflow):
-`APPLE_TEAM_ID=2A799699M5 bun scripts/spare/build-release.ts 19.4.9-spare.2`, then `APPLE_ID=… APPLE_APP_PASSWORD=…
-APPLE_TEAM_ID=2A799699M5 bash scripts/spare/notarize-darwin.sh dist/spare/19.4.9-spare.2`. `publish-tap.ts` then needs
-the Linux binaries already on the tap release: `APPLE_TEAM_ID=2A799699M5 HOMEBREW_TAP_TOKEN=$(gh auth token -u <account
-with tap write>) bun scripts/spare/publish-tap.ts 19.4.9-spare.2` (`--dry-run` prints the formula only).
+### Release gate changes
+
+1. Reproduce the failure locally on the focused paths. Make a negative control fail for the intended missing progress,
+   broken cancellation/cleanup, wrong ref or stale artifact; remove the injection and verify the corresponding positive
+   case before pushing. Use `actionlint`, shell syntax checks and the fork gate. Linux is not evidence of Darwin.
+2. Open one protected PR into `les-sherpas`. Batch review fixes in one push rather than publishing intermediate
+   fixture attempts. Require the GitHub checks (including real macOS), Woodpecker and the final owner OCR delegate
+   verdict on the exact PR head before protected merge readiness; keep holds and cancellation active.
+3. The release owner separately dry-runs the exact merged commit and an untagged version. Verify the resolved SHA
+   logged by both preflights, source builds on the right runners, successful packaging and notarization, and skipped
+   artifact uploads and publication jobs. An older tag, a PR head or a diagnostic SHA is not this proof.
+4. Record the PR/Actions links, PR native runner labels, candidate pushes, cancelled runs and their runner minutes,
+   and run creation to first Linux/Darwin test verdict (include queue time). If the old job bundled the gate and build,
+   use the test verdict in its logs rather than the build job's end. Keep the exact-head and merged dry-run evidence
+   in the change record.
+
+Baseline: [PR #42's final GitHub run](https://github.com/Les-Sherpas/oh-my-pi/actions/runs/51362977530) ran all five jobs,
+including `natives`, on `ubuntu-latest`. The stabilization followed the first green with nine reviewed fixture pushes
+and eight cancellations (62m31s across jobs cancelled after starting). In the
+[previous release dry run](https://github.com/Les-Sherpas/oh-my-pi/actions/runs/51313942893)
+the Linux TS gate reported green 5m03s after run creation. The Linux job then finished at 55m42s (55m31s on its
+runner); the Darwin gate reported red at 61m45s (5m49s on its runner). Compare test verdicts with the two new preflight
+verdicts, not with the time both release builds finish.
 
 Natives: while the stack changes no Rust, a release embeds upstream's published addons
 (`@oh-my-pi/pi-natives-<platform>@<upstream>` from npm, integrity-checked, re-stamped with the fork version).
@@ -135,18 +155,15 @@ Servers install the fork from the private apt repository `https://apt.sherpas.co
 architectures `amd64` and `arm64`, package `omp` (`/usr/bin/omp`), never from upstream. The Debian version is the fork
 version as is (`19.4.9-spare.2`): `dpkg` orders it after `19.4.9-spare.1` and before `19.4.10-spare.1`.
 
-On a release tag, `fork-release.yml`'s `linux` job builds the Linux binaries itself (see "Release") and `linux-deb.sh`
-packages them as `omp_<version>_{amd64,arm64}.deb` with pinned nfpm (`scripts/spare/nfpm.yaml`).
-A binary already attached to the release by an earlier run is packaged instead of the fresh build. Binaries and debs go
-to the tap release `omp-v<version>`; `linux-deb.sh` uses `HOMEBREW_TAP_TOKEN`. Debs are immutable: a re-run skips an
-identical deb and fails on different content.
+Pinned nfpm (`scripts/spare/nfpm.yaml`) packages the verified Linux binaries as `omp_<version>_{amd64,arm64}.deb`.
+The joined `publish-linux` job attaches them to the tap release `omp-v<version>` only after both platform builds succeed.
 
-The same tag starts the Woodpecker pipeline `.woodpecker/linux-apt.yaml` (`scripts/spare/linux-apt.sh`). It runs there
-because GitHub-hosted runners cannot reach the credential broker (sesame), which serves
-the tailnet alone. Unless the tap release already holds both debs, it follows `fork-release.yml`'s `linux` job through
-GitHub's public Actions API (`scripts/spare/linux-apt-wait.sh`, up to 100 min; the repository's Woodpecker timeout is
-120 min) and stops at once if that job fails. It then downloads the debs and checks them against
-the release's sha256, adds them to the bucket's `pool/omp/`, rebuilds the indexes, has the broker's signing oracle sign
+The same tag starts Woodpecker's `.woodpecker/linux-apt.yaml` because GitHub-hosted runners cannot reach sesame on the
+tailnet. APT requires the tap's `release-sha256.json` to name this exact tag and pipeline SHA. Both debs must have
+the attested GitHub asset digests and match those digests when downloaded. Names alone grant nothing. While proof is
+pending, `linux-apt-wait.sh` follows the exact tag-push `publish-linux` job via GitHub's public API (up to 100 min;
+Woodpecker timeout 120 min) and stops if that job fails. After validation it adds the debs to `pool/omp/`,
+rebuilds the indexes, has the broker's signing oracle sign
 them (`sesame apt-sign`: the apt key never leaves the broker), verifies InRelease and Release.gpg against the pinned
 public key `.woodpecker/sherpas-apt.asc` (fingerprint `A6D2F762384B4A56BE2A6CD5AE031DE1B9198EFD`), uploads and invalidates
 CloudFront. The broker handle `sesame_client_publish` mints a 1 h token reading the tap, the ≤ 1 h credentials of the
@@ -158,9 +175,11 @@ Indexes retain the newest five versions per package and architecture plus the ta
 not delete old debs from `pool/omp/`: cached indexes or a concurrent backfill can still reference them. Pool storage
 and the volume downloaded on each publish grow with the number of retained versions.
 
-Backfill of a tag released before this existed (or a failed publish): the manual run above with `-f DRY_RUN=false`
-builds (or reuses the attached binaries) and attaches what is missing; the formula is still only printed. Then publish
-to apt by restarting the tag's Woodpecker pipeline in repository 40 (a manual run holds no handle that signs).
+Backfill of a failed publish: the protected manual TAG run with `-f DRY_RUN=false` can attach missing attested Linux
+assets. It does not update the formula. Restart the tag's Woodpecker pipeline in repository 40 for APT; manual
+Woodpecker runs cannot sign. A historical tag's Woodpecker pipeline runs its frozen tree: restarting it does not
+retrofit the new consumer. If old assets differ from the gated build and have no source attestation, do not bypass the
+check or replace them; release a fresh version through the protected lane.
 
 ## Signing and credentials
 

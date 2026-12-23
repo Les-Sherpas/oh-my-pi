@@ -1,0 +1,147 @@
+# Read-only macOS checks on the exact commit CI is gating or the release plans to build.
+name: fork darwin preflight
+
+on:
+  workflow_call:
+    inputs:
+      source-sha:
+        description: Full commit SHA of the source tree to test
+        required: true
+        type: string
+      historical:
+        description: The release planner has identified an older fork tag, which may predate the receipt E2E test
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      SOURCE_SHA: ${{ inputs.source-sha }}
+      HISTORICAL: ${{ inputs.historical }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require macOS and a full source SHA
+        run: |
+          platform=$(uname -s)
+          [[ "$platform" == Darwin ]] || { echo "Darwin preflight requires macOS; uname reported $platform" >&2; exit 1; }
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Darwin preflight requires a full source commit SHA" >&2; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source-sha }}
+          persist-credentials: false
+
+      - name: Verify the checkout and read its Bun pin
+        id: source
+        run: |
+          actual=$(git rev-parse --verify HEAD)
+          [[ "$actual" == "$SOURCE_SHA" ]] || { echo "Expected $SOURCE_SHA; checked out $actual" >&2; exit 1; }
+          echo "Testing $actual on $(uname -sm)"
+          if [[ -f .bun-version ]]; then
+            version=$(cat .bun-version)
+          elif [[ "$HISTORICAL" == true ]]; then
+            version=1.4.4
+          else
+            echo "No .bun-version in $actual" >&2
+            exit 1
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected an exact Bun version pin" >&2; exit 1; }
+          printf 'bun-version=%s\n' "$version" >>"$GITHUB_OUTPUT"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ steps.source.outputs.bun-version }}
+
+      - name: Install source dependencies and the published host addon
+        env:
+          BUN_VERSION: ${{ steps.source.outputs.bun-version }}
+        run: |
+          actual=$(bun --version)
+          [[ "$actual" == "$BUN_VERSION" ]] || { echo "Expected Bun $BUN_VERSION; got $actual" >&2; exit 1; }
+          host=$(bun -e 'console.log(`${process.platform}-${process.arch}`)')
+          case "$host" in
+            darwin-arm64|darwin-x64) ;;
+            *) echo "Expected a Darwin Bun process; got $host" >&2; exit 1 ;;
+          esac
+          bun install --frozen-lockfile
+          # Fetches the upstream addon at this tree's package version; Linux natives builds the fork's Rust changes.
+          bun scripts/spare/fetch-natives.ts "$host"
+          test -s "packages/natives/native/pi_natives.$host.node"
+
+      - name: Refuse a valid ad-hoc signature
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          export PREFLIGHT_PROBE="$scratch/probe"
+          identifier="omp-darwin-$(bun -p 'process.arch')"
+          printf 'int main(void) { return 0; }\n' | cc -x c - -o "$PREFLIGHT_PROBE"
+          codesign --force --sign - --identifier "$identifier" "$PREFLIGHT_PROBE"
+          codesign --verify --strict "$PREFLIGHT_PROBE"
+          if [[ "$HISTORICAL" == true && ! -f scripts/spare/sign-darwin.ts ]]; then
+            echo '::warning::This historical source has no fork signing verifier; checking the Apple requirement only.'
+            if rejection=$(codesign --verify --strict -R 'anchor apple generic' "$PREFLIGHT_PROBE" 2>&1); then
+              echo 'Apple codesign unexpectedly accepted an ad-hoc signature as Apple-anchored' >&2
+              exit 1
+            fi
+            printf '%s\n' "$rejection"
+            grep -qF 'code failed to satisfy specified code requirement' <<<"$rejection"
+          else
+            bun -e '
+              import { verifyDarwinBinary } from "./scripts/spare/sign-darwin.ts";
+              const target = `darwin-${process.arch}`;
+              await verifyDarwinBinary(Bun.env.PREFLIGHT_PROBE, target, "PREFLIGHT0").then(
+                () => { throw new Error("Fork verifier accepted a valid ad-hoc signature"); },
+                error => {
+                  if (!(error instanceof Error) || !error.message.startsWith(`refusing to ship: omp-${target} is ad-hoc signed:`)) throw error;
+                  console.log(error.message);
+                },
+              );'
+          fi
+
+      - name: Run the historical source's TypeScript merge gate
+        if: inputs.historical
+        run: |
+          if [[ ! -f packages/coding-agent/test/rpc-owner-review-e2e.test.ts ]]; then
+            echo '::warning::This historical source has no RPC receipt E2E case; its own merge gate is the test coverage for this run.'
+          fi
+          bash scripts/spare/gate.sh ts
+
+      - name: Run the Codex cancellation and RPC receipt regressions
+        if: ${{ !inputs.historical }}
+        run: |
+          codex=./packages/ai/test/openai-codex-stream.test.ts
+          receipt=./packages/coding-agent/test/rpc-owner-review-e2e.test.ts
+          [[ -f "$codex" && -f "$receipt" ]] || { echo 'Missing a focused Darwin test file' >&2; exit 1; }
+          cases=(
+            'openai-codex streaming waits for caller abort when SSE streams only no-progress status events'
+            'openai-codex streaming waits for caller abort when a prewarmed websocket is silent before its first event'
+            'omp-review receipts over real RPC stdio'
+          )
+          pattern=$(IFS='|'; printf '^(%s)$' "${cases[*]}")
+          report=$(mktemp)
+          trap 'rm -f "$report"' EXIT
+          bun scripts/hermetic-test-env.ts bun test "$codex" "$receipt" \
+            --test-name-pattern "$pattern" --reporter junit --reporter-outfile "$report"
+          # Bun exits zero even when not all requested names match. Check what actually passed, not the source text.
+          python3 - "$report" "${cases[@]}" <<'PY'
+          import sys
+          from collections import Counter
+          from xml.etree import ElementTree
+
+          expected = Counter(sys.argv[2:])
+          passed = Counter(
+              " ".join(filter(None, (case.get("classname"), case.get("name"))))
+              for case in ElementTree.parse(sys.argv[1]).iter("testcase")
+              if not any(case.find(status) is not None for status in ("skipped", "failure", "error"))
+          )
+          if passed != expected:
+              sys.exit(f"Expected exact Darwin test passes: {dict(expected)}; got {dict(passed)}")
+          print(f"Verified {sum(passed.values())} exact Darwin test passes:", *passed, sep="\n")
+          PY

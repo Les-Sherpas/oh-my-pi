@@ -1,46 +1,6 @@
-# Builds and publishes a fork release when its tag (v<upstream>-spare.<n>) is pushed. See FORK.md, "Release" and "apt".
-#   linux   ubuntu-latest: checks the tag's tree out beside this run's checkout (linux-release-tree.sh), gates it and
-#           builds omp-linux-{x64,arm64} (linux-build.sh), packages the debs and attaches binaries and debs to the tap
-#           release omp-<tag>, creating it (linux-deb.sh). The apt publish is not GitHub's: the Woodpecker pipeline
-#           .woodpecker/linux-apt.yaml, started by the same tag, waits for those debs and publishes them (linux-apt.sh)
-#           with credentials and signatures from the credential broker, which GitHub-hosted runners cannot reach.
-#   darwin  macos-15, after linux: imports the Developer ID Application identity into a throwaway keychain
-#           (import-signing-identity.sh, which fails unless a scratch binary signs and verifies with team APPLE_TEAM_ID),
-#           gates the tag's tree and builds and signs darwin-arm64 and darwin-x64 from it, notarizes them
-#           (notarize-darwin.sh, which fails unless Apple accepts them and Gatekeeper assesses them as Notarized Developer
-#           ID), then uploads them and writes the formula (publish-tap.ts), which takes the Linux sha256 from the tap
-#           release linux created. A darwin failure never holds the debs back.
-#
-# Triggers:
-#   push of a v*-spare.* tag   publishes.
-#   workflow_dispatch          TAG names the release built, from the tag's own tree, with this run's scripts (a run on
-#                              les-sherpas tests the branch's scripts on an older tag). DRY_RUN (default) builds the
-#                              binaries, the debs and the formula, signs and notarizes the darwin binaries (notarizing
-#                              changes no file and publishes nothing), and attaches, uploads and publishes nothing.
-#                              DRY_RUN off backfills the debs of a released tag (then a manual Woodpecker run of
-#                              linux-apt.yaml publishes them to apt); the formula is still only printed.
-#                              COMMIT (a full sha on les-sherpas) with VERSION (<upstream>-spare.<n>, not yet tagged)
-#                              instead of TAG dry-runs that commit as release v$VERSION would build, sign and notarize
-#                              it, before any tag exists: DRY_RUN must stay on (check-release-commit.sh refuses
-#                              otherwise, or a TAG beside it, or a VERSION already tagged), the debs are built against
-#                              no tap release, and the formula prints placeholders for the Linux sha256.
-#
-# Secrets live in the `release` environment, whose deployment policy admits only v*-spare.* tags and the les-sherpas
-# branch, so neither a pull request (which never triggers this workflow) nor a run from another branch can read them.
-# Each one reaches only the step that needs it:
-#   HOMEBREW_TAP_TOKEN  fine-grained PAT, Les-Sherpas/homebrew-tap only, contents read-write: linux-deb.sh reads and
-#                       creates the tap release and uploads to it; publish-tap.ts uploads the darwin binaries and writes
-#                       the formula (a dry run reads the release for the Linux sha256).
-#   MACOS_SIGNING_P12, MACOS_SIGNING_P12_PASSWORD
-#                       the fork's Developer ID Application identity (.p12, base64) and its password: the signing
-#                       identity step.
-#   APPLE_TEAM_ID       the team that identity belongs to: the signing identity, build, notarize, formula and publish
-#                       steps check every darwin binary against it.
-#   APPLE_ID, APPLE_APP_PASSWORD
-#                       the Apple Account (team member) and its app-specific password notarytool submits with: the
-#                       notarize step.
-# The scripts were written for Woodpecker and read its event variables: CI_PIPELINE_EVENT (tag or manual), CI_COMMIT_TAG,
-# TAG and DRY_RUN, mapped below.
+# Protected fork release. Resolve once; check and build on the real platforms; publish only after both builds succeed.
+# Dry runs (TAG or COMMIT+VERSION) package and notarize but never stage downloadable binaries, attach assets, or write
+# the tap. A non-dry manual TAG run backfills Linux assets but does not update the formula. Woodpecker alone writes APT.
 name: fork release
 
 on:
@@ -61,7 +21,7 @@ on:
         required: false
         type: string
       DRY_RUN:
-        description: Build, package and sign; attach, upload and publish nothing
+        description: Build, package, sign and notarize; attach, upload and publish nothing
         type: boolean
         default: true
 
@@ -71,158 +31,262 @@ concurrency:
   group: fork-release-${{ github.event_name == 'push' && github.ref_name || inputs.TAG || inputs.VERSION }}
   cancel-in-progress: false
 
-env:
-  CI_PIPELINE_EVENT: ${{ github.event_name == 'push' && 'tag' || 'manual' }}
-  CI_COMMIT_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
-  TAG: ${{ inputs.TAG }}
-  DRY_RUN: ${{ inputs.DRY_RUN }}
-
 jobs:
-  linux:
+  release-ref:
     if: github.repository == 'Les-Sherpas/oh-my-pi'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.ref.outputs.tag }}
+      version: ${{ steps.ref.outputs.version }}
+      source: ${{ steps.ref.outputs.source }}
+      upstream: ${{ steps.ref.outputs.upstream }}
+      upstream_sha: ${{ steps.ref.outputs.upstream_sha }}
+      historical: ${{ steps.ref.outputs.historical }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: ref
+        env:
+          CI_PIPELINE_EVENT: ${{ github.event_name == 'push' && 'tag' || 'manual' }}
+          CI_COMMIT_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+          TAG: ${{ inputs.TAG }}
+          COMMIT: ${{ inputs.COMMIT }}
+          VERSION: ${{ inputs.VERSION }}
+          DRY_RUN: ${{ inputs.DRY_RUN }}
+        run: bash scripts/spare/release-ref.sh
+
+  linux-preflight:
+    needs: release-ref
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-ref.outputs.source }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: ${{ hashFiles('.bun-version') != '' && '.bun-version' || '' }}
+          bun-version: ${{ hashFiles('.bun-version') == '' && '1.4.4' || '' }}
+      - env:
+          SOURCE_SHA: ${{ needs.release-ref.outputs.source }}
+        run: |
+          test "$(uname -s)" = Linux
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          printf 'Linux preflight: %s\n' "$SOURCE_SHA"
+          bun install --frozen-lockfile
+          bash scripts/spare/gate.sh ts
+
+  darwin-preflight:
+    needs: release-ref
+    permissions:
+      contents: read
+    uses: ./.github/workflows/fork-darwin-preflight.yml
+    with:
+      source-sha: ${{ needs.release-ref.outputs.source }}
+      historical: ${{ needs.release-ref.outputs.historical == 'true' }}
+
+  # Both preflights must pass before any build stages artifacts on the public workflow. The builds then run in parallel.
+  linux:
+    needs: [release-ref, linux-preflight, darwin-preflight]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: release
     permissions:
       contents: read
-    defaults:
-      run:
-        shell: bash
+    outputs:
+      artifact: ${{ steps.artifact.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: release tree
-        env:
-          COMMIT: ${{ inputs.COMMIT }}
-          VERSION: ${{ inputs.VERSION }}
-        run: bash scripts/spare/linux-release-tree.sh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-ref.outputs.source }}
+          path: release-tree
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        if: hashFiles('release-tree/package.json') != ''
         with:
           bun-version-file: ${{ hashFiles('release-tree/.bun-version') != '' && 'release-tree/.bun-version' || '' }}
           bun-version: ${{ hashFiles('release-tree/.bun-version') == '' && '1.4.4' || '' }}
-      - name: build
-        run: bash scripts/spare/linux-build.sh
-      - name: package the debs
+      - name: build and package Linux
         env:
-          HOMEBREW_TAP_TOKEN: ${{ (github.event_name == 'push' || !inputs.COMMIT) && secrets.HOMEBREW_TAP_TOKEN || '' }}
-          COMMIT: ${{ inputs.COMMIT }}
-          VERSION: ${{ inputs.VERSION }}
-        run: bash scripts/spare/linux-deb.sh
+          SOURCE_SHA: ${{ needs.release-ref.outputs.source }}
+          UPSTREAM_TAG: ${{ needs.release-ref.outputs.upstream }}
+          UPSTREAM_SHA: ${{ needs.release-ref.outputs.upstream_sha }}
+          VERSION: ${{ needs.release-ref.outputs.version }}
+        run: |
+          (
+            cd release-tree
+            test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+            git fetch --no-tags --depth=1 origin "$UPSTREAM_SHA"
+            git update-ref "refs/tags/$UPSTREAM_TAG" "$UPSTREAM_SHA"
+            bun install --frozen-lockfile
+            bun scripts/spare/build-release.ts "$VERSION" --targets linux-x64,linux-arm64
+          )
+          bash scripts/spare/linux-deb.sh "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: artifact
+        if: github.event_name == 'push' || !inputs.DRY_RUN
+        with:
+          name: linux-${{ github.run_attempt }}
+          path: linux-assets/
+          if-no-files-found: error
+          compression-level: 1
 
   darwin:
-    needs: linux
-    if: github.repository == 'Les-Sherpas/oh-my-pi'
+    needs: [release-ref, linux-preflight, darwin-preflight]
     runs-on: macos-15
     timeout-minutes: 90
     environment: release
     permissions:
       contents: read
-    defaults:
-      run:
-        shell: bash
+    outputs:
+      artifact: ${{ steps.artifact.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      # A COMMIT build names its unreleased version v$VERSION and adds COMMIT to release.env, which `fetch` checks out.
-      - name: read the tag
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-ref.outputs.source }}
+          path: release-tree
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: ${{ hashFiles('release-tree/.bun-version') != '' && 'release-tree/.bun-version' || '' }}
+          bun-version: ${{ hashFiles('release-tree/.bun-version') == '' && '1.4.4' || '' }}
+      - name: gate the Darwin release tree
+        working-directory: release-tree
         env:
-          COMMIT: ${{ inputs.COMMIT }}
-          VERSION: ${{ inputs.VERSION }}
+          SOURCE_SHA: ${{ needs.release-ref.outputs.source }}
+          UPSTREAM_TAG: ${{ needs.release-ref.outputs.upstream }}
+          UPSTREAM_SHA: ${{ needs.release-ref.outputs.upstream_sha }}
+          HISTORICAL: ${{ needs.release-ref.outputs.historical }}
         run: |
-          case "$CI_PIPELINE_EVENT" in
-            tag) tag="$CI_COMMIT_TAG"; publish=1 ;;
-            manual) tag="$TAG"; publish=0 ;;
-          esac
-          if [ "$CI_PIPELINE_EVENT" = manual ] && [ -n "$COMMIT" ]; then
-            bash scripts/spare/check-release-commit.sh
-            tag="v$VERSION"
-          fi
-          [[ $tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-spare\.[0-9]+$ ]] || { echo "FATAL: '$tag' is not v<upstream>-spare.<n>" >&2; exit 1; }
-          { printf 'TAG=%q\n' "$tag"; printf 'UPSTREAM_TAG=%q\n' "v${BASH_REMATCH[1]}"; printf 'PUBLISH=%q\n' "$publish"; } >"$RUNNER_TEMP/release.env"
-          if [ "$CI_PIPELINE_EVENT" = manual ] && [ -n "$COMMIT" ]; then printf 'COMMIT=%q\n' "$COMMIT" >>"$RUNNER_TEMP/release.env"; fi
-          cat "$RUNNER_TEMP/release.env"
+          test "$(uname -s)" = Darwin
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git fetch --no-tags --depth=1 origin "$UPSTREAM_SHA"
+          git update-ref "refs/tags/$UPSTREAM_TAG" "$UPSTREAM_SHA"
+          bun install --frozen-lockfile
+          # Historical tags already ran their full TS gate in the reusable preflight.
+          if [ "$HISTORICAL" != true ]; then bash scripts/spare/gate.sh ts; fi
 
-      # Runs before `fetch` checks the tag's tree out, so it uses this run's own checkout.
       - name: signing identity
         env:
           MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
           MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: bash scripts/spare/import-signing-identity.sh
-
-      # Refuses a tag off les-sherpas with this run's check-tag.sh (a manual run tests the branch's check, not the one frozen
-      # in an older tag), keeps this run's scripts/spare for the steps after the gate, then checks the tag's tree out (a
-      # COMMIT build's commit).
-      - name: fetch
-        run: |
-          . "$RUNNER_TEMP/release.env"
-          if [ -n "${COMMIT:-}" ]; then
-            git fetch --no-tags origin "$COMMIT" "+refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
-            commit="$COMMIT"
-          else
-            git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG" "+refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
-            commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
-          fi
-          bash scripts/spare/check-tag.sh "$commit"
-          rm -rf "$RUNNER_TEMP/pipeline-spare" && cp -R scripts/spare "$RUNNER_TEMP/pipeline-spare"
-          git checkout --quiet --detach "$commit"
-          git log -1 --format='%H %s'
-          git diff --name-only "$UPSTREAM_TAG" HEAD -- crates Cargo.toml Cargo.lock >/dev/null
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version-file: ${{ hashFiles('.bun-version') != '' && '.bun-version' || '' }}
-          bun-version: ${{ hashFiles('.bun-version') == '' && '1.4.4' || '' }}
-
-      # The tag's gate, then this run's build-release.ts on the tag's tree: copied into the workspace after the gate (which
-      # would lint the copy) so its REPO_ROOT is the tag's tree and its imports resolve from the build's node_modules. An
-      # older tag's own sign-darwin.ts may expect another team or certificate than the release identity.
-      - name: build
+      - name: build and sign Darwin
         env:
+          VERSION: ${{ needs.release-ref.outputs.version }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          . "$RUNNER_TEMP/release.env"
-          bun install --frozen-lockfile
-          bash scripts/spare/gate.sh ts # the SDK sections run per pull request in fork-check.yml
-          rm -rf scripts/spare-pipeline && cp -R "$RUNNER_TEMP/pipeline-spare" scripts/spare-pipeline
-          bun scripts/spare-pipeline/build-release.ts "$TAG" --targets darwin-arm64,darwin-x64
-          (cd "dist/spare/${TAG#v}" && shasum -a 256 -c SHA256SUMS && file omp-*)
-
-      # Every event, dry run included: notarizing publishes nothing and changes no file.
+          # Use this run's signing scripts with the release's source, dependencies and entitlements.
+          cp -R scripts/spare release-tree/scripts/spare-pipeline
+          cd release-tree
+          bun scripts/spare-pipeline/build-release.ts "$VERSION" --targets darwin-arm64,darwin-x64
+          (cd "dist/spare/$VERSION" && shasum -a 256 -c SHA256SUMS && file omp-*)
       - name: notarize
         env:
+          VERSION: ${{ needs.release-ref.outputs.version }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          . "$RUNNER_TEMP/release.env"
-          bash scripts/spare-pipeline/notarize-darwin.sh "dist/spare/${TAG#v}"
-
-      # A COMMIT build gets no tap token: its version is unreleased, so the formula's Linux sha256 are placeholders.
-      - name: formula
+        run: bash scripts/spare/notarize-darwin.sh "release-tree/dist/spare/$VERSION"
+      - name: print formula without publishing
         if: github.event_name == 'workflow_dispatch'
+        working-directory: release-tree
         env:
-          HOMEBREW_TAP_TOKEN: ${{ (github.event_name == 'push' || !inputs.COMMIT) && secrets.HOMEBREW_TAP_TOKEN || '' }}
+          VERSION: ${{ needs.release-ref.outputs.version }}
+          HOMEBREW_TAP_TOKEN: ${{ !inputs.COMMIT && secrets.HOMEBREW_TAP_TOKEN || '' }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          . "$RUNNER_TEMP/release.env"
-          echo "dry run, nothing published; the formula a tag would write:"
-          bun scripts/spare-pipeline/publish-tap.ts "$TAG" --dry-run
-
-      - name: publish
+        run: bun scripts/spare-pipeline/publish-tap.ts "$VERSION" --dry-run
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: artifact
         if: github.event_name == 'push'
-        env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          . "$RUNNER_TEMP/release.env"
-          test "$PUBLISH" = 1
-          bun scripts/spare-pipeline/publish-tap.ts "$TAG"
-
+        with:
+          name: darwin-${{ github.run_attempt }}
+          path: release-tree/dist/spare/${{ needs.release-ref.outputs.version }}/
+          if-no-files-found: error
+          compression-level: 1
       - name: delete the signing keychain
         if: always()
         run: security delete-keychain "$HOME/spare-signing.keychain-db" 2>/dev/null || true
+
+  # First external publication: exact Linux packaging and Darwin signing/notarization must both be green.
+  publish-linux:
+    if: github.event_name == 'push' || !inputs.DRY_RUN
+    needs: [release-ref, linux, darwin]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      x64_sha: ${{ steps.publish.outputs.x64_sha }}
+      arm64_sha: ${{ steps.publish.outputs.arm64_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: require the Linux build artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.linux.outputs.artifact }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.linux.outputs.artifact }}
+          path: linux-assets
+      - name: publish attested Linux assets and debs
+        id: publish
+        env:
+          TAG: ${{ needs.release-ref.outputs.tag }}
+          SOURCE_SHA: ${{ needs.release-ref.outputs.source }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: bash scripts/spare/publish-linux.sh "$TAG" "$SOURCE_SHA"
+
+  publish-tap:
+    if: github.event_name == 'push'
+    needs: [release-ref, darwin, publish-linux]
+    runs-on: macos-15
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+      - run: bun install --frozen-lockfile
+      - name: require the Darwin build artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.darwin.outputs.artifact }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.darwin.outputs.artifact }}
+          path: dist/spare/${{ needs.release-ref.outputs.version }}/
+      - name: recheck the protected tag
+        env:
+          TAG: ${{ needs.release-ref.outputs.tag }}
+          SOURCE_SHA: ${{ needs.release-ref.outputs.source }}
+        run: bash scripts/spare/release-ref.sh current "$TAG" "$SOURCE_SHA"
+      - name: upload Darwin and publish the formula
+        env:
+          TAG: ${{ needs.release-ref.outputs.tag }}
+          LINUX_X64_SHA: ${{ needs.publish-linux.outputs.x64_sha }}
+          LINUX_ARM64_SHA: ${{ needs.publish-linux.outputs.arm64_sha }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bun scripts/spare/publish-tap.ts "$TAG"

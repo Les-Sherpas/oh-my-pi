@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Publishes the omp debs of one fork release to the apt repository https://apt.sherpas.com, suite `omp`: the Woodpecker
-# pipeline .woodpecker/linux-apt.yaml, on the release tag and on manual runs. The debs are built on GitHub Actions
-# (.github/workflows/fork-release.yml, job linux: linux-deb.sh attaches omp_<version>_{amd64,arm64}.deb to the tap
-# release omp-<tag> of Les-Sherpas/homebrew-tap); this script downloads them from that release. GitHub-hosted runners
+# tag pipeline .woodpecker/linux-apt.yaml. The publish-linux job of GitHub Actions' fork-release.yml attaches the
+# release-sha256.json intent and both debs to the tap release omp-<tag> of Les-Sherpas/homebrew-tap. This script
+# requires the intent to attest to this exact tag and commit, and verifies both GitHub asset digests and the
+# downloaded contents before asking for AWS credentials. GitHub-hosted runners
 # cannot reach the credential broker, which serves the tailnet alone, so the apt publish runs on a Woodpecker agent.
 # Related publishers: mimic's .woodpecker/scripts/linux-apt.sh and overlord's scripts/ci/linux-apt.sh.
 #
@@ -16,10 +17,9 @@
 # A deb already in the pool with the same name must have the same bytes; changed content needs a new version.
 # It runs on the pushed v<upstream>-spare.<n> tag alone: the broker signs only for a tag pipeline, and only a tag that
 # points at a commit of les-sherpas (CI_COMMIT_TAG and CI_COMMIT_SHA, which `sesame apt-sign` sends). The tag starts this
-# pipeline and fork-release.yml at once, so unless the release already holds both debs, it follows fork-release.yml's
-# linux job (linux-apt-wait.sh: up to DEB_WAIT_MINUTES, failing at once if the job fails), then waits for the debs'
-# sha256. A release that missed its publish is published by restarting its tag pipeline (backfill the debs first with
-# fork-release.yml, DRY_RUN=false).
+# pipeline and fork-release.yml at once. Unless the release already holds matching intent and both complete debs, it
+# waits for that tag and commit's push publish-linux job, then waits for the debs' digests. A restart can also use
+# matching proof attached by a protected manual backfill (fork-release.yml, DRY_RUN=false).
 # The credential broker (SESAME_URL, SESAME_HANDLE: the sesame_client_publish secret, client oh-my-pi:publish, exposed on
 # tag events only) mints a 1 h installation
 # token with Contents read on Les-Sherpas/homebrew-tap right before the wait and the download, which reaches gh alone;
@@ -34,9 +34,10 @@ set -euo pipefail
 
 [ "${CI_PIPELINE_EVENT:?}" = tag ] || { echo "FATAL: $CI_PIPELINE_EVENT is no event this ships on: only a tag pipeline publishes (restart the tag's pipeline)" >&2; exit 1; }
 tag=${CI_COMMIT_TAG:?}
-: "${CI_COMMIT_SHA:?}"
+source_sha=${CI_COMMIT_SHA:?}
 [[ $tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+-spare\.[0-9]+)$ ]] || { echo "FATAL: $tag is not a v<upstream>-spare.<n> tag" >&2; exit 1; }
 version=${BASH_REMATCH[1]}
+[[ $source_sha =~ ^[0-9a-f]{40}$ ]] || { echo "FATAL: CI_COMMIT_SHA must be a full Git commit SHA" >&2; exit 1; }
 
 suite=omp
 package=omp
@@ -56,38 +57,61 @@ trap 'rm -rf "$work"' EXIT
 # gh gets the tap token per call, nothing else sees it. It is minted again after the wait for the job, which can outlast
 # the token's hour.
 app_token=$("$sesame" mint "$repo")
-gh() { GH_TOKEN=$app_token command gh "$@"; }
-# Each asset as "<name> <sha256>" once the release holds it fully uploaded and GitHub has computed its digest (which it
-# does asynchronously); the release may not exist yet.
-uploaded() {
-  gh release view "$release" --repo "$repo" --json assets \
-    --jq '.assets[] | select(.state == "uploaded" and .digest != null) | "\(.name) \(.digest | sub("^sha256:"; ""))"' \
-    2>/dev/null || true
+gh() { env -u SESAME_HANDLE GH_TOKEN="$app_token" gh "$@"; }
+intent_name=release-sha256.json
+declare -A expected
+# A release, its intent, and GitHub's deb digests can all be pending. Contradictory intent or digests are fatal,
+# never a reason to fall back to accepting names alone or to wait for an immutable asset to change.
+publication_ready() {
+  local assets intent digests amd64 arm64 arch name digest pending=0
+  assets="$(gh release view "$release" --repo "$repo" --json assets 2>/dev/null)" || return 1
+  jq -e --arg name "$intent_name" 'any(.assets[]; .name == $name and .state == "uploaded")' \
+    <<<"$assets" >/dev/null || return 1
+  intent="$(gh release download "$release" --repo "$repo" --pattern "$intent_name" --output -)" || return 1
+  digests="$(jq -ers --arg source "$source_sha" --arg tag "$tag" --arg prefix "${package}_${version}_" '
+    def sha256: type == "string" and test("\\A[0-9a-f]{64}\\z");
+    select(length == 1) | .[0] | select(.source == $source and .tag == $tag)
+    | [.sha256[$prefix + "amd64.deb"], .sha256[$prefix + "arm64.deb"]]
+    | select(all(.[]; sha256)) | join(" ")
+  ' <<<"$intent")" \
+    || { echo "FATAL: $intent_name of $release does not attest $tag at $source_sha with both deb SHA-256 digests" >&2; exit 1; }
+  read -r amd64 arm64 <<<"$digests"
+  expected=([amd64]="$amd64" [arm64]="$arm64")
+  for arch in $arches; do
+    name="${package}_${version}_${arch}.deb"
+    digest="$(jq -r --arg name "$name" '.assets[] | select(.name == $name and .state == "uploaded") | .digest // empty' \
+      <<<"$assets")" || return 1
+    if [ -z "$digest" ]; then
+      pending=1
+    elif [ "$digest" != "sha256:${expected[$arch]}" ]; then
+      echo "FATAL: $name on $release has a GitHub asset digest that does not match $intent_name" >&2
+      exit 1
+    fi
+  done
+  return "$pending"
 }
-wanted=""
-for arch in $arches; do wanted+="${package}_${version}_${arch}.deb"$'\n'; done
-have_all() { [ -z "$(comm -23 <(printf '%s' "$wanted" | sort) <(printf '%s\n' "$1" | awk 'NF { print $1 }' | sort))" ]; }
-assets="$(uploaded)"
-# Debs already attached (a restarted pipeline, a backfill) need no wait for the job.
-if ! have_all "$assets"; then
-  bash scripts/spare/linux-apt-wait.sh "$tag" "$CI_COMMIT_SHA"
+
+if ! publication_ready; then
+  unset app_token
+  env -u SESAME_HANDLE -u GH_TOKEN -u GITHUB_TOKEN bash scripts/spare/linux-apt-wait.sh "$tag" "$source_sha"
   app_token=$("$sesame" mint "$repo")
-  # The job succeeded, so the debs are attached; GitHub computes their sha256 asynchronously, within seconds.
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    assets="$(uploaded)"
-    ! have_all "$assets" || break
+  # GitHub computes asset digests asynchronously, even after the publication job completed.
+  for ((attempt=1;;attempt++)); do
+    publication_ready && break
+    if [ "$attempt" -eq 10 ]; then
+      echo "FATAL: $release of $repo lacks $intent_name or both complete debs and their SHA-256 digests: run fork-release.yml with TAG=$tag DRY_RUN=false, then restart this tag pipeline" >&2
+      exit 1
+    fi
     sleep 30
   done
 fi
-have_all "$assets" || { echo "FATAL: $release of $repo lacks ${package}_${version}_*.deb (or their sha256): run fork-release.yml with TAG=$tag DRY_RUN=false, then restart this tag pipeline" >&2; exit 1; }
 debs="$work/debs"
 mkdir -p "$debs"
 for arch in $arches; do
   name="${package}_${version}_${arch}.deb"
   gh release download "$release" --repo "$repo" --dir "$debs" --pattern "$name"
-  digest="$(printf '%s\n' "$assets" | awk -v n="$name" '$1 == n { print $2; exit }')"
-  [ "$(sha256sum "$debs/$name" | awk '{ print $1 }')" = "$digest" ] \
-    || { echo "FATAL: $name downloaded from $release does not match the release's sha256 $digest" >&2; exit 1; }
+  [ "$(sha256sum "$debs/$name" | awk '{ print $1 }')" = "${expected[$arch]}" ] \
+    || { echo "FATAL: $name downloaded from $release does not match the SHA-256 digest in $intent_name" >&2; exit 1; }
 done
 unset -f gh
 unset app_token

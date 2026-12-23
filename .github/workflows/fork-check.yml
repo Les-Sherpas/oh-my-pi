@@ -30,6 +30,11 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bash scripts/spare/gate.sh ts
 
+  darwin-preflight:
+    uses: ./.github/workflows/fork-darwin-preflight.yml
+    with:
+      source-sha: ${{ github.sha }}
+
   # The RPC SDKs, each in an image carrying its toolchain. The Rust SDK is a standalone crate but cargo still reads the
   # repo's .cargo/config.toml (trim-paths, [unstable]), which needs the nightly rust-toolchain.toml pins: install just
   # that channel (minimal profile: no Windows targets, no clippy) instead of the image's stable.
