@@ -337,8 +337,9 @@ export class RpcOwnerReview {
 			openFindings,
 			summary: openFindings === 0 ? "No open findings." : `${openFindings} open finding(s).`,
 		};
-		this.#receipt = Object.freeze(receipt);
 		this.runtime.emit(receipt);
+		checkCurrent();
+		this.#receipt = Object.freeze(receipt);
 	}
 }
 

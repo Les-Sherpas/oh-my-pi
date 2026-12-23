@@ -1831,26 +1831,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const stdout = process.platform === "win32" ? fs.createWriteStream("", { fd: 1, autoClose: false }) : process.stdout;
 	// The writer can fail before the bridge is constructed.
 	let dictationBridge: RpcDictationBridge | undefined = undefined;
-	const outputWriter = new RpcOutputWriter(stdout, failure => {
-		logger.error("RPC output delivery failed", { error: String(failure) });
-		dictationBridge?.dispose();
-		void session
-			.dispose()
-			.finally(() => disposeLocalMcpHost())
-			.finally(() => process.exit(1));
-	});
-	outputWriter.write(
-		frameEncoder.encodeFrames({
-			type: "ready",
-			protocolVersion: 1,
-			supportedProtocolVersions: [1, 2],
-			maxFrameBytes: MAX_RPC_FRAME_BYTES,
-			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
-			supportsBashExcludeFromContext: true,
-			supportsComposerPredictions: true,
-			ownerReviewReceiptVersion: OWNER_REVIEW_RECEIPT_VERSION,
-		}),
-	);
 	const encodeFrames = (frame: object) => frameEncoder.encodeFrames(frame);
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
 		const delta = streamDeltaOf(obj, encodeFrames);
@@ -1879,6 +1859,31 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		return () => checkedEpoch === reviewChangeEpoch;
 	});
 	let ownerReviewTransportClosed = false;
+	const closeOwnerReviewTransport = (): void => {
+		ownerReviewTransportClosed = true;
+		ownerReview.reset();
+	};
+	const outputWriter = new RpcOutputWriter(stdout, failure => {
+		closeOwnerReviewTransport();
+		logger.error("RPC output delivery failed", { error: String(failure) });
+		dictationBridge?.dispose();
+		void session
+			.dispose()
+			.finally(() => disposeLocalMcpHost())
+			.finally(() => process.exit(1));
+	});
+	outputWriter.write(
+		frameEncoder.encodeFrames({
+			type: "ready",
+			protocolVersion: 1,
+			supportedProtocolVersions: [1, 2],
+			maxFrameBytes: MAX_RPC_FRAME_BYTES,
+			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
+			supportsBashExcludeFromContext: true,
+			supportsComposerPredictions: true,
+			ownerReviewReceiptVersion: OWNER_REVIEW_RECEIPT_VERSION,
+		}),
+	);
 	const emitRpcTitles = shouldEmitRpcTitles();
 
 	const success = <T extends RpcCommand["type"]>(
@@ -2268,8 +2273,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// Input ending while startup still runs means no client is left to answer a dialog it awaits: reject them.
 	const inputRead = readRpcInputFrames(input, receiveFrame, message => output(error(undefined, "parse", message)));
 	const onInputClosed = (): void => {
-		ownerReviewTransportClosed = true;
-		ownerReview.reset();
+		closeOwnerReviewTransport();
 		if (heldFrames) pendingExtensionRequests.rejectAll("RPC client disconnected during startup");
 	};
 	inputRead.then(onInputClosed, onInputClosed);
@@ -2323,7 +2327,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		onShutdown: () => {
 			shutdownState.requested = true;
 			dictationBridge.dispose();
-			ownerReview.reset();
+			closeOwnerReviewTransport();
 		},
 		trackAgentInvokingMessage: task => {
 			extensionUserMessageTracker.trackAgentMessageTask(task);

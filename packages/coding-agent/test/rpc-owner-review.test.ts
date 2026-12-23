@@ -262,6 +262,17 @@ describe("owner review receipts", () => {
 		expect(review.lookup(args.runId)?.verdict).toBe("clean");
 	});
 
+	test("a failed receipt notification cannot become native proof", async () => {
+		const { review } = reviewHost({
+			emit: () => {
+				throw new Error("RPC output closed");
+			},
+		});
+		const args = request();
+		await expect(review.start(args)).rejects.toThrow("RPC output closed");
+		expect(review.lookup(args.runId)).toBeNull();
+	});
+
 	test("a completed model result without full file coverage cannot mint a receipt", async () => {
 		const { review, events } = reviewHost({
 			analyze: async () => submitted({ complete: true, findings: [], reviewedPaths: [] }),
