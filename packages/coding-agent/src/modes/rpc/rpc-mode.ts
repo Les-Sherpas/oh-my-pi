@@ -1859,6 +1859,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		const checkedEpoch = reviewChangeEpoch;
 		return () => checkedEpoch === reviewChangeEpoch;
 	});
+	const captureReviewContext = (): (() => boolean) => {
+		const sessionId = session.sessionManager.getSessionId();
+		const file = session.sessionFile;
+		const leaf = session.sessionManager.getLeafId();
+		return () =>
+			session.sessionManager.getSessionId() !== sessionId ||
+			session.sessionFile !== file ||
+			session.sessionManager.getLeafId() !== leaf;
+	};
 	let ownerReviewTransportClosed = false;
 	const closeOwnerReviewTransport = (): void => {
 		ownerReviewTransportClosed = true;
@@ -2293,11 +2302,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await btw.close();
 				await goalController.beginSessionChange();
 				using runEnd = watchRunEnd(session);
+				const reviewContextMoved = captureReviewContext();
 				let result: T | undefined;
 				try {
 					result = await change();
 					return result;
 				} finally {
+					// Explicit reload can replace context without changing the saved session or leaf.
+					if (reviewContextMoved() || (detachesRun && result?.cancelled === false)) ownerReview.reset();
 					// Reattaches only if the session actually changed, then re-checks settlement. A change that throws
 					// detached the run if it ended it or no turn streams any more; a refusal throws while it still streams.
 					await goalController.endSessionChange({
@@ -2310,7 +2322,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const releaseTail = settleWatcher.hold();
 					void goalController.settled().then(releaseTail, releaseTail);
 					if (result && !result.cancelled) {
-						ownerReview.reset();
 						// As for the host's new/switch commands: a detached run never yields, so
 						// close the prompts it was answering. Branch and navigation leave a live
 						// run streaming to its normal yield.
@@ -2890,7 +2901,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					await btw.close();
 					// A goal continuation waiting to start is held until the navigation ends, then resumes (same session).
 					await goalController.beginSessionChange();
-					const priorLeaf = session.sessionManager.getLeafId();
+					const reviewContextMoved = captureReviewContext();
 					let result: NavigateTreeResult | undefined;
 					try {
 						result = await session.navigateTree(command.entryId, {
@@ -2909,7 +2920,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					} finally {
 						// No-op and ask probes can return cancelled:false. A post-commit failure
 						// can also throw while rebuilding the new branch, so check the leaf itself.
-						if (!result?.cancelled && !result?.reopenAsk && session.sessionManager.getLeafId() !== priorLeaf) {
+						if (reviewContextMoved()) {
 							inputGate.commitSessionChange(command);
 							ownerReview.reset();
 						}

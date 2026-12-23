@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, readJsonl, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 import { sse, textEvents, toolEvents } from "../../ai/test/fixtures/openai-responses-server";
+import { assistantMessage } from "./helpers/agent-session-setup";
 import { commitFiles, git, initRepo } from "./helpers/tcodingagen38";
 
 const MODEL = "gpt-6.2-sol";
@@ -128,7 +130,7 @@ exit 1
 			"missing-context",
 			"unsupported-media-type",
 		] as const;
-		const replyKinds = ["clean", "context", "findings", ...failedReplyKinds] as const;
+		const replyKinds = ["clean", "tree-clean", "context", "findings", ...failedReplyKinds] as const;
 		const requests: CodexReviewRequest[] = [];
 		let providerCalls = 0;
 		const endpoint = new URL(CODEX_URL).pathname;
@@ -215,6 +217,28 @@ exit 1
 			},
 		});
 
+		const sessionId = crypto.randomUUID();
+		const sessions = temp.join("sessions");
+		const seeded = SessionManager.create(cwd, sessions, undefined, { sessionId });
+		seeded.appendModelChange(`openai-codex/${MODEL}`);
+		seeded.appendThinkingLevelChange("high");
+		seeded.appendMessage({ role: "user", content: "tree fixture", timestamp: Date.now() });
+		const cancelledLeaf = seeded.appendMessage(assistantMessage("cancelled target"));
+		const earlierLeaf = seeded.appendMessage(assistantMessage("earlier target"));
+		const activeLeaf = seeded.appendMessage(assistantMessage("current target"));
+		await seeded.close();
+		const treeExtension = temp.join("tree-extension.ts");
+		await Bun.write(
+			treeExtension,
+			`export default function (pi) {
+  pi.on("session_before_tree", event => {
+    if (event.preparation.targetId === ${JSON.stringify(cancelledLeaf)}) return { cancel: true };
+  });
+  pi.registerCommand("fixture-tree", {
+    handler: async (target, ctx) => { await ctx.navigateTree(target.trim()); },
+  });
+}`,
+		);
 		const home = temp.join("home");
 		const preload = temp.join("fetch.mjs");
 		// Keep the bundled route and wire model untouched; redirect only at the child process's I/O boundary.
@@ -257,11 +281,12 @@ globalThis.WebSocket = class {
 				"--offline",
 				"--no-ui",
 				"--no-extensions",
+				"--extension",
+				treeExtension,
 				"--no-skills",
 				"--no-rules",
 				"--no-lsp",
 				"--no-title",
-				"--no-session",
 				"--provider",
 				"openai-codex",
 				"--model",
@@ -299,9 +324,11 @@ globalThis.WebSocket = class {
 		const receipts: Frame[] = [];
 		const seenFailures: unknown[] = [];
 		const expectedFailures: string[] = [];
+		const promptResults = new Map<unknown, Frame>();
 		const observe = (frame: Frame) => {
 			if (frame.type === "owner_review_receipt") receipts.push(frame);
 			if (frame.type === "owner_review_failed") seenFailures.push(frame.runId);
+			if (frame.type === "prompt_result") promptResults.set(frame.id, frame);
 		};
 		const awaitFrame = async (label: string, matches: (frame: Frame) => boolean): Promise<Frame> => {
 			for (;;) {
@@ -338,6 +365,12 @@ globalThis.WebSocket = class {
 		};
 		const take = (id: string, runId: string) => request({ type: "take_owner_review_receipt", id, runId });
 		const isOutcome = (frame: Frame) => frame.type === "owner_review_receipt" || frame.type === "owner_review_failed";
+		const extensionNavigate = async (id: string, entryId: string): Promise<void> => {
+			await request({ type: "prompt", id, message: `/fixture-tree ${entryId}` });
+			const result =
+				promptResults.get(id) ?? (await awaitFrame(id, frame => frame.type === "prompt_result" && frame.id === id));
+			expect(result).toMatchObject({ status: "completed", agentInvoked: false });
+		};
 
 		try {
 			expect(await awaitFrame("ready", frame => frame.type === "ready")).toMatchObject({
@@ -392,10 +425,16 @@ globalThis.WebSocket = class {
 			});
 
 			// A pipelined review must start in the new session, not the one the switch is about to retire.
-			const sessionId = crypto.randomUUID();
 			const runId = crypto.randomUUID();
 			for (const command of [
-				{ type: "new_session", id: "switch", sessionId },
+				{
+					type: "open_session",
+					id: "switch",
+					sessionId,
+					sessionDir: sessions,
+					provider: "openai-codex",
+					modelId: MODEL,
+				},
 				{ type: "owner_review", id: "review", runId, ...target, expiresAtMs: Date.now() + 30_000 },
 				{ type: "abort_and_deliver_queue", id: "noop-abort" },
 			]) {
@@ -406,7 +445,7 @@ globalThis.WebSocket = class {
 				await awaitFrame("new session", frame => frame.type === "response" && frame.id === "switch"),
 			).toMatchObject({
 				success: true,
-				data: { cancelled: false },
+				data: { cancelled: false, resumed: true },
 			});
 			expect(
 				await awaitFrame("review admission", frame => frame.type === "response" && frame.id === "review"),
@@ -438,6 +477,31 @@ globalThis.WebSocket = class {
 			expect(await take("second-lookup", runId)).toEqual({ receipt });
 			expect(await take("different-run-lookup", crypto.randomUUID())).toEqual({ receipt: null });
 
+			const { leafId } = type({ leafId: "string" }).assert(await request({ type: "get_tree", id: "review-leaf" }));
+			expect(await request({ type: "navigate_tree", id: "native-same-leaf", entryId: leafId })).toMatchObject({
+				cancelled: false,
+			});
+			expect(await take("native-same-leaf-proof", runId)).toEqual({ receipt });
+			expect(
+				await request({ type: "navigate_tree", id: "native-cancelled-leaf", entryId: cancelledLeaf }),
+			).toMatchObject({ cancelled: true });
+			expect(await take("native-cancelled-leaf-proof", runId)).toEqual({ receipt });
+			await extensionNavigate("extension-same-leaf", leafId);
+			expect(await take("extension-same-leaf-proof", runId)).toEqual({ receipt });
+			await extensionNavigate("extension-cancelled-leaf", cancelledLeaf);
+			expect(await take("extension-cancelled-leaf-proof", runId)).toEqual({ receipt });
+
+			expect(await request({ type: "navigate_tree", id: "native-new-leaf", entryId: earlierLeaf })).toMatchObject({
+				cancelled: false,
+			});
+			expect(await take("native-new-leaf-proof", runId)).toEqual({ receipt: null });
+			const secondRunId = await start("tree-review");
+			const treeReceipt = await awaitFrame("tree review outcome", isOutcome);
+			expect(treeReceipt).toMatchObject({ type: "owner_review_receipt", runId: secondRunId, verdict: "clean" });
+			expect(await take("tree-review-lookup", secondRunId)).toEqual({ receipt: treeReceipt });
+			await extensionNavigate("extension-new-leaf", activeLeaf);
+			expect(await take("extension-new-leaf-proof", secondRunId)).toEqual({ receipt: null });
+
 			const findingsRunId = await start("findings");
 			const findingsReceipt = await awaitFrame("findings outcome", isOutcome);
 			expect(findingsReceipt).toMatchObject({
@@ -450,8 +514,8 @@ globalThis.WebSocket = class {
 			expect(await take("findings-lookup", findingsRunId)).toEqual({ receipt: findingsReceipt });
 
 			const failures = [
-				["wrong-base", head, 3] as const,
-				...failedReplyKinds.map((kind, index) => [kind, mergeBase, index + 4] as const),
+				["wrong-base", head, 4] as const,
+				...failedReplyKinds.map((kind, index) => [kind, mergeBase, index + 5] as const),
 			];
 			for (const [label, base, expectedCalls] of failures) {
 				const failedRun = await start(label, base);
@@ -478,7 +542,7 @@ globalThis.WebSocket = class {
 				expect(parts).toEqual([patch]);
 			}
 
-			expect(requests[2].input.some(item => item.output === CALLER_TEXT)).toBe(true);
+			expect(requests[3].input.some(item => item.output === CALLER_TEXT)).toBe(true);
 			// Credential-pattern filtering in the built-in encoder must stop the run, not send a redacted diff.
 			const dummyCredential = `ghp_${"AbCd1234EfGh5678IjKl9012MnOp3456QrSt"}`;
 			await Bun.write(
@@ -528,7 +592,7 @@ globalThis.WebSocket = class {
 			for await (const frame of frames) observe(frame);
 			expect(await untilAborted(deadline, child.exited), await stderr).toBe(0);
 			expect(providerCalls).toBe(replyKinds.length);
-			expect(receipts).toEqual([receipt, findingsReceipt]);
+			expect(receipts).toEqual([receipt, treeReceipt, findingsReceipt]);
 			expect(seenFailures).toEqual(expectedFailures);
 		} finally {
 			child.kill("SIGKILL");
