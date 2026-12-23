@@ -1,11 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { RpcOwnerReview } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-owner-review";
 import type {
 	OwnerReviewParams,
 	OwnerReviewReceiptEvent,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/wire/rpc-wire.generated";
-import { assistantMessage } from "./helpers/agent-session-setup";
 
 const PATCH = "diff --git a/app.ts b/app.ts\n--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-return false;\n+return true;\n";
 const HEAD = "a".repeat(40);
@@ -19,11 +18,12 @@ const request = (): OwnerReviewParams => ({
 	mergeBase: BASE,
 	method: "omp-review",
 });
-const submitted = (args: Record<string, unknown>) =>
-	assistantMessage([{ type: "toolCall", id: "result", name: "submit_review", arguments: args }], {
-		stopReason: "toolUse",
-		providerCompletion: "complete",
-	});
+const submitted = (args: Record<string, unknown>): ToolCall => ({
+	type: "toolCall",
+	id: "result",
+	name: "submit_review",
+	arguments: args,
+});
 const clean = () => submitted({ complete: true, findings: [], reviewedPaths: ["app.ts"] });
 
 type Runtime = ConstructorParameters<typeof RpcOwnerReview>[0];
@@ -39,7 +39,7 @@ function reviewHost({
 	analyze = async () => clean(),
 	...overrides
 }: Partial<Runtime> & {
-	analyze?: (input: { runId: string }) => Promise<AssistantMessage>;
+	analyze?: (input: { runId: string }) => Promise<ToolCall | undefined>;
 } = {}) {
 	const events: OwnerReviewReceiptEvent[] = [];
 	const session = { sessionId: Bun.randomUUIDv7(), cwd: "/workspace" };
@@ -57,7 +57,7 @@ function reviewHost({
 
 describe("owner review receipts", () => {
 	test("publishes only after structured completion and makes the same immutable verdict available for lookup", async () => {
-		const analysis = Promise.withResolvers<AssistantMessage>();
+		const analysis = Promise.withResolvers<ToolCall>();
 		const { review, events, session } = reviewHost({ analyze: () => analysis.promise });
 		const args = request();
 		const completion = review.start(args);
@@ -92,16 +92,13 @@ describe("owner review receipts", () => {
 	});
 
 	test.each([
-		["unstructured text", () => assistantMessage('{"complete":true,"findings":[]}')],
+		["absent native submission", () => undefined],
 		["incomplete coverage", () => submitted({ complete: false, findings: [] })],
 		["missing findings field", () => submitted({ complete: true })],
 		[
 			"finding outside the patch",
 			() => submitted({ complete: true, findings: [{ path: "other.ts", line: 1, detail: "Regression" }] }),
 		],
-		["partial provider completion", () => ({ ...clean(), providerCompletion: "incomplete" as const })],
-		["unknown provider completion", () => ({ ...clean(), providerCompletion: undefined })],
-		["terminal without a tool continuation", () => ({ ...clean(), stopReason: "stop" as const })],
 		[
 			"model failure",
 			() => {
@@ -133,7 +130,7 @@ describe("owner review receipts", () => {
 
 	test.each(["cancel", "reset", "supersede"] as const)("a late result cannot emit after %s", async action => {
 		const entered = Promise.withResolvers<void>();
-		const late = Promise.withResolvers<AssistantMessage>();
+		const late = Promise.withResolvers<ToolCall>();
 		const args = request();
 		const { review, events } = reviewHost({
 			analyze: async ({ runId }) => {

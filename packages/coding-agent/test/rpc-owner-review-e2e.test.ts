@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { readJsonl, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
+import { isRecord, readJsonl, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 import { sse, textEvents, toolEvents } from "../../ai/test/fixtures/openai-responses-server";
 import { commitFiles, git, initRepo } from "./helpers/tcodingagen38";
 
@@ -66,6 +66,8 @@ test.skipIf(process.platform === "win32")(
 		};
 		const compare = `/repos/owner/repo/compare/${baseTip}...${head}`;
 		const limitedFiles = temp.join("truncated-compare");
+		const contextReads = temp.join("context-reads");
+		await Bun.write(contextReads, "");
 		const gh = temp.join("bin", "gh");
 		await Bun.write(
 			gh,
@@ -92,10 +94,12 @@ PATCH
     fi
   fi
 fi
-if [ "$1" = api ] && [ "$2" = graphql ] && [ "$3" = --hostname ] && [ "$4" = github.com ] &&
-   [ "$8" = owner=owner ] && [ "\${10}" = name=repo ] && [ "\${12}" = 'expression=${head}:${CALLER}' ]; then
-  printf '%s\\n' '${JSON.stringify({ data: { repository: { object: { text: CALLER_TEXT, byteSize: Buffer.byteLength(CALLER_TEXT), isBinary: false } } } })}'
-  exit 0
+if [ "$1" = api ] && [ "$2" = graphql ] && [ "$3" = --hostname ] && [ "$4" = github.com ]; then
+  printf '%s\\n' "\${12}" >> '${contextReads}'
+  if [ "$8" = owner=owner ] && [ "\${10}" = name=repo ] && [ "\${12}" = 'expression=${head}:${CALLER}' ]; then
+    printf '%s\\n' '${JSON.stringify({ data: { repository: { object: { text: CALLER_TEXT, byteSize: Buffer.byteLength(CALLER_TEXT), isBinary: false } } } })}'
+    exit 0
+  fi
 fi
 printf 'unexpected gh arguments: %s\\n' "$*" >&2
 exit 1
@@ -103,15 +107,22 @@ exit 1
 		);
 		await fs.chmod(gh, 0o755);
 
-		const replyKinds = [
-			"clean",
-			"context",
-			"findings",
+		const failedReplyKinds = [
 			"text-only",
 			"partial-coverage",
 			"incomplete",
+			"missing-item-done",
+			"malformed-final-args",
+			"blank-final-args",
+			"wrong-item-id",
+			"wrong-response-id",
+			"response-done-alias",
+			"missing-response-status",
+			"eof-flushed-terminal",
+			"invalid-context-evidence",
 			"missing-context",
 		] as const;
+		const replyKinds = ["clean", "context", "findings", ...failedReplyKinds] as const;
 		const requests: CodexReviewRequest[] = [];
 		let providerCalls = 0;
 		const endpoint = new URL(CODEX_URL).pathname;
@@ -134,32 +145,64 @@ exit 1
 				const kind = replyKinds[index - 1];
 				if (kind === undefined) return new Response("Unexpected review request", { status: 400 });
 				const responseId = `response_${index}`;
-				if (kind === "context" || kind === "missing-context") {
-					const args = JSON.stringify({ side: "head", path: kind === "context" ? CALLER : "missing.ts" });
-					return sse(toolEvents(READ, args, responseId, `call_${index}`));
-				}
+				const read = kind === "context" || kind === "missing-context" || kind === "invalid-context-evidence";
 				const findings =
 					kind === "findings" ? [{ path: FILE, line: 1, detail: "The zero limit disables batching." }] : [];
-				const result = { complete: true, findings, reviewedPaths: kind === "partial-coverage" ? [] : [FILE] };
-				const json = JSON.stringify(result);
-				if (kind === "text-only") return sse(textEvents(json, responseId));
-				const events = toolEvents(SUBMIT, json, responseId, `call_${index}`);
-				// Even valid tool arguments do not certify a completion stopped by the token limit.
-				if (kind === "incomplete") {
-					return sse(
-						events.map(event =>
-							event.type === "response.completed"
-								? {
-										type: "response.incomplete",
-										response: {
-											...(typeof event.response === "object" ? event.response : {}),
-											status: "incomplete",
-											incomplete_details: { reason: "max_output_tokens" },
-										},
-									}
-								: event,
-						),
-					);
+				const args = JSON.stringify(
+					read
+						? { side: "head", path: kind === "missing-context" ? "missing.ts" : CALLER }
+						: { complete: true, findings, reviewedPaths: kind === "partial-coverage" ? [] : [FILE] },
+				);
+				if (kind === "text-only") return sse(textEvents(args, responseId));
+				const events = toolEvents(read ? READ : SUBMIT, args, responseId, `call_${index}`);
+				for (const event of events) {
+					if (event.type === "response.output_item.done" && isRecord(event.item)) {
+						switch (kind) {
+							case "missing-item-done":
+								// Neither a keyed argument terminal nor the response's snapshot closes the item.
+								Object.assign(event, {
+									type: "response.function_call_arguments.done",
+									item_id: event.item.id,
+									arguments: args,
+								});
+								delete event.item;
+								break;
+							case "malformed-final-args":
+								event.item.arguments = args.slice(0, -1);
+								break;
+							case "blank-final-args":
+							case "invalid-context-evidence":
+								event.item.arguments = "";
+								break;
+							case "wrong-item-id":
+								event.item.id = `${event.item.id}_different`;
+								break;
+						}
+					}
+					if (event.type === "response.completed" && isRecord(event.response)) {
+						switch (kind) {
+							case "incomplete":
+								event.type = "response.incomplete";
+								event.response.status = "incomplete";
+								event.response.incomplete_details = { reason: "max_output_tokens" };
+								break;
+							case "wrong-response-id":
+								event.response.id = `${responseId}_different`;
+								break;
+							case "response-done-alias":
+								event.type = "response.done";
+								break;
+							case "missing-response-status":
+								delete event.response.status;
+								break;
+						}
+					}
+				}
+				if (kind === "eof-flushed-terminal") {
+					// All prior frames are dispatched normally; only EOF can flush the final JSON.
+					return new Response(events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n"), {
+						headers: { "content-type": "text/event-stream" },
+					});
 				}
 				return sse(events);
 			},
@@ -170,7 +213,10 @@ exit 1
 		// Keep the bundled route and wire model untouched; redirect only at the child process's I/O boundary.
 		await Bun.write(
 			preload,
-			`const fetchLoopback = globalThis.fetch;
+			`import { setProviderHooks } from ${JSON.stringify(path.join(import.meta.dir, "../../ai/src/provider-hooks.ts"))};
+const unusedReviewHook = { stream() { throw new Error("Managed review must not use a registered stream hook"); } };
+setProviderHooks("openai-codex", unusedReviewHook);
+const fetchLoopback = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
 	const url = input instanceof Request ? input.url : String(input);
 	const method = init?.method ?? (input instanceof Request ? input.method : "GET");
@@ -178,6 +224,8 @@ globalThis.fetch = async (input, init) => {
 		throw new Error("RPC fixture blocked unexpected fetch");
 	}
 	const request = new Request(input, init);
+	if (request.redirect === "follow") throw new Error("Review fetch must not follow redirects");
+	setProviderHooks("openai-codex", unusedReviewHook);
 	return fetchLoopback(${JSON.stringify(new URL(endpoint, server.url).href)}, {
 		method: request.method,
 		headers: request.headers,
@@ -242,8 +290,11 @@ globalThis.WebSocket = class {
 		const stderr = new Response(child.stderr).text();
 		const frames = readJsonl<Frame>(child.stdout, deadline);
 		const receipts: Frame[] = [];
+		const seenFailures: unknown[] = [];
+		const expectedFailures: string[] = [];
 		const observe = (frame: Frame) => {
 			if (frame.type === "owner_review_receipt") receipts.push(frame);
+			if (frame.type === "owner_review_failed") seenFailures.push(frame.runId);
 		};
 		const awaitFrame = async (label: string, matches: (frame: Frame) => boolean): Promise<Frame> => {
 			for (;;) {
@@ -303,7 +354,35 @@ globalThis.WebSocket = class {
 				false,
 			);
 			expect(await take("ocr-lookup", rejectedRunId)).toEqual({ receipt: null });
+
+			// A selectable bundled Codex model is not necessarily authorized to issue receipts.
+			const unsupportedRunId = crypto.randomUUID();
+			await request({
+				type: "set_model",
+				id: "select-unsupported",
+				provider: "openai-codex",
+				modelId: "gpt-6.2-astra",
+				thinkingLevel: "high",
+			});
+			await request(
+				{
+					type: "owner_review",
+					id: "unsupported-model-admission",
+					runId: unsupportedRunId,
+					...target,
+					expiresAtMs: Date.now() + 30_000,
+				},
+				false,
+			);
+			expect(await take("unsupported-model-lookup", unsupportedRunId)).toEqual({ receipt: null });
 			expect(providerCalls).toBe(0);
+			await request({
+				type: "set_model",
+				id: "restore-approved",
+				provider: "openai-codex",
+				modelId: MODEL,
+				thinkingLevel: "high",
+			});
 
 			// A pipelined review must start in the new session, not the one the switch is about to retire.
 			const sessionId = crypto.randomUUID();
@@ -350,6 +429,7 @@ globalThis.WebSocket = class {
 			});
 			expect(await take("first-lookup", runId)).toEqual({ receipt });
 			expect(await take("second-lookup", runId)).toEqual({ receipt });
+			expect(await take("different-run-lookup", crypto.randomUUID())).toEqual({ receipt: null });
 
 			const findingsRunId = await start("findings");
 			const findingsReceipt = await awaitFrame("findings outcome", isOutcome);
@@ -363,14 +443,12 @@ globalThis.WebSocket = class {
 			expect(await take("findings-lookup", findingsRunId)).toEqual({ receipt: findingsReceipt });
 
 			const failures = [
-				["wrong-base", head, 3],
-				["text-only", mergeBase, 4],
-				["partial-coverage", mergeBase, 5],
-				["incomplete-response", mergeBase, 6],
-				["missing-context", mergeBase, replyKinds.length],
-			] as const;
+				["wrong-base", head, 3] as const,
+				...failedReplyKinds.map((kind, index) => [kind, mergeBase, index + 4] as const),
+			];
 			for (const [label, base, expectedCalls] of failures) {
 				const failedRun = await start(label, base);
+				expectedFailures.push(failedRun);
 				expect(await awaitFrame(`${label} outcome`, isOutcome)).toEqual({
 					type: "owner_review_failed",
 					version: 1,
@@ -379,6 +457,9 @@ globalThis.WebSocket = class {
 				});
 				expect(await take(`${label}-lookup`, failedRun)).toEqual({ receipt: null });
 				expect(providerCalls, label).toBe(expectedCalls);
+				if (label === "invalid-context-evidence") {
+					expect(await Bun.file(contextReads).text()).toBe(`expression=${head}:${CALLER}\n`);
+				}
 			}
 			for (const { input, model, tools, reasoning } of requests) {
 				expect(model).toBe(MODEL);
@@ -393,6 +474,7 @@ globalThis.WebSocket = class {
 			expect(requests[2].input.some(item => item.output === CALLER_TEXT)).toBe(true);
 			await Bun.write(limitedFiles, "");
 			const truncatedRun = await start("truncated-compare");
+			expectedFailures.push(truncatedRun);
 			expect(await awaitFrame("truncated compare", isOutcome)).toMatchObject({
 				type: "owner_review_failed",
 				runId: truncatedRun,
@@ -405,6 +487,7 @@ globalThis.WebSocket = class {
 			expect(await untilAborted(deadline, child.exited), await stderr).toBe(0);
 			expect(providerCalls).toBe(replyKinds.length);
 			expect(receipts).toEqual([receipt, findingsReceipt]);
+			expect(seenFailures).toEqual(expectedFailures);
 		} finally {
 			child.kill("SIGKILL");
 			await Promise.all([child.exited, stderr, frames.return(undefined)]);

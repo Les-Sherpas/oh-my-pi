@@ -1,7 +1,10 @@
-import { instrumentedCompleteSimple } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Message, Model, Tool } from "@oh-my-pi/pi-ai";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import type { Message, Model, Tool, ToolCall } from "@oh-my-pi/pi-ai";
+import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
+import { completeNativeCodexToolTurn } from "@oh-my-pi/pi-ai/stream";
+import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveBundledModelSpec } from "@oh-my-pi/pi-catalog/models";
+import { CODEX_BASE_URL } from "@oh-my-pi/pi-catalog/wire/codex";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import reviewPrompt from "../../prompts/owner-review.md" with { type: "text" };
@@ -50,7 +53,7 @@ interface ReviewAnalysis {
 	cwd: string;
 }
 
-type ReviewAnalyzer = (input: ReviewAnalysis, signal: AbortSignal) => Promise<AssistantMessage>;
+type ReviewAnalyzer = (input: ReviewAnalysis, signal: AbortSignal) => Promise<ToolCall | undefined>;
 type ReviewFileStats = typeof compareFile.infer;
 
 interface PrRevision {
@@ -114,15 +117,8 @@ function parseRequest(request: OwnerReviewParams): OwnerReviewTarget {
 	return { repository: repository.toLowerCase(), pullRequest, head, mergeBase };
 }
 
-function countFindings(message: AssistantMessage, files: ReadonlyMap<string, ReviewFileStats>): number {
-	const calls = message.content.filter(block => block.type === "toolCall");
-	const call = calls[0];
-	if (
-		message.providerCompletion !== "complete" ||
-		message.stopReason !== "toolUse" ||
-		calls.length !== 1 ||
-		call?.name !== SUBMIT
-	) {
+function countFindings(call: ToolCall | undefined, files: ReadonlyMap<string, ReviewFileStats>): number {
+	if (call?.name !== SUBMIT) {
 		throw new Error("Reviewer did not submit a complete structured result.");
 	}
 	const result = resultSchema(call.arguments);
@@ -433,11 +429,10 @@ function loadPatch(cwd: string, target: OwnerReviewTarget, base: string, signal:
 
 async function analyzePatch(
 	session: AgentSession,
-	model: Model,
-	reasoning: Effort | undefined,
+	model: Model<"openai-codex-responses">,
 	{ runId, patch, target, cwd }: ReviewAnalysis,
 	signal: AbortSignal,
-): Promise<AssistantMessage> {
+): Promise<ToolCall | undefined> {
 	const maxTokens = Math.min(8192, model.maxTokens ?? 8192);
 	// Budget conservatively by bytes. Refuse rather than truncate or compact this input.
 	let inputBytes = Buffer.byteLength(patch);
@@ -454,7 +449,8 @@ async function analyzePatch(
 	const journal = journalCompletion(session.sessionManager, { purpose: "owner-review", usageOnly: true });
 	const requestSession = `${session.sessionId}:owner-review:${runId}`;
 	const messages: Message[] = [{ role: "user", content: patch, timestamp: Date.now() }];
-	const apiKey = session.modelRegistry.resolver(model, session.sessionId);
+	const apiKey = await resolveApiKeyOnce(session.modelRegistry.resolver(model, session.sessionId), signal);
+	if (!apiKey) throw new Error("Owner review requires a credential for the supervised Codex session.");
 	const maxInFlightRequests = validateProviderMaxInFlightRequests(
 		cfgProvidersMaxInFlightRequests.get(session.settings),
 	);
@@ -463,7 +459,7 @@ async function analyzePatch(
 		for (;;) {
 			signal.throwIfAborted();
 			if (usedReads.size !== 0) costGate.admit();
-			const completion = await instrumentedCompleteSimple(
+			const { message, call } = await completeNativeCodexToolTurn(
 				model,
 				obfuscateProviderContext(session.obfuscator, {
 					systemPrompt: [reviewPrompt],
@@ -471,48 +467,38 @@ async function analyzePatch(
 					tools: [tool, readOwnerReviewContextTool],
 				}),
 				{
-					// Receipt requests use neither session hooks nor workspace tools.
 					signal,
 					sessionId: requestSession,
 					apiKey,
 					maxTokens,
 					maxInFlightRequests,
-					reasoning,
-					onAttempt: message => {
-						costGate.record(message.usage.cost.total);
-						journal?.(message);
-					},
 				},
-				{ oneshotKind: "owner_review", telemetry: undefined },
 			);
-			const calls = completion.content.filter(block => block.type === "toolCall");
-			if (
-				completion.providerCompletion !== "complete" ||
-				completion.stopReason !== "toolUse" ||
-				calls.length !== 1 ||
-				calls[0].name !== readOwnerReviewContextTool.name
-			) {
-				return completion;
-			}
-			const call = calls[0];
+			costGate.record(message.usage.cost.total);
+			journal?.(message);
+			if (call?.name !== readOwnerReviewContextTool.name) return call;
 			const request = JSON.stringify(call.arguments);
 			if (usedReads.size === 8 || usedReads.has(request))
 				throw new Error("Pinned review context read budget exhausted.");
 			usedReads.add(request);
 			const text = await readOwnerReviewContext(cwd, target, call.arguments, signal);
 			// Account conservatively for replay of the full assistant turn and context response.
-			inputBytes += Buffer.byteLength(JSON.stringify(completion.content)) + Buffer.byteLength(text) + 256;
+			inputBytes += Buffer.byteLength(request) + Buffer.byteLength(text) + 256;
 			if (inputBytes > MAX_PATCH_BYTES || inputBytes + maxTokens + 2048 > model.contextWindow) {
 				throw new Error("Pinned review context exceeds the model budget.");
 			}
-			messages.push(completion, {
-				role: "toolResult",
-				toolCallId: call.id,
-				toolName: call.name,
-				content: [{ type: "text", text }],
-				isError: false,
-				timestamp: Date.now(),
-			});
+			// Replay only the authoritative arguments, not the adapter's recovery projection.
+			messages.push(
+				{ ...message, content: [call], providerPayload: undefined },
+				{
+					role: "toolResult",
+					toolCallId: call.id,
+					toolName: call.name,
+					content: [{ type: "text", text }],
+					isError: false,
+					timestamp: Date.now(),
+				},
+			);
 		}
 	} finally {
 		session.releaseSideSession(requestSession);
@@ -534,12 +520,25 @@ export function createRpcOwnerReview(
 		loadPatch,
 		captureAnalyzer: () => {
 			const selected = session.model;
-			if (!selected) throw new Error("Owner review requires an active model.");
-			// A supervisor chooses the model identity. Workspace overlays cannot change its endpoint,
-			// wire id, adapter, or request options for receipt-bearing analysis.
-			const { model } = resolveBundledModelSpec(`${selected.provider}/${selected.id}`, "owner review model");
-			const reasoning = toReasoningEffort(session.thinkingLevel);
-			return (input, signal) => analyzePatch(session, model, reasoning, input, signal);
+			const spec = selected ? `${selected.provider}/${selected.id}` : "";
+			if (
+				!roleDefaultModels()["owner-review"]?.includes(spec) ||
+				toReasoningEffort(session.thinkingLevel) !== Effort.High
+			) {
+				throw new Error("Managed owner review requires the configured bundled SOL model at high effort.");
+			}
+			const { model } = resolveBundledModelSpec(spec, "owner review model");
+			if (
+				model.api !== "openai-codex-responses" ||
+				model.baseUrl !== CODEX_BASE_URL ||
+				model.id !== selected?.id ||
+				(model.requestModelId !== undefined && model.requestModelId !== model.id)
+			) {
+				throw new Error("Managed owner review requires the official full Codex Responses route.");
+			}
+			// The catalog materializes API-specific nested settings; the runtime discriminator above guards the generic cast.
+			const nativeModel = { ...(model as Model<"openai-codex-responses">), headers: undefined };
+			return (input, signal) => analyzePatch(session, nativeModel, input, signal);
 		},
 		waitForSessionChanges,
 		emit,

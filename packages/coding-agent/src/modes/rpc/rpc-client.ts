@@ -63,6 +63,13 @@ import type {
 	RpcSubagentSnapshot,
 	RpcSubagentSubscriptionLevel,
 } from "./rpc-types";
+import type {
+	OwnerReviewFailedEvent,
+	OwnerReviewParams,
+	OwnerReviewReceiptEvent,
+	OwnerReviewResult,
+	TakeOwnerReviewReceiptResult,
+} from "./wire/rpc-wire.generated";
 
 /** Distributive Omit that works with union types */
 type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;
@@ -126,6 +133,7 @@ export type RpcPromptResultListener = (result: RpcPromptResultFrame) => void;
 export type RpcSessionSettledListener = () => void;
 export type RpcLiveListener = (frame: RpcLiveFrame) => void;
 export type RpcDictationListener = (frame: RpcDictationFrame) => void;
+export type RpcOwnerReviewListener = (frame: OwnerReviewReceiptEvent | OwnerReviewFailedEvent) => void;
 
 export interface RpcClientToolContext<TDetails = unknown> {
 	toolCallId: string;
@@ -280,6 +288,10 @@ function isRpcDictationFrame(value: unknown): value is RpcDictationFrame {
 	return isRecord(value) && typeof value.type === "string" && Object.hasOwn(DICTATION_FRAME_TYPES, value.type);
 }
 
+function isRpcOwnerReviewFrame(value: unknown): value is OwnerReviewReceiptEvent | OwnerReviewFailedEvent {
+	return isRecord(value) && (value.type === "owner_review_receipt" || value.type === "owner_review_failed");
+}
+
 function isRpcAvailableCommandsUpdateFrame(value: unknown): value is RpcAvailableCommandsUpdateFrame {
 	if (!isRecord(value)) return false;
 	return value.type === "available_commands_update" && Array.isArray(value.commands);
@@ -381,6 +393,7 @@ export class RpcClient {
 	#sessionSettledListeners = new Set<RpcSessionSettledListener>();
 	#liveListeners = new Set<RpcLiveListener>();
 	#dictationListeners = new Set<RpcDictationListener>();
+	#ownerReviewListeners = new Set<RpcOwnerReviewListener>();
 	/** `promptAndWait` completions keyed by request id; registered before the prompt is sent. */
 	#promptResultWaiters = new Map<string, (result: RpcPromptResultFrame) => void>();
 	/** Same-id failures that arrive after the success ack removed the pending request. */
@@ -763,6 +776,14 @@ export class RpcClient {
 		};
 	}
 
+	/** Subscribe to owner review outcome notifications. Verify any receipt via {@link takeOwnerReviewReceipt}. */
+	onOwnerReview(listener: RpcOwnerReviewListener): () => void {
+		this.#ownerReviewListeners.add(listener);
+		return () => {
+			this.#ownerReviewListeners.delete(listener);
+		};
+	}
+
 	/**
 	 * Get collected stderr output (useful for debugging).
 	 */
@@ -791,6 +812,18 @@ export class RpcClient {
 		const response = await this.#send({ type: "prompt", message, images, streamingBehavior });
 		this.#getData(response);
 		return response.id ?? "";
+	}
+
+	/** Start a pinned owner review. The response acknowledges admission, not completion. */
+	async ownerReview(params: OwnerReviewParams): Promise<OwnerReviewResult> {
+		const response = await this.#send({ ...params, type: "owner_review" });
+		return this.#getData(response);
+	}
+
+	/** Read a receipt from this child. Repeated reads return the same receipt while it remains current. */
+	async takeOwnerReviewReceipt(runId: string): Promise<TakeOwnerReviewReceiptResult> {
+		const response = await this.#send({ type: "take_owner_review_receipt", runId });
+		return this.#getData(response);
 	}
 
 	/**
@@ -1760,6 +1793,11 @@ export class RpcClient {
 			for (const listener of this.#dictationListeners) {
 				listener(data);
 			}
+			return;
+		}
+
+		if (isRpcOwnerReviewFrame(data)) {
+			for (const listener of this.#ownerReviewListeners) listener(data);
 			return;
 		}
 

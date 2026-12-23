@@ -28,6 +28,8 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as AIError from "../error";
 import { parseToolCallArguments, replayableToolCallArguments } from "../utils/tool-call-arguments";
 import { getEnvApiKey } from "../env-api-key";
+import { CodexToolTurnProof } from "./openai-codex/tool-turn-proof";
+import { codexAuthoritativeTool } from "./register-builtins";
 import type {
 	Api,
 	AssistantMessage,
@@ -197,6 +199,8 @@ import {
 import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
 
 export interface OpenAICodexResponsesOptions extends StreamOptions {
+	/** In-process terminal evidence for the direct managed review caller only. */
+	[codexAuthoritativeTool]?: (call: ToolCall) => void;
 	reasoning?: CodexRequestOptions["reasoningEffort"];
 	/**
 	 * Run with the least reasoning the model allows; takes precedence over
@@ -784,6 +788,7 @@ interface CodexRequestContext {
 	websocketState?: CodexWebSocketSessionState;
 	turnState: CodexTurnStateCell;
 	responsesLite: boolean;
+	strictToolTurn?: boolean;
 	requestMetadata?: CodexRequestMetadata;
 	transformedBody: RequestBody;
 	rawRequestDump: RawHttpRequestDump;
@@ -1072,6 +1077,7 @@ interface CodexStreamFailureContext {
 
 interface CodexStreamCompletion {
 	firstTokenTime?: number;
+	authoritativeCall?: ToolCall;
 }
 
 function isCodexWebSocketRetryableStreamError(error: unknown): boolean {
@@ -1299,7 +1305,6 @@ function resetOutputState(output: AssistantMessage): void {
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
 	output.stopReason = "stop";
-	delete output.providerCompletion;
 	output.stopDetails = undefined;
 }
 
@@ -1680,6 +1685,9 @@ async function openInitialCodexEventStream(
 	transport: CodexTransport;
 }> {
 	const { transformedBody, websocketState } = requestContext;
+	if (requestContext.strictToolTurn) {
+		return openCodexSseTransport(model, requestContext, requestSetup, options, undefined, transformedBody);
+	}
 	if (websocketState && shouldUseCodexWebSocket(model, websocketState, options?.preferWebsockets)) {
 		const websocketRetryBudget = CODEX_WEBSOCKET_RETRY_BUDGET;
 		let websocketRetries = 0;
@@ -2158,6 +2166,7 @@ async function openCodexSseTransport(
 					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
 					: undefined,
 				retry => notifyProviderRetry(options, model, retry),
+				requestContext.strictToolTurn,
 			),
 		);
 	};
@@ -2319,7 +2328,10 @@ class CodexStreamProcessor {
 		while (true) {
 			try {
 				let firstTokenTime = this.firstTokenTime;
+				const proof =
+					this.requestContext.strictToolTurn && new CodexToolTurnProof(this.tools?.map(tool => tool.name) ?? []);
 				for await (const rawEvent of this.runtime.eventStream) {
+					if (proof) proof.observe(rawEvent);
 					firstTokenTime = this.#handleStreamEvent(rawEvent, firstTokenTime);
 					if (this.runtime.sawTerminalEvent) break;
 				}
@@ -2335,8 +2347,9 @@ class CodexStreamProcessor {
 					throw new CodexProviderStreamError("Codex stream ended before terminal completion event", true);
 				}
 				await this.#settleSteering(true);
-				return { firstTokenTime };
+				return { firstTokenTime, authoritativeCall: proof ? proof.certifiedCall : undefined };
 			} catch (error) {
+				if (this.requestContext.strictToolTurn) throw error;
 				// The failed attempt's response no longer takes input; a retry
 				// steers its own response.
 				const steered = await this.#retireSteering();
@@ -2844,8 +2857,6 @@ class CodexStreamProcessor {
 		const status = response && "status" in response ? parseCodexResponseStatus(response.status) : undefined;
 		const endTurn = response && "end_turn" in response ? response.end_turn : undefined;
 
-		output.providerCompletion =
-			rawEvent.type === "response.completed" && status === "completed" ? "complete" : "incomplete";
 		populateResponsesUsageFromResponse(output, usage);
 		if (response && "input_transformations" in response) {
 			recordResponsesInputTransformations(output, response.input_transformations);
@@ -3476,6 +3487,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 
 		try {
 			requestContext = await buildCodexRequestContext(model, context, options);
+			requestContext.strictToolTurn = options?.[codexAuthoritativeTool] !== undefined;
 			const initialTransport = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
 			const runtime = new CodexStreamRuntime({
 				...initialTransport,
@@ -3500,6 +3512,9 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			const completion = await processingContext.process();
 			processingContext.firstTokenTime = completion.firstTokenTime;
 			const message = processingContext.finalize(completion);
+			if (completion.authoritativeCall && message.stopReason === "toolUse") {
+				options?.[codexAuthoritativeTool]?.(completion.authoritativeCall);
+			}
 			requestContext.commitLivePrefix?.();
 			stream.push({ type: "done", reason: message.stopReason as "stop" | "length" | "toolUse", message });
 			stream.end();
@@ -4394,6 +4409,7 @@ async function openCodexSseEventStream(
 	fetchOverride?: FetchImpl,
 	onResponse?: (response: Response) => Promise<void>,
 	onRetry?: (retry: FetchRetry) => void,
+	strictToolTurn?: boolean,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const headers = createCodexHeaders(
 		requestHeaders,
@@ -4447,6 +4463,7 @@ async function openCodexSseEventStream(
 		response = await fetchWithRetry(url, {
 			method: "POST",
 			headers,
+			redirect: strictToolTurn ? "error" : undefined,
 			body: JSON.stringify(withCodexRoutingFieldsFirst(body)),
 			signal,
 			onRetry,
@@ -4499,6 +4516,7 @@ async function openCodexSseEventStream(
 		response.body,
 		signal,
 		onSseEvent ? event => onSseEvent(rawSseEvent(event), undefined) : undefined,
+		strictToolTurn ? { requireFrameDelimiter: true } : undefined,
 	);
 }
 

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { consumeGoogleStream } from "@oh-my-pi/pi-ai/providers/google-shared";
-import type { FinishReason, GenerateContentResponse, Part } from "@oh-my-pi/pi-ai/providers/google-types";
+import type { GenerateContentResponse, Part } from "@oh-my-pi/pi-ai/providers/google-types";
 import type { AssistantMessage, AssistantMessageEvent, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -17,11 +17,7 @@ const vertexModel = geminiModel("google-vertex", { id: "gemini-4-neon", reasonin
  * Drives `consumeGoogleStream` over one part per chunk. `beforeChunk` runs before
  * chunk `i` is delivered, to observe the message mid-stream.
  */
-async function run(
-	chunks: Part[],
-	beforeChunk?: (i: number, output: AssistantMessage) => void,
-	finishReason: FinishReason = "STOP",
-) {
+async function run(chunks: Part[], beforeChunk?: (i: number, output: AssistantMessage) => void) {
 	const output = assistantMessage([], { api: vertexModel.api, provider: vertexModel.provider, model: vertexModel.id });
 	const stream = new AssistantMessageEventStream();
 	const deltas = new Map<number, string>();
@@ -40,7 +36,7 @@ async function run(
 			beforeChunk?.(i, output);
 			yield { candidates: [{ content: { role: "model", parts: [part] } }] };
 		}
-		yield { candidates: [{ finishReason }] };
+		yield { candidates: [{ finishReason: "STOP" }] };
 	}
 
 	try {
@@ -116,12 +112,6 @@ describe("consumeGoogleStream streamed function call arguments", () => {
 		expect(output.content).toHaveLength(1);
 		expect(ended[0]).toMatchObject({ name: "write", arguments: expected, thoughtSignature: "sig-1" });
 		expect(JSON.parse(deltas.get(0) ?? "")).toEqual(expected);
-	});
-
-	it("preserves max-token terminal metadata when tool calls remain usable", async () => {
-		const { output } = await run([{ functionCall: { name: "read", args: { path: "a" } } }], undefined, "MAX_TOKENS");
-		expect(output.stopReason).toBe("toolUse");
-		expect(output.providerCompletion).toBe("incomplete");
 	});
 
 	it("keeps back-to-back streamed calls and a complete call separate and in order", async () => {

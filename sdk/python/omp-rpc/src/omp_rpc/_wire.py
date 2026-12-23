@@ -4232,7 +4232,7 @@ class WireClient:
         raise NotImplementedError
 
     def owner_review(self, run_id: str, expires_at_ms: int, repository: str, pull_request: int, head: str, merge_base: str, method: Literal["omp-review", "ocr-delegate"]) -> OwnerReviewResult:
-        """Start a supervisor-admitted review of a pinned GitHub pull request. `expiresAtMs` is a UTC Unix-millisecond admission deadline, strictly in the future and at most five minutes away. The response is admission, not completion. Only `omp-review` is supported; `ocr-delegate` is reserved and rejected."""
+        """Start a supervisor-admitted review of a pinned GitHub pull request. `expiresAtMs` is a UTC Unix-millisecond admission deadline, strictly in the future and at most five minutes away. The response is admission, not completion. `omp-review` requires bundled SOL at high effort over native Codex SSE. `ocr-delegate` is reserved and rejected."""
         params: dict[str, object] = {}
         params["runId"] = run_id
         params["expiresAtMs"] = expires_at_ms

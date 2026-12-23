@@ -1887,8 +1887,6 @@ export interface AssistantMessage {
 	 */
 	elidedOutputTokens?: number;
 	stopReason: StopReason;
-	/** Explicit provider terminal evidence, independently of the recovery-oriented stop reason. */
-	providerCompletion?: "complete" | "incomplete";
 	stopDetails?: StopDetails | null;
 	errorMessage?: string;
 	/** Stable recovery-classification text when errorMessage includes display-only diagnostics. */
