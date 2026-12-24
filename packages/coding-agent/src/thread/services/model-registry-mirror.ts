@@ -385,8 +385,8 @@ export class RemoteModelRegistryOwner implements ModelRegistryOwner {
 		return this.#remote.call("awaitBackgroundRefresh");
 	}
 
-	refreshIfStale(provider?: string): Promise<boolean> {
-		return this.#remote.call("refreshIfStale", provider);
+	refreshIfStale(): Promise<boolean> {
+		return this.#remote.call("refreshIfStale");
 	}
 
 	awaitInitialBackgroundRefresh(signal?: AbortSignal): Promise<void> {

@@ -9,7 +9,7 @@ on:
         required: true
         type: string
       historical:
-        description: The release planner has identified an older fork tag, which may predate the receipt E2E test
+        description: Test an older fork tag with its own TypeScript merge gate
         type: boolean
         default: false
 
@@ -107,29 +107,25 @@ jobs:
 
       - name: Run the historical source's TypeScript merge gate
         if: inputs.historical
-        run: |
-          if [[ ! -f packages/coding-agent/test/rpc-owner-review-e2e.test.ts ]]; then
-            echo '::warning::This historical source has no RPC receipt E2E case; its own merge gate is the test coverage for this run.'
-          fi
-          bash scripts/spare/gate.sh ts
+        run: bash scripts/spare/gate.sh ts
 
-      - name: Run focused transport, receipt and release regressions
+      - name: Run focused transport, RPC and release regressions
         if: ${{ !inputs.historical }}
         run: |
           codex=./packages/ai/test/openai-codex-stream.test.ts
-          receipt=./packages/coding-agent/test/rpc-owner-review-e2e.test.ts
+          rpc=./packages/coding-agent/test/rpc-composer-prediction-e2e.test.ts
           release=./scripts/spare/spare.test.ts
-          [[ -f "$codex" && -f "$receipt" && -f "$release" ]] || { echo 'Missing a focused Darwin test file' >&2; exit 1; }
+          [[ -f "$codex" && -f "$rpc" && -f "$release" ]] || { echo 'Missing a focused Darwin test file' >&2; exit 1; }
           cases=(
             'openai-codex streaming waits for caller abort when SSE streams only no-progress status events'
             'openai-codex streaming waits for caller abort when a prewarmed websocket is silent before its first event'
-            'omp-review receipts over real RPC stdio'
+            'RPC composer predictions offers nothing, and bills nothing, until the host first reads the offer'
             'linux-apt publication matching intent and both verified debs allow a restart without reading the push run'
           )
           pattern=$(IFS='|'; printf '^(%s)$' "${cases[*]}")
           report=$(mktemp)
           trap 'rm -f "$report"' EXIT
-          bun scripts/hermetic-test-env.ts bun test "$codex" "$receipt" "$release" \
+          bun scripts/hermetic-test-env.ts bun test "$codex" "$rpc" "$release" \
             --test-name-pattern "$pattern" --reporter junit --reporter-outfile "$report"
           # Bun exits zero even when not all requested names match. Check what actually passed, not the source text.
           python3 - "$report" "${cases[@]}" <<'PY'

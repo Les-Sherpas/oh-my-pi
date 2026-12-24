@@ -73,7 +73,6 @@ BLOCKING agents return inline.
   - Requested model unavailable → stop and report; NEVER substitute another.
   - Every request requires an approved model; retry fallback, context promotion and prewalk are off.
 {% endif %}
-- `maxRuntimeMs`: wall-clock limit for this child; on expiry it is stopped and must hand back what it has. Set it below your own deadline. Omit for the default.
 {% if structured %}
 - `schemaMode`: default {% if strictSchemaDefault %}strict fails after retries; permissive warns{% else %}permissive warns after retries; strict fails{% endif %}.
 {% endif %}

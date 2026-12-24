@@ -53,8 +53,6 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	cacheDbPath?: string;
 	/** Optional provider id override for cache namespacing. Defaults to providerId. */
 	cacheProviderId?: string;
-	/** Reconcile a changed discovery input without using the previous input's cached rows or failure fallback. */
-	ignorePriorCache?: boolean;
 	/** Maximum cache age in milliseconds before considered stale. Default: 2h (`DEFAULT_CACHE_TTL_MS`). */
 	cacheTtlMs?: number;
 	/** When true, a successful dynamic fetch is the complete provider catalog and prunes static-only models. */
@@ -118,7 +116,7 @@ export type ModelResolutionSource = "bundled" | "cache" | "models.dev" | "provid
  * - a provider endpoint fetch succeeded in this call (an empty catalog is still
  *   authoritative for the cycle, so downstream pruning of removed models runs),
  * - a models.dev fetch succeeded for a provider without endpoint discovery,
- * - a still-fresh authoritative cache was reused in `online-if-uncached` mode or was published during a failed refresh, or
+ * - a still-fresh authoritative cache was reused in `online-if-uncached` mode, or
  * - the provider has no remote fetcher configured.
  */
 export interface ModelResolutionResult<TApi extends Api = Api> {
@@ -273,15 +271,13 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const dbPath = options.cacheDbPath;
 	const restorableHeaderFallback = options.restorableHeaderFallback;
 	const staticOverride = options.staticModels ? materializeStaticModels<TApi>(options.staticModels) : undefined;
-	const cache = options.ignorePriorCache
-		? null
-		: readCacheForHeaderRestore<TApi>(
-				cacheProviderId,
-				ttlMs,
-				now,
-				dbPath,
-				strategy === "offline" ? offlineSnapshots : undefined,
-			);
+	const cache = readCacheForHeaderRestore<TApi>(
+		cacheProviderId,
+		ttlMs,
+		now,
+		dbPath,
+		strategy === "offline" ? offlineSnapshots : undefined,
+	);
 	// A matching cache needs bundled rows only to restore omitted headers. Use
 	// the generator's digest for the comparison; decode on the merge path instead.
 	const bundledHash =
@@ -455,45 +451,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
 	if (shouldFetchFromNetwork) {
 		throwIfAborted(signal);
-		const latestCache =
-			!options.ignorePriorCache && (!anyRemoteFetchSucceeded || (hasDynamicFetcher && !dynamicFetchSucceeded))
-				? readCacheForHeaderRestore<TApi>(cacheProviderId, ttlMs, now, dbPath)
-				: null;
-		const fallbackCache = latestCache ?? cache;
-		const newAuthority =
-			latestCache?.fresh &&
-			latestCache.authoritative &&
-			(!cache?.authoritative ||
-				latestCache.updatedAt !== cache.updatedAt ||
-				latestCache.payloadIdentity !== cache.payloadIdentity);
-		if (newAuthority) {
-			// A peer completed this namespace while our remote refresh failed.
-			// Even when this resolver cannot use its row, do not overwrite it.
-			if (latestCache.staticFingerprint === staticFingerprint) {
-				const restored = restoreCachedModelHeaders(
-					latestCache.models,
-					staticModels,
-					latestCache.headerOmittedModelIds,
-					latestCache.unrestorableHeaderModelIds,
-					latestCache.legacyHeaderRestoreMarkers,
-					restorableHeaderFallback,
-					options.restoreCachedHeaders,
-				);
-				if (restored.unresolvedModelIds.size === 0) {
-					const source = restored.models.length > 0 ? "cache" : "bundled";
-					return {
-						models: collapseBuiltVariants(restored.models),
-						stale: false,
-						source,
-						...(source === "cache" ? { updatedAt: latestCache.updatedAt } : {}),
-						...(dynamicFetch?.error !== undefined ? { fetchError: dynamicFetch.error } : {}),
-					};
-				}
-			}
-		} else if (
-			anyRemoteFetchSucceeded &&
-			(dynamicFetchSucceeded || !hasDynamicFetcher || !fallbackCache?.payloadAuthoritative)
-		) {
+		if (anyRemoteFetchSucceeded) {
 			await writeModelCacheAsync(
 				cacheProviderId,
 				remoteUpdatedAt!,
@@ -505,62 +463,71 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				restorableHeaderFallback,
 				signal,
 			);
-		} else if (!options.ignorePriorCache) {
-			// Record backoff without replacing a provider roster with models.dev
-			// alone. A first failure with no cache or models remains a miss
-			// (#10964); unresolved header rows still need an immediate refetch
-			// (#18227).
-			const fallbackRestoredCache =
-				latestCache && latestCache !== cache
-					? restoreCachedModelHeaders(
-							latestCache.models,
-							staticModels,
-							latestCache.headerOmittedModelIds,
-							latestCache.unrestorableHeaderModelIds,
-							latestCache.legacyHeaderRestoreMarkers,
-							restorableHeaderFallback,
-							options.restoreCachedHeaders,
-						)
-					: restoredCache;
-			if (fallbackRestoredCache.unresolvedModelIds.size === 0) {
-				let fallbackSnapshotModels = fallbackRestoredCache.models;
-				let fallbackFingerprint = fallbackCache?.staticFingerprint ?? staticFingerprint;
-				const matchesStatic = fallbackFingerprint === staticFingerprint;
-				if (!modelsDevFetchSucceeded || !matchesStatic) {
-					const authoritativeRoster = dynamicModelsAuthoritative && fallbackCache?.payloadAuthoritative;
-					const preparedFallbackModels = prepareCacheModelsForStaticMismatch(
-						fallbackSnapshotModels,
+		} else {
+			// Remote fetch failed. Re-persist any prior catalog as a
+			// non-authoritative snapshot so stale state stays visible while the
+			// retry backoff applies. When there is no prior cache and nothing to
+			// preserve (a discovery-only provider on its first failed fetch), leave
+			// the row absent rather than writing an empty snapshot: an empty
+			// non-authoritative row reads back as a fresh catalog and suppresses
+			// refetch for NON_AUTHORITATIVE_RETRY_MS, hiding every discovery-only
+			// model until it ages out. Writing nothing lets the next launch retry
+			// immediately (#10964). Likewise keep a prior row whose header-bearing
+			// models cannot be restored offline: rewriting it would drop them and
+			// mark the remainder fresh, while the untouched row keeps forcing a
+			// refetch that recovers them (#18227).
+			const latestCache = readCacheForHeaderRestore<TApi>(cacheProviderId, ttlMs, now, dbPath);
+			const latestRestoredCache = latestCache
+				? restoreCachedModelHeaders(
+						latestCache.models,
 						staticModels,
-						matchesStatic,
-						cacheDropIds,
-					);
-					const mergedFallbackModels = await mergeCachedModels(
-						staticModels,
-						!authoritativeRoster && !matchesStatic && modelsDevAdditiveStaticModelIds
-							? preparedFallbackModels.filter(model => !modelsDevAdditiveStaticModelIds.has(model.id))
-							: preparedFallbackModels,
-						{ authority: mergeAuthority, matchesStatic },
-					);
-					fallbackSnapshotModels = collapseBuiltVariants(
-						authoritativeRoster && fallbackSnapshotModels.length > 0
-							? retainModelIds(mergedFallbackModels, fallbackSnapshotModels)
-							: mergedFallbackModels,
-					);
-					fallbackFingerprint = staticFingerprint;
-				}
-				if (fallbackSnapshotModels.length > 0 || fallbackCache !== null) {
-					await writeModelCacheAsync(
-						cacheProviderId,
-						now(),
-						fallbackSnapshotModels,
-						false,
-						fallbackFingerprint,
-						dbPath,
-						staticModels,
+						latestCache.headerOmittedModelIds,
+						latestCache.unrestorableHeaderModelIds,
+						latestCache.legacyHeaderRestoreMarkers,
 						restorableHeaderFallback,
-						signal,
-					);
-				}
+						options.restoreCachedHeaders,
+					)
+				: restoredCache;
+			const latestUsableCacheModels = latestRestoredCache.models.filter(
+				model => !latestRestoredCache.unresolvedModelIds.has(model.id),
+			);
+			const preparedLatestCacheModels = prepareCacheModelsForStaticMismatch(
+				latestUsableCacheModels,
+				staticModels,
+				cacheFingerprintMatches,
+				options.dropCachedModelIdsOnStaticMismatch,
+			);
+			const latestCacheModels = cacheAdditiveStaticModelIds
+				? preparedLatestCacheModels.filter(model => !cacheAdditiveStaticModelIds.has(model.id))
+				: preparedLatestCacheModels;
+			const mergedFallbackModels = await mergeDynamicModels(
+				await mergeCachedModels(staticModels, latestCacheModels, {
+					authority: mergeAuthority,
+					matchesStatic: cacheFingerprintMatches,
+				}),
+				modelsDevModels,
+				mergeAuthority,
+			);
+			const fallbackSnapshotModels = collapseBuiltVariants(
+				isAuthoritativeDynamicCache && latestUsableCacheModels.length > 0
+					? retainModelIds(mergedFallbackModels, latestUsableCacheModels)
+					: mergedFallbackModels,
+			);
+			if (
+				latestRestoredCache.unresolvedModelIds.size === 0 &&
+				(fallbackSnapshotModels.length > 0 || latestCache !== null || cache !== null)
+			) {
+				await writeModelCacheAsync(
+					cacheProviderId,
+					now(),
+					fallbackSnapshotModels,
+					false,
+					staticFingerprint,
+					dbPath,
+					staticModels,
+					restorableHeaderFallback,
+					signal,
+				);
 			}
 		}
 		// A write the signal cancelled stored nothing; the caller has already given up.

@@ -39,8 +39,8 @@ import {
  * Contracts under test — the soft request budget must degrade gracefully
  * instead of killing scouts into an unreachable state:
  *
- * 1. Reaching the budget stops the free-running turn and drives ONE forced
- *    final `yield`, so the run finishes as a normal completion.
+ * 1. Crossing 1.5x the budget stops the free-running turn and drives ONE
+ *    forced final `yield`, so the run finishes as a normal completion.
  * 2. If the agent still refuses to yield (grace exhausted → hard abort), a
  *    kept-alive agent stays adopted (`idle`), so `irc` can message/resume it
  *    with the same RPC lifecycle/progress frames as the original run.
@@ -218,8 +218,8 @@ describe("runSubprocess soft request budget", () => {
 		let abortsAtReminder: number | undefined;
 		const fake = scoutSession((handle, index) => {
 			if (index === 1) {
-				// Free-running exploration: budget 2 → notice at 1, stop at 2.
-				for (let i = 1; i <= 2; i++) handle.say(assistantText(`exploring ${i}`, i === 2 ? "aborted" : "stop"));
+				// Free-running exploration: budget 2 → stop threshold 3.
+				for (let i = 1; i <= 3; i++) handle.say(assistantText(`exploring ${i}`, i === 3 ? "aborted" : "stop"));
 				return;
 			}
 			// The forced wrap-up reminder: answer it with a terminal yield.
@@ -235,9 +235,8 @@ describe("runSubprocess soft request budget", () => {
 		expect(abortsAtReminder).toBe(1);
 		expect(fake.prompts).toHaveLength(2);
 		expect(fake.prompts[1]?.options).toMatchObject({ synthetic: true, toolChoice: { type: "tool", name: "yield" } });
-		expect(fake.prompts[1]?.text).toContain("Request budget reached");
 		expect(fake.sentUserMessages).toContainEqual({
-			content: buildBudgetNotice(1, 2),
+			content: buildBudgetNotice(2, 2),
 			options: { deliverAs: "steer", attribution: "agent" },
 		});
 		expect(spawned?.sessionManager?.getHeader()?.parentSession).toBe(parentSessionFile);
@@ -493,7 +492,7 @@ describe("runSubprocess soft request budget", () => {
 		expect((await new IrcBus().send({ from: "Main", to: id, body: "resume" })).outcome).toBe("woken");
 	});
 
-	it("attachIrcWakeTurnMonitor steers before the budget and aborts the wake turn at the budget", async () => {
+	it("attachIrcWakeTurnMonitor steers at budget and aborts wake turn at 1.5x budget", async () => {
 		const id = "WakeBudgetScout";
 		const eventBus = new EventBus();
 		const lifecycleFrames: Array<{ status?: string }> = [];
@@ -518,22 +517,26 @@ describe("runSubprocess soft request budget", () => {
 		const finishTurn = fake.wakeObserver()?.([ircRecord("PeerAgent", "wake up and work", "msg-1")]);
 		if (!finishTurn) throw new Error("wake turn was not observed");
 
-		// Notice threshold (80% of 2 → 1) reached: steer with the budget notice.
 		fake.say(assistantText("first request"));
+		expect(fake.sentUserMessages).toHaveLength(0);
+		expect(fake.aborts).toBe(0);
+
+		// Budget reached: steer with the budget notice.
+		fake.say(assistantText("second request"));
 		await Promise.resolve();
 		expect(fake.sentUserMessages).toContainEqual({
-			content: buildBudgetNotice(1, 2),
+			content: buildBudgetNotice(2, 2),
 			options: { deliverAs: "steer", attribution: "agent" },
 		});
 		expect(fake.aborts).toBe(0);
 
-		// Budget reached: abort the turn.
-		fake.say(assistantText("second request"));
+		// Stop threshold (2 * 1.5 = 3) reached: abort the turn.
+		fake.say(assistantText("third request"));
 		expect(fake.aborts).toBe(1);
 
 		const relay = IrcBus.global().wait("PeerAgent", { from: id }, 1000);
 		await finishTurn(undefined);
-		expect((await relay)?.body).toMatch(/Soft request budget exceeded \(2 requests; budget 2\)/);
+		expect((await relay)?.body).toMatch(/Soft request budget exceeded \(3 requests; budget 2\)/);
 		expect(lifecycleFrames.at(-1)?.status).toBe("aborted");
 	});
 });

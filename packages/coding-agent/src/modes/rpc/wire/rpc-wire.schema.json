@@ -32,28 +32,6 @@
 				"clientOmit": []
 			},
 			{
-				"name": "owner_review",
-				"doc": "Start a supervisor-admitted review of a pinned GitHub pull request. `expiresAtMs` is a UTC Unix-millisecond admission deadline, strictly in the future and at most five minutes away. The response is admission, not completion. `omp-review` requires bundled SOL at high effort over native Codex SSE. `ocr-delegate` is reserved and rejected.",
-				"params": "OwnerReviewParams",
-				"result": "OwnerReviewResult",
-				"nullable": false,
-				"unwrap": null,
-				"timeoutMs": null,
-				"completion": null,
-				"clientOmit": []
-			},
-			{
-				"name": "take_owner_review_receipt",
-				"doc": "Read a completed review from this child's native memory. Repeated reads return the same receipt while current; unknown, failed and superseded runs return null.",
-				"params": "TakeOwnerReviewReceiptParams",
-				"result": "TakeOwnerReviewReceiptResult",
-				"nullable": false,
-				"unwrap": null,
-				"timeoutMs": null,
-				"completion": null,
-				"clientOmit": []
-			},
-			{
 				"name": "steer",
 				"doc": "Queue a steering message.",
 				"params": "SteerParams",
@@ -253,7 +231,7 @@
 			},
 			{
 				"name": "get_entries",
-				"doc": "Read the append-history; with `since`, only entries strictly after that durable entry id. `limit` or `before` pages it newest-first.",
+				"doc": "Read the append-history; with `since`, only entries strictly after that durable entry id.",
 				"params": "GetEntriesParams",
 				"result": "SessionEntries",
 				"nullable": false,
@@ -4086,18 +4064,6 @@
 							"type": "null"
 						}
 					]
-				},
-				"hasMore": {
-					"type": "boolean",
-					"description": "Older entries of the selected window remain, so another `before` page follows."
-				},
-				"totalEntries": {
-					"type": "integer",
-					"description": "Entries the `since` window holds, whatever `before` trimmed."
-				},
-				"entryExceedsBudget": {
-					"type": "boolean",
-					"description": "The newest entry alone exceeds the page byte budget; it is returned alone in its page."
 				}
 			},
 			"required": [
@@ -5425,10 +5391,6 @@
 				"supportsComposerPredictions": {
 					"type": "boolean",
 					"description": "`get_composer_prediction` and `composer_prediction` frames exist; require exactly true before offering next-prompt predictions."
-				},
-				"ownerReviewReceiptVersion": {
-					"type": "integer",
-					"description": "Owner-review receipt protocol supported by this host."
 				}
 			},
 			"required": [
@@ -5979,107 +5941,6 @@
 				"text"
 			],
 			"description": "Output of a builtin slash command."
-		},
-		"OwnerReviewReceiptEvent": {
-			"type": "object",
-			"properties": {
-				"type": {
-					"const": "owner_review_receipt"
-				},
-				"version": {
-					"type": "integer",
-					"description": "Receipt format version. This implementation emits 1."
-				},
-				"runId": {
-					"type": "string"
-				},
-				"sessionId": {
-					"type": "string"
-				},
-				"repository": {
-					"type": "string"
-				},
-				"pullRequest": {
-					"type": "integer"
-				},
-				"head": {
-					"type": "string"
-				},
-				"mergeBase": {
-					"type": "string"
-				},
-				"method": {
-					"enum": [
-						"omp-review",
-						"ocr-delegate"
-					],
-					"type": "string"
-				},
-				"startedAt": {
-					"type": "string"
-				},
-				"completedAt": {
-					"type": "string"
-				},
-				"verdict": {
-					"enum": [
-						"clean",
-						"findings"
-					],
-					"type": "string"
-				},
-				"openFindings": {
-					"type": "integer"
-				},
-				"summary": {
-					"type": "string"
-				}
-			},
-			"required": [
-				"type",
-				"version",
-				"runId",
-				"sessionId",
-				"repository",
-				"pullRequest",
-				"head",
-				"mergeBase",
-				"method",
-				"startedAt",
-				"completedAt",
-				"verdict",
-				"openFindings",
-				"summary"
-			],
-			"description": "Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone. On blocking clients, schedule the lookup outside the receive callback so the reader can deliver its reply."
-		},
-		"OwnerReviewFailedEvent": {
-			"type": "object",
-			"properties": {
-				"type": {
-					"const": "owner_review_failed"
-				},
-				"version": {
-					"type": "integer"
-				},
-				"runId": {
-					"type": "string"
-				},
-				"status": {
-					"enum": [
-						"failed",
-						"cancelled"
-					],
-					"type": "string"
-				}
-			},
-			"required": [
-				"type",
-				"version",
-				"runId",
-				"status"
-			],
-			"description": "Terminal notice for an admitted run that cannot yield a receipt. Not approval evidence."
 		},
 		"LoopUpdatedEvent": {
 			"type": "object",
@@ -7382,12 +7243,6 @@
 					"$ref": "#/$defs/CommandOutputEvent"
 				},
 				{
-					"$ref": "#/$defs/OwnerReviewReceiptEvent"
-				},
-				{
-					"$ref": "#/$defs/OwnerReviewFailedEvent"
-				},
-				{
 					"$ref": "#/$defs/SessionInfoUpdateEvent"
 				},
 				{
@@ -7460,85 +7315,6 @@
 			},
 			"required": [
 				"message"
-			]
-		},
-		"OwnerReviewParams": {
-			"type": "object",
-			"properties": {
-				"runId": {
-					"type": "string"
-				},
-				"expiresAtMs": {
-					"type": "integer"
-				},
-				"repository": {
-					"type": "string"
-				},
-				"pullRequest": {
-					"type": "integer"
-				},
-				"head": {
-					"type": "string"
-				},
-				"mergeBase": {
-					"type": "string"
-				},
-				"method": {
-					"enum": [
-						"omp-review",
-						"ocr-delegate"
-					],
-					"type": "string"
-				}
-			},
-			"required": [
-				"runId",
-				"expiresAtMs",
-				"repository",
-				"pullRequest",
-				"head",
-				"mergeBase",
-				"method"
-			]
-		},
-		"OwnerReviewResult": {
-			"type": "object",
-			"properties": {
-				"runId": {
-					"type": "string"
-				}
-			},
-			"required": [
-				"runId"
-			]
-		},
-		"TakeOwnerReviewReceiptParams": {
-			"type": "object",
-			"properties": {
-				"runId": {
-					"type": "string"
-				}
-			},
-			"required": [
-				"runId"
-			]
-		},
-		"TakeOwnerReviewReceiptResult": {
-			"type": "object",
-			"properties": {
-				"receipt": {
-					"anyOf": [
-						{
-							"$ref": "#/$defs/OwnerReviewReceiptEvent"
-						},
-						{
-							"type": "null"
-						}
-					]
-				}
-			},
-			"required": [
-				"receipt"
 			]
 		},
 		"SteerParams": {
@@ -7762,12 +7538,6 @@
 			"properties": {
 				"since": {
 					"type": "string"
-				},
-				"before": {
-					"type": "string"
-				},
-				"limit": {
-					"type": "integer"
 				}
 			}
 		},

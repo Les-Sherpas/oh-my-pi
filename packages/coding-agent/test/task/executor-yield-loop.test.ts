@@ -244,7 +244,7 @@ describe("runSubprocess incremental yield loops", () => {
 
 	it("keeps a run of incremental-yield-only turns inside the soft budget", async () => {
 		const id = "YieldLoopScout";
-		// Budget 2 → stop at 2 requests, hard abort at 2 + WRAP_UP_GRACE_REQUESTS.
+		// Budget 2 → stop at 3 requests, hard abort at 3 + BUDGET_STOP_GRACE_REQUESTS.
 		const handle = runningSession(id, turn => {
 			const { promptIndex } = turn;
 			if (promptIndex !== 1) return;

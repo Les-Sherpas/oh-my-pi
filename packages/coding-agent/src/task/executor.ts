@@ -164,13 +164,7 @@ import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
 import type { PromptCacheFanoutMember } from "./prompt-cache-fanout";
-import {
-	MAX_YIELD_TOOL_ERRORS,
-	remindUntilYield,
-	supersedesYield,
-	toolResultText,
-	type WrapUpCause,
-} from "./yield-driver";
+import { MAX_YIELD_TOOL_ERRORS, remindUntilYield, supersedesYield, toolResultText } from "./yield-driver";
 import {
 	type AgentDefinition,
 	MAX_OUTPUT_BYTES,
@@ -239,14 +233,12 @@ export type { YieldItem } from "./task-details";
 const TASK_ABORT_CLEANUP_GRACE_MS = 10_000;
 
 /**
- * Soft per-agent request budgets (assistant requests per run). At
- * {@link budgetNoticeThreshold} a wrap-up steering notice is injected
- * (`task.softRequestBudgetNotice`, on by default). At the budget itself the
- * free-running turn is stopped and the agent is driven to one forced final
- * `yield` so partial findings come back as a real report; only if it still
- * refuses to yield within {@link WRAP_UP_GRACE_REQUESTS} more requests is the
- * run hard-aborted. The notice alone did not stop children: they acknowledged
- * it and kept working for another half of the budget.
+ * Soft per-agent request budgets (assistant requests per run). Crossing the
+ * budget injects a wrap-up steering notice (`task.softRequestBudgetNotice`,
+ * on by default). At 1.5x the budget the free-running turn is stopped and the
+ * agent is driven to one forced final `yield` so partial findings come back
+ * as a real report; only if it still refuses to yield within
+ * {@link BUDGET_STOP_GRACE_REQUESTS} more requests is the run hard-aborted.
  * Entries are ceilings, not fixed values: the `default` key applies to agents
  * without an explicit entry, and the `task.softRequestBudget` setting can only
  * lower an agent's budget, never raise it above its bundled entry (0 disables
@@ -293,26 +285,12 @@ export function softRequestBudgetFor(
 	};
 }
 
-/** Extra requests allowed after a wrap-up stop for the forced yield to land before the run is hard-aborted. */
-export const WRAP_UP_GRACE_REQUESTS = 5;
+/** Extra requests allowed after a budget stop for the forced yield to land before the run is hard-aborted. */
+export const BUDGET_STOP_GRACE_REQUESTS = 5;
 
-/**
- * Wall-clock grace after a runtime wrap-up stop for the forced report to land before the run is
- * hard-aborted; never longer than the cap itself. One high-thinking request took up to ~3 min.
- */
-export const RUNTIME_WRAP_UP_GRACE_MS = 180_000;
-
-/** Fraction of the soft request budget at which the wrap-up notice is sent, ahead of the stop at the budget. */
-const BUDGET_NOTICE_FRACTION = 0.8;
-
-/** Request count at which a run with soft budget `budget` gets its wrap-up notice. */
-export function budgetNoticeThreshold(budget: number): number {
-	return Math.max(1, Math.floor(budget * BUDGET_NOTICE_FRACTION));
-}
-
-/** Steering notice injected when a subagent reaches {@link budgetNoticeThreshold}. */
+/** Steering notice injected when a subagent crosses its soft request budget. */
 export function buildBudgetNotice(requests: number, budget: number): string {
-	return `[budget notice] You have used ${requests} requests in this run (soft budget: ${budget}). Wrap up now: finish the current step and deliver your final report. At ${budget} requests the run is force-stopped and you will be asked to report whatever you have.`;
+	return `[budget notice] You have used ${requests} requests in this run (soft budget: ${budget}). Wrap up now: finish the current step and deliver your final report. At ${Math.ceil(budget * 1.5)} requests the run is force-stopped and you will be asked to report whatever you have.`;
 }
 
 /** Flatten whitespace and clip salvage text for the cancelled-child summary line. */
@@ -1666,13 +1644,10 @@ interface SubagentRunMonitor {
 	/** Epoch ms when the run's terminal `yield` was recorded; undefined while none is latched. */
 	yieldAcceptedAt(): number | undefined;
 	runtimeLimitExceeded(): boolean;
-	/**
-	 * Set once a wrap-up stop fired (the request budget was reached or the wall-clock cap expired):
-	 * the free-running turn was aborted and the run is being driven to a forced final report.
-	 */
-	wrapUpCause(): WrapUpCause | undefined;
-	/** Resolves when the wrap-up stop's session abort has settled (immediately when no stop fired). */
-	waitForWrapUpStop(): Promise<void>;
+	/** True once the soft-budget stop fired: the free-running turn was aborted and the run is being driven to a forced final yield. */
+	budgetStopRequested(): boolean;
+	/** Resolves when the budget-stop session abort has settled (immediately when no stop fired). */
+	waitForBudgetStop(): Promise<void>;
 	/**
 	 * True when a recorded yield was invalidated by a later async-result
 	 * injection and no fresh yield has landed since: the yield payload
@@ -1852,11 +1827,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let hasUsage = false;
 	let budgetSteerSent = false;
 	let budgetLimitExceeded = false;
-	let wrapUpCause: WrapUpCause | undefined;
-	/** `progress.requests` when the wrap-up stop fired; the grace window counts from here. */
-	let wrapUpStopRequests = 0;
-	let wrapUpStopAbortPromise: Promise<void> | undefined;
-	let runtimeGraceTimeoutId: NodeJS.Timeout | undefined;
+	let budgetStopRequested = false;
+	let budgetStopAbortPromise: Promise<void> | undefined;
 	let terminalError: string | undefined;
 	let consecutiveYieldToolErrors = 0;
 	let lastAssistantSalvageText: string | undefined;
@@ -1950,20 +1922,18 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		void abortActiveSession();
 	};
 
-	// Wrap-up stop (request budget reached, wall-clock cap expired): cancel the
-	// free-running turn WITHOUT aborting the monitor, so driveSessionToResult
-	// can still drive one forced final report. Deliberately not routed through
-	// abortActiveSession(): that memoizes its promise, and a later hard abort
-	// (grace exhausted) must be able to abort the session again.
-	const requestWrapUpStop = (cause: WrapUpCause) => {
-		if (wrapUpCause || abortSent || resolved) return;
-		wrapUpCause = cause;
-		wrapUpStopRequests = progress.requests;
+	// Soft-budget stop: cancel the free-running turn WITHOUT aborting the
+	// monitor, so driveSessionToResult can still drive one forced final report.
+	// Deliberately not routed through abortActiveSession(): that memoizes its
+	// promise, and a later hard abort (grace exhausted) must be able to abort
+	// the session again.
+	const requestBudgetStop = () => {
+		if (budgetStopRequested || abortSent || resolved) return;
+		budgetStopRequested = true;
 		const session = activeSession;
-		wrapUpStopAbortPromise = session
+		budgetStopAbortPromise = session
 			? session.abort().catch(error => {
-					logger.debug("Subagent wrap-up stop abort failed", {
-						cause,
+					logger.debug("Subagent budget-stop abort failed", {
 						error: error instanceof Error ? error.message : String(error),
 					});
 				})
@@ -2013,48 +1983,21 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		);
 	}
 
-	// Wall-clock cap (`task.maxRuntimeMs`, or the spawn's own `maxRuntimeMs`).
-	// Disabled by default. When it expires the run is wrapped up like a budget
-	// stop: the turn is aborted and the agent is driven to one forced final
-	// report, so the parent gets the findings instead of a bare failure. Only
-	// a run with no session yet (nothing to report), or one whose report does
-	// not land within the grace window, is hard-aborted. The hard abort is also
-	// the defense against a provider stream hang that escapes the inference
-	// watchdog (see openai-completions `isOpenAICompletionsProgressChunk`).
+	// Wall-clock hard limit. Defense-in-depth for the case where a provider stream
+	// hang escapes the inference-layer watchdog (see openai-completions
+	// `isOpenAICompletionsProgressChunk`). Disabled by default; set
+	// `task.maxRuntimeMs > 0` to cap each subagent's lifetime.
 	let runtimeTimeoutId: NodeJS.Timeout | undefined;
 	if (maxRuntimeMs > 0) {
 		runtimeTimeoutId = setTimeout(() => {
-			runtimeTimeoutId = undefined;
-			if (resolved || abortSent) return;
-			if (!activeSession) {
-				logger.warn("Subagent runtime limit exceeded before its session started; aborting", {
+			if (!resolved) {
+				logger.warn("Subagent runtime limit exceeded; aborting", {
 					id,
 					agent: agent.name,
 					maxRuntimeMs,
 				});
 				requestAbort("timeout");
-				return;
 			}
-			logger.warn("Subagent runtime limit reached; driving a final report", {
-				id,
-				agent: agent.name,
-				maxRuntimeMs,
-			});
-			// A budget wrap-up already underway keeps its forced report; the cap only bounds it in time.
-			requestWrapUpStop("runtime");
-			runtimeGraceTimeoutId = setTimeout(
-				() => {
-					runtimeGraceTimeoutId = undefined;
-					if (resolved || abortSent) return;
-					logger.warn("Subagent did not report within the runtime grace; aborting", {
-						id,
-						agent: agent.name,
-						maxRuntimeMs,
-					});
-					requestAbort("timeout");
-				},
-				Math.min(RUNTIME_WRAP_UP_GRACE_MS, maxRuntimeMs),
-			);
 		}, maxRuntimeMs);
 	}
 
@@ -2071,14 +2014,13 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		return "Cancelled by caller";
 	};
 	const resolveAbortReasonText = (): string => {
-		if (runtimeLimitExceeded || wrapUpCause === "runtime") {
-			const notReported = wrapUpCause === undefined ? "" : " — agent did not report when force-stopped";
-			return `Subagent runtime limit exceeded (maxRuntimeMs=${maxRuntimeMs})${notReported}`;
+		if (runtimeLimitExceeded) {
+			return `Subagent runtime limit exceeded (task.maxRuntimeMs=${maxRuntimeMs})`;
 		}
 		if (budgetLimitExceeded) {
 			return `Soft request budget exceeded (${progress.requests} requests; budget ${softRequestBudget}) — agent did not yield when force-stopped`;
 		}
-		if (wrapUpCause === "budget") {
+		if (budgetStopRequested) {
 			return `Soft request budget exceeded (${progress.requests} requests; budget ${softRequestBudget})`;
 		}
 		// No abort was requested: the turn ended aborted on its own (e.g. a provider
@@ -2381,29 +2323,27 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let assistantStreaming = false;
 
 	/**
-	 * Soft request budget: steer at {@link budgetNoticeThreshold}, stop the
-	 * free-running turn at the budget, and hard-abort
-	 * {@link WRAP_UP_GRACE_REQUESTS} requests after any wrap-up stop (budget
-	 * or runtime) if the forced final report never lands.
+	 * Soft request budget: steer at the budget, stop the free-running turn at
+	 * 1.5x, and hard-abort {@link BUDGET_STOP_GRACE_REQUESTS} requests later if
+	 * the forced final yield never lands.
 	 */
 	const evaluateSoftRequestBudget = () => {
-		if (abortSent) return;
-		if (wrapUpCause) {
-			// Grace window after the stop: the forced report needs a request or
-			// two; a child that keeps burning requests instead of reporting is
+		if (softRequestBudget <= 0 || abortSent) return;
+		const stopThreshold = softRequestBudget * 1.5;
+		if (budgetStopRequested) {
+			// Grace window after the stop: the forced yield needs a request or
+			// two; a child that keeps burning requests instead of yielding is
 			// hard-aborted.
-			if (progress.requests >= wrapUpStopRequests + WRAP_UP_GRACE_REQUESTS) {
-				requestAbort(wrapUpCause === "runtime" ? "timeout" : "budget");
+			if (progress.requests >= stopThreshold + BUDGET_STOP_GRACE_REQUESTS) {
+				requestAbort("budget");
 			}
 			return;
 		}
-		if (softRequestBudget <= 0) return;
-		if (progress.requests >= softRequestBudget) {
-			requestWrapUpStop("budget");
+		if (progress.requests >= stopThreshold) {
+			requestBudgetStop();
 			return;
 		}
-		if (!softRequestBudgetNotice || budgetSteerSent || progress.requests < budgetNoticeThreshold(softRequestBudget))
-			return;
+		if (!softRequestBudgetNotice || budgetSteerSent || progress.requests < softRequestBudget) return;
 		budgetSteerSent = true;
 		const steerSession = activeSession;
 		if (!steerSession) return;
@@ -2429,7 +2369,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			case "message_start":
 				if (event.message?.role === "assistant") {
 					assistantStreaming = true;
-					progress.lastRequestAtMs = now;
 					setStreaming(undefined);
 					resetRecentOutput();
 				}
@@ -2727,7 +2666,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					sawAssistantMessage = true;
 					loopAnswered = true;
 					progress.requests += 1;
-					progress.lastRequestAtMs = now;
 					const eventContent = isRecord(event) && "content" in event ? event.content : undefined;
 					const messageContent = getMessageContent(event.message) || eventContent;
 					if (messageContent && Array.isArray(messageContent)) {
@@ -3002,9 +2940,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			abortReason === "shutdown" ||
 			runtimeLimitExceeded ||
 			budgetLimitExceeded ||
-			wrapUpCause !== undefined,
-		wrapUpCause: () => wrapUpCause,
-		waitForWrapUpStop: () => wrapUpStopAbortPromise ?? Promise.resolve(),
+			budgetStopRequested,
+		budgetStopRequested: () => budgetStopRequested,
+		waitForBudgetStop: () => budgetStopAbortPromise ?? Promise.resolve(),
 		yieldInvalidatedByAsync: () => yieldInvalidatedByAsync,
 		yieldTurnStopRequested: () => yieldTurnStopRequested,
 		waitForYieldTurnStop: async () => {
@@ -3034,10 +2972,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			yieldInvalidatedByAsync = false;
 			awaitingToolReply = false;
 		},
-		// A wrap-up stop that never escalated still identifies as a budget or
-		// timeout abort so the lifecycle can park the agent as resumable instead
-		// of killing it.
-		abortKind: () => abortReason ?? (wrapUpCause === "runtime" ? "timeout" : wrapUpCause),
+		// A soft stop that never escalated still identifies as a budget abort so
+		// the lifecycle can park the agent as resumable instead of killing it.
+		abortKind: () => abortReason ?? (budgetStopRequested ? "budget" : undefined),
 		isAbortedRun: () =>
 			abortReason === "signal" ||
 			abortReason === "shutdown" ||
@@ -3092,10 +3029,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			if (runtimeTimeoutId !== undefined) {
 				clearTimeout(runtimeTimeoutId);
 				runtimeTimeoutId = undefined;
-			}
-			if (runtimeGraceTimeoutId !== undefined) {
-				clearTimeout(runtimeGraceTimeoutId);
-				runtimeGraceTimeoutId = undefined;
 			}
 			if (progressTimeoutId) {
 				clearTimeout(progressTimeoutId);
@@ -3300,7 +3233,7 @@ async function driveSessionToResult(
 			await send();
 			await awaitAbortable(session.waitForIdle());
 		} catch (err) {
-			const recoverableStop = monitor.wrapUpCause() !== undefined || monitor.yieldTurnStopRequested();
+			const recoverableStop = monitor.budgetStopRequested() || monitor.yieldTurnStopRequested();
 			if (!recoverableStop || abortSignal.aborted || endsRun(err)) throw err;
 		}
 	};
@@ -3335,7 +3268,7 @@ async function driveSessionToResult(
 				structured,
 				yielded: () => monitor.yieldCalled(),
 				stopped: () => abortSignal.aborted,
-				wrapUpStop: { cause: () => monitor.wrapUpCause(), wait: () => monitor.waitForWrapUpStop() },
+				budgetStop: { requested: () => monitor.budgetStopRequested(), wait: () => monitor.waitForBudgetStop() },
 				send: async (reminder, promptOptions, final) => {
 					try {
 						// Armed for this prompt's turn only — the quiescence barrier's
@@ -3411,7 +3344,7 @@ async function driveSessionToResult(
 					await runYieldLadder();
 					if (
 						!monitor.yieldCalled() &&
-						(monitor.wrapUpCause() !== undefined || session.getLastAssistantMessage()?.stopReason === "error")
+						(monitor.budgetStopRequested() || session.getLastAssistantMessage()?.stopReason === "error")
 					)
 						break;
 				}
@@ -3496,12 +3429,7 @@ async function driveSessionToResult(
 			const delivered = structured
 				? monitor.yieldCalled()
 				: session.getLastAssistantMessage()?.stopReason === "stop";
-			if (
-				!delivered ||
-				monitor.hasUnansweredToolResult() ||
-				abortSignal.aborted ||
-				monitor.wrapUpCause() !== undefined
-			) {
+			if (!delivered || monitor.hasUnansweredToolResult() || abortSignal.aborted || monitor.budgetStopRequested()) {
 				break;
 			}
 			if (stepReports) {
@@ -3553,7 +3481,7 @@ async function driveSessionToResult(
 		const delivered = structured
 			? monitor.yieldCalled()
 			: lastAssistant?.stopReason === "stop" && !monitor.hasUnansweredToolResult();
-		if (!delivered && monitor.wrapUpCause() !== undefined && !aborted) {
+		if (!delivered && monitor.budgetStopRequested() && !aborted) {
 			aborted = true;
 			abortReasonText ??= monitor.resolveAbortReasonText();
 			exitCode = 1;

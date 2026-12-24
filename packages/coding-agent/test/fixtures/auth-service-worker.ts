@@ -29,7 +29,6 @@ export interface AuthProbe {
 		hasModel: boolean;
 		apiKey: string | undefined;
 	}>;
-	refreshRoster(registry: ModelRegistry, provider: string, modelId: string): Promise<boolean>;
 	observeWrapUp(lane: string): Promise<{ remoteLane: boolean; stage: string | undefined }>;
 }
 
@@ -96,10 +95,6 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 				hasModel: registry.find("unit-mirror", "mirror-model") !== undefined,
 				apiKey: await registry.getApiKeyForProvider("unit-mirror"),
 			};
-		},
-		refreshRoster: async (registry, provider, modelId) => {
-			await registry.refreshIfStale(provider);
-			return registry.find(provider, modelId) !== undefined;
 		},
 		observeWrapUp: async lane => {
 			const nowSec = Math.floor(Date.now() / 1000);

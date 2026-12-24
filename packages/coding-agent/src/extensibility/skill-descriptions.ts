@@ -5,11 +5,8 @@ import { type AgentTelemetry, instrumentedCompleteSimple } from "@oh-my-pi/pi-ag
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import {
-	agentDirMode,
-	agentFileMode,
 	getAgentDir,
 	getSkillDescriptionsDbPath,
-	hardenModeSync,
 	isBunTestRuntime,
 	isEexist,
 	logger,
@@ -278,7 +275,7 @@ function adoptLegacyDatabase(legacyPath: string, dbPath: string): void {
 	if (legacyPath === dbPath || fs.existsSync(dbPath) || !fs.existsSync(legacyPath)) return;
 	const staging = `${dbPath}.adopt-${process.pid}`;
 	try {
-		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: agentDirMode() });
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
 		fs.rmSync(staging, { force: true });
 		const legacy = new Database(legacyPath, { readonly: true });
 		try {
@@ -325,7 +322,7 @@ export class SkillDescriptionStore {
 	 * @throws when the directory or database cannot be created.
 	 */
 	static open(dbPath: string = resolveSkillDescriptionsDbPath()): SkillDescriptionStore {
-		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: agentDirMode() });
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
 		// Two connections switching a fresh database to WAL can get SQLITE_BUSY without
 		// invoking the busy handler. Serialize initialization, not subsequent reads/writes.
 		return withFileLockSync(dbPath, () => {
@@ -335,7 +332,7 @@ export class SkillDescriptionStore {
 				db.run("PRAGMA journal_mode=WAL");
 				db.run("PRAGMA synchronous=NORMAL");
 				db.run("CREATE TABLE IF NOT EXISTS skill_descriptions (key TEXT PRIMARY KEY, description TEXT NOT NULL)");
-				hardenModeSync(dbPath, agentFileMode());
+				if (process.platform !== "win32") fs.chmodSync(dbPath, 0o600);
 				return new SkillDescriptionStore(dbPath, db);
 			} catch (error) {
 				db.close();

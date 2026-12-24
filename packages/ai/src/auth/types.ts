@@ -934,8 +934,8 @@ export interface CredentialSource {
 export interface CredentialsApi {
 	/** Read the current credential snapshot generation. */
 	readonly generation: number;
-	/** Subscribe to snapshot changes. An external reload also reports the provider whose rows changed. */
-	onGeneration(listener: (generation: number, externalProvider?: string) => void): () => void;
+	/** Subscribe to credential snapshot generation changes. */
+	onGeneration(listener: (generation: number) => void): () => void;
 	/**
 	 * Subscribe to {@link CredentialDisabledEvent}s. Multiple subscribers are supported and
 	 * each fires for every disable event; subscribers are invoked in registration order with

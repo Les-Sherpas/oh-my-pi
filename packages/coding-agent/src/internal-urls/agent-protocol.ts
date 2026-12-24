@@ -40,7 +40,6 @@ import {
 	cfgTaskPeerMessaging,
 } from "../task/settings";
 import { spawnDenial } from "../task/spawn-policy";
-import { lastAssistantText, yieldSections } from "../task/transcript-progress";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { parseCliThinkingLevel } from "../thinking/levels";
 import type { ToolSession } from "../tools";
@@ -226,6 +225,45 @@ function notFoundError(outputId: string, candidates: Iterable<string>): Error {
 	const suggestions = fuzzyFilter(unique, outputId, id => id).slice(0, MAX_ID_SUGGESTIONS);
 	const hint = suggestions.length > 0 ? `Did you mean: ${suggestions.join(", ")}` : "List agents with history://";
 	return new Error(`Not found: ${outputId}\n${hint}`);
+}
+
+/** One accepted `yield` call recovered from an agent's transcript. */
+interface YieldSection {
+	labels?: string;
+	data: string;
+}
+
+/** Accepted `yield` results in transcript order; error results and aborts are skipped. */
+function yieldSections(messages: readonly AgentMessage[]): YieldSection[] {
+	const sections: YieldSection[] = [];
+	for (const message of messages) {
+		if (message.role !== "toolResult" || message.toolName !== "yield" || message.isError) continue;
+		const details = message.details as { data?: unknown; status?: unknown; type?: unknown } | undefined;
+		if (details?.status !== "success" || details.data === undefined) continue;
+		const labels = Array.isArray(details.type) ? details.type.join(", ") : details.type;
+		let data: string;
+		try {
+			data = JSON.stringify(details.data, null, 2) ?? "null";
+		} catch {
+			data = String(details.data);
+		}
+		sections.push({ labels: typeof labels === "string" && labels ? labels : undefined, data });
+	}
+	return sections;
+}
+
+/** Text of the newest assistant message that has any. */
+function lastAssistantText(messages: readonly AgentMessage[]): string | undefined {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i]!;
+		if (message.role !== "assistant") continue;
+		const text = message.content
+			.flatMap(block => (block.type === "text" ? [block.text] : []))
+			.join("\n")
+			.trim();
+		if (text) return text;
+	}
+	return undefined;
 }
 
 /**

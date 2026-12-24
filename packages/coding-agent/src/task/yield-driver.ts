@@ -13,9 +13,6 @@ import { buildNamedToolChoice } from "../utils/tool-choice";
 
 const MAX_YIELD_RETRIES = 3;
 
-/** Why a run was stopped and driven to one forced final report: its request budget, or its wall-clock cap. */
-export type WrapUpCause = "budget" | "runtime";
-
 /** Consecutive rejected `yield` calls after which a run stops asking: a model that never gets one accepted would loop on paid requests forever. */
 export const MAX_YIELD_TOOL_ERRORS = 6;
 
@@ -58,8 +55,8 @@ export interface YieldReminderLoop {
 	yielded(): boolean;
 	/** The caller's own reason to stop asking, checked before every reminder. */
 	stopped(): boolean;
-	/** A wrap-up stop (request budget or wall-clock cap) collapses the ladder to one forced wrap-up reminder. */
-	wrapUpStop?: { cause(): WrapUpCause | undefined; wait(): Promise<void> };
+	/** A request budget stop collapses the ladder to one forced wrap-up reminder. */
+	budgetStop?: { requested(): boolean; wait(): Promise<void> };
 	/**
 	 * Sends one reminder and waits for its turn. `final` is the last reminder: `options` pin `toolChoice`
 	 * to `yield`, and the ladder arms `session.forcedFinalYield` for `send` and clears it after. A sender
@@ -76,28 +73,26 @@ export async function remindUntilYield(loop: YieldReminderLoop): Promise<void> {
 	const toolChoice = structured ? buildNamedToolChoice("yield", session.model) : "none";
 	let retryCount = 0;
 	while (!loop.yielded() && retryCount < MAX_YIELD_RETRIES && !loop.stopped()) {
-		// A wrap-up stop collapses the ladder to a single forced final yield: wait for the stop's
+		// A budget stop collapses the ladder to a single forced final yield: wait for the stop's
 		// session abort to settle, then prompt once with the wrap-up reminder + named tool choice.
-		const wrapUpCause = loop.wrapUpStop?.cause();
-		const wrapUpStop = wrapUpCause !== undefined;
-		if (!structured && !wrapUpStop) break;
-		if (wrapUpStop) {
+		const budgetStop = loop.budgetStop?.requested() ?? false;
+		if (!structured && !budgetStop) break;
+		if (budgetStop) {
 			retryCount = MAX_YIELD_RETRIES - 1;
-			await loop.wrapUpStop?.wait();
+			await loop.budgetStop?.wait();
 			if (loop.yielded() || loop.stopped()) break;
 		}
 		// A terminal model error (rate-limit cap, auth failure) would meet the same wall again.
 		if (session.getLastAssistantMessage()?.stopReason === "error") break;
 		// A run still open once its loop stopped is a scheduling pause: something can wake it. The
 		// caller waits for the run to end before a reminder counts against it.
-		if (!wrapUpStop && session.isRunActive) break;
+		if (!budgetStop && session.isRunActive) break;
 		retryCount++;
 		const final = retryCount >= MAX_YIELD_RETRIES;
 		const reminder = prompt.render(submitReminderTemplate, {
 			retryCount,
 			maxRetries: MAX_YIELD_RETRIES,
-			wrapUpStop,
-			runtimeStop: wrapUpCause === "runtime",
+			budgetStop,
 			structured,
 			workPool: session.getWorkPoolYieldItems().length > 0,
 		});

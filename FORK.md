@@ -42,7 +42,7 @@ Back to stock: `brew uninstall les-sherpas/tap/omp && brew install can1357/tap/o
 `.github/workflows/fork-check.yml` keeps the Linux TS, source-built native addon and SDK checks and runs the read-only
 `fork-darwin-preflight.yml` alongside them on `macos-15`. It tests the same PR merge SHA as the Linux jobs, with the
 tree's Bun pin and host addon. It requires successful finishes for the synchronized Codex SSE and WebSocket cancellation
-cases and RPC receipt E2E, plus a system-Bash APT receipt acceptance fixture and rejection of a real ad-hoc Mach-O
+cases and an RPC composer-prediction E2E case, plus a system-Bash APT receipt acceptance fixture and rejection of a real ad-hoc Mach-O
 by the fork's signing verifier. A skip is not a pass.
 
 ## GitHub Actions
@@ -88,7 +88,7 @@ and the same pinned upstream comparison commit, never a fresh lookup of the rele
 
 - `linux-preflight` runs the full source TS gate on `ubuntu-latest`. `darwin-preflight` runs the same reusable
   `macos-15` check as PRs. Manual TAG runs of historical releases older than `19.8.11` run their own full macOS TS gate:
-  those sources may predate RPC receipts or the fork's signing verifier, which is reported, not counted as a pass.
+  those sources may predate the fork's signing verifier, in which case preflight checks Apple's requirement directly.
 - After green preflights, Linux builds and packages its binaries and debs while macOS runs the full Darwin TS gate
   (already done for historical tags), verifies the Developer ID Application identity, builds, signs and notarizes.
   Neither build waits for the other. The Darwin build uses the workflow's signing scripts with the release's tree.
@@ -150,8 +150,8 @@ remained separate. These are PR verdicts, not a release dry run.
 Natives: while the stack changes no Rust, a release embeds upstream's published addons
 (`@oh-my-pi/pi-natives-<platform>@<upstream>` from npm, integrity-checked, re-stamped with the fork version).
 Once it changes `crates/`, `Cargo.toml` or `Cargo.lock`, `build-release.ts` builds every addon from the tree with
-bazel (`scripts/bazel-natives.ts <target>`, so the runner needs `bazelisk`) and stamps it the same way. The patch that
-does so today: the shared-group daemon sockets (`OMP_AGENT_DIR_SHARED_GROUP`).
+bazel (`scripts/bazel-natives.ts <target>`, so the runner needs `bazelisk`) and stamps it the same way. The Linux native
+addon still differs from upstream: it bundles `exp2f` for libc compatibility.
 
 ## apt (Linux servers)
 
@@ -190,7 +190,7 @@ check or replace them; release a fresh version through the protected lane.
 
 ## Signing and credentials
 
-omp seals stored logins (provider OAuth, MCP OAuth, named secrets) under a master key in the login Keychain item
+When macOS credential encryption is available, omp seals credentials under a master key in the login Keychain item
 `sh.omp.agent` / `credential-key` (`packages/ai/src/auth/credential-cipher.ts`). That item is bound to the **Team ID and
 designated requirement of the program that created it**: macOS opens it without a prompt only for the same team, and a
 build with no Team ID (ad-hoc, every unsigned build) is refused the vault by omp itself and reads sealed rows as absent.
@@ -220,88 +220,23 @@ installer packages), so no ticket travels with the file: Gatekeeper fetches it o
 quarantined omp runs. A Homebrew install carries no quarantine; a binary downloaded with a browser does, and opens
 without a warning only while the Mac can reach Apple.
 
-The certificate's renewal keeps the team, so it needs no migration; moving to another team does (below).
+## Credential cutover
 
-## Switching from stock
+The fork now uses [upstream credential storage](docs/providers.md#credential-storage): a fresh store uses the OS
+vault only if it answers without prompting. Otherwise the owner-only `agent.db` stores credentials without
+encryption. Existing plaintext stores stay plaintext. Plaintext backups contain live credentials.
 
-The stock item is owned by team `VTLHGQC72S`; the fork can neither read nor overwrite it (macOS blocks on a password
-dialog), but `security` can delete it. `scripts/spare/migrate-credential-key.sh` moves the key without any dialog:
+If your old build used `OMP_CREDENTIAL_KEY_FILE`, or sealed credentials under a different signing team's
+Keychain entry, the new build won't open those rows. Stop processes using that database and keep an owner-only
+backup of `agent.db` (use a SQLite backup), the old binary and, if used, its key file. Do not copy the old key into
+a different vault or delete the existing Keychain entry. Remove `OMP_CREDENTIAL_KEY_FILE` from launchers after
+installing the new build. Re-add the missing provider accounts (`/login`), MCP authorizations (`/mcp reauth <name>`)
+and named secrets (`/secrets`) in the same agent directory. Keep the backup until you have verified the new logins.
 
-```sh
-bash scripts/spare/migrate-credential-key.sh export     # STOCK omp installed: saves its key (0600), backs up agent.db
-brew uninstall can1357/tap/omp && brew install les-sherpas/tap/omp
-omp auth key >/dev/null                                 # a fork build after 19.4.9-spare.5 imports the saved key here
-```
-
-A fork build up to `19.4.9-spare.5` does not import by itself: run `bash scripts/spare/migrate-credential-key.sh import`
-instead of the last line (it checks the fork is signed by a team, not stock's, and swaps the item). Nothing may run omp
-between the export and the import. Rows that already became unreadable need a re-login: `/mcp reauth <name>`, `/login`.
-
-## Switching signing team
-
-Releases up to `19.4.9-spare.5` are signed by `G8B3Z5UKYV` ("Apple Development: Loup Peluso"); later ones by the Les
-Sherpas team. macOS opens the item a `G8B3Z5UKYV` build stored silently only to that team, and nothing widens its access
-without the login password, so only a `G8B3Z5UKYV` build can read the key. Homebrew cannot run one before an upgrade:
-a formula has no pre-upgrade hook, and the sandbox of `install` and `post_install` denies any read of
-`~/Library/Keychains`. The new build therefore takes the key over after the upgrade, on its first vault access, with no
-dialog (`migrateVaultKey` in `packages/ai/src/auth/credential-cipher.ts`):
-
-1. The formula installs the `19.4.9-spare.5` build, unchanged and still signed by `G8B3Z5UKYV`, as
-   `libexec/omp-previous-signing-team` (resource `previous-signing-team`: that release's tap asset, pinned by sha256).
-2. omp reads the item with Keychain dialogs turned off for its process. When only a dialog would open it, omp runs
-   `omp-previous-signing-team auth key` in its own process group (the whole group killed after 30 s, its output no
-   longer awaited, so nothing it started outlasts the timeout), saves the key to `~/.omp/credential-key.migration` (0600,
-   flushed with its directory to the disk, `F_FULLFSYNC`), deletes the item with `security`, stores the key again as
-   itself, checks the vault returns it, then removes the file. A key already saved there that differs from the one the
-   old build reads is stale: it is moved to `credential-key.migration.stale-<time>`, never stored.
-3. With no old build beside it, or one that fails (a stock item it cannot read either), a key that
-   `migrate-credential-key.sh export` saved there is used only when it opens every sealed credential, at least one, in
-   every agent.db that shares the item: the running one's, `~/.omp/agent/agent.db` and each profile's, the XDG data
-   home's (`$XDG_DATA_HOME/omp`, `~/.local/share/omp`) and each profile's there, and every agent.db listed in
-   `~/.omp/credential-key.dbs`, where omp records each one it loads the item's key for (a `PI_CODING_AGENT_DIR`
-   elsewhere). An agent.db that cannot be read counts as one the key does not open. Otherwise the key is refused once:
-   moved to `credential-key.migration.refused-<time>`, the item kept, the reason logged (`Kept the credential master
-   key entry of another signing team`). While a key waits in `credential-key.migration`, omp never creates a new one.
-4. `~/.omp/credential-key.team` then records the team holding the item, and later processes stop at that file. omp
-   writes it whenever the item ends up its own: taken over, absent, or found already readable without a dialog, with or
-   without the old build beside it. It stays absent while the item is still another team's, so a missing file means the
-   key has not moved (or no signed macOS omp has started). A failure is logged (`Could not move the credential master
-   key`, in `~/.omp/logs`) and retried by the next omp; the
-   item is never deleted before the key it holds is known and saved. An old build that fails is recorded in
-   `~/.omp/credential-key.reader-failed` (mode 0600), with this omp's version and the old build's size and time: later
-   starts of the same omp skip it instead of waiting up to 30 s each, and go on as in step 3 without it. A newer omp, a
-   reinstalled old build, or `omp auth key` runs it again. An old build killed by its 30 s timeout (a Keychain still
-   locked at boot) is skipped for a day only, then run again; a record expiring more than a day ahead counts as none.
-   An old build that prints its key as the timer fires is not a timeout: the key is used.
-
-An omp up to `19.4.9-spare.5` records no agent.db: on a Mac upgrading without the tap, add the path of any agent.db
-outside the places listed in step 3 to `~/.omp/credential-key.dbs`, one per line, before the first start.
-
-The upgrade, in order:
-
-```sh
-brew update
-brew upgrade les-sherpas/tap/omp
-omp auth key >/dev/null       # first start: moves the key, and must not ask for a password
-```
-
-If it asks for one, or the log reports the failure, deny the dialog and give omp the key by hand from the old build the
-formula installed, then start omp again:
-
-```sh
-(umask 077 && "$(brew --prefix les-sherpas/tap/omp)/libexec/omp-previous-signing-team" auth key >~/.omp/credential-key.migration)
-omp auth key >/dev/null
-```
-
-A Mac that upgrades without the tap exports first, the `G8B3Z5UKYV` build still installed:
-`bash scripts/spare/migrate-credential-key.sh export`, then the upgrade, then `omp auth key >/dev/null`.
-
-The resource costs every darwin install one more ~300 MB download and keg file. Remove it from `omp.rb.template` once
-every Mac that ran a `G8B3Z5UKYV` build has started a later one (its `~/.omp/credential-key.team` reads `2A799699M5`).
-
-`.github/workflows/fork-key-migration.yml` tests the takeover on a macOS runner with no secret: the stock `v19.4.9`
-build (team `VTLHGQC72S`) stores a sealed login, and this tree, run by the signed `bun` (another team), must read it with
-the stock build in the reader's place and no dialog (`scripts/spare/test-key-migration-macos.sh`).
+If you still have a build that opens the old database and deliberately want plaintext provider credentials, you
+can run that build one last time with its previous key and `OMP_AUTH_ENCRYPT=0` before the switch. It converts the
+auth rows that key opens; it does not migrate named secrets. Use the same `PI_CODING_AGENT_DIR` or named profile as
+before, and protect the plaintext database and all copies. Do not let a launcher override the setting.
 
 ## Syncing with upstream
 

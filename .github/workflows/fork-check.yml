@@ -52,8 +52,8 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           bash scripts/spare/gate.sh rust
 
-  # The tests of the stack's crates/natives changes, on an addon built from this tree. Same nightly-only install as
-  # sdk-rust; the runner image carries cmake and a C toolchain, ninja is added for opusic-sys' bundled Opus.
+  # Exercise the daemon on an addon built from this tree. The runner has cmake and a C toolchain;
+  # ninja is added for opusic-sys' bundled Opus.
   natives:
     runs-on: ubuntu-latest
     timeout-minutes: 45

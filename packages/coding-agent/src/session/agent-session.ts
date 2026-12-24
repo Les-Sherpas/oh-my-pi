@@ -10532,7 +10532,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.scopedModels;
 	}
 
-	/** Replace the cycle scope after resolving it against the current catalog. */
+	/** Replace the Ctrl+P/`/models` cycle scope (post-discovery rebuild; see {@link ModelControls.setScopedModels}). */
 	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>): void {
 		this.#models.setScopedModels(scopedModels);
 	}
@@ -10546,7 +10546,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			await this.#scopedModelsRefresher?.();
 			const current = this.model;
-			if (current) await this.#rebindDiscoveredModel(current);
+			if (current?.provider === "stencil") await this.#rebindDiscoveredModel(current);
 		} catch (error) {
 			logger.warn("Scoped model refresh failed", { error: String(error) });
 		}
@@ -20396,11 +20396,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? { ...current, serviceTiers: [] }
 				: undefined;
 		if (!refreshed) return;
-		const thinkingChanged =
-			refreshed.reasoning !== current.reasoning || !Bun.deepEquals(refreshed.thinking, current.thinking);
 		if (
 			!speedsChanged &&
-			!thinkingChanged &&
 			refreshed.contextWindow === current.contextWindow &&
 			refreshed.input.join() === current.input.join() &&
 			refreshed.pricingStatus === current.pricingStatus
@@ -20408,7 +20405,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		this.agent.setModel(refreshed);
-		if (thinkingChanged) this.setThinkingLevel(this.configuredThinkingLevel());
 		await this.#reconcileModelDependentState();
 		if (this.#isDisposed) return;
 		this.#emit({ type: "model_changed" });

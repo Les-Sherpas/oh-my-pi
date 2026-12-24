@@ -2,13 +2,13 @@
  * Signs the fork's darwin binaries with the fork's Developer ID Application identity, and verifies them before anything
  * ships.
  *
- * Why the team is checked: omp seals stored logins (provider OAuth, MCP OAuth, named secrets) under a master key kept in
+ * Why the team is checked: on macOS, omp can seal stored credentials under a master key kept in
  * the login Keychain (`sh.omp.agent` / `credential-key`, packages/ai/src/auth/credential-cipher.ts). macOS lets read that
  * item only the programs whose designated requirement is in its access list and whose Team ID is in its partition list;
  * omp itself refuses the vault when its signature carries no Team ID (an ad-hoc build, whose hash changes every build,
  * would prompt for the login password on each upgrade). So:
- *   - an ad-hoc or unsigned fork build cannot open any credential: every MCP server goes 401, provider logins vanish;
- *   - a build signed by another team or identifier than the previous one prompts again for Keychain access.
+ *   - an ad-hoc or unsigned build cannot open credentials sealed under the vault key;
+ *   - a different signing identity may not have access to the existing Keychain entry.
  * Every fork release is therefore signed by the team in `APPLE_TEAM_ID` ({@link signingTeamId}, the team notarization
  * submits as) with identifier `omp-<target>`, which keeps the designated requirement identical across releases: the access
  * granted once survives every upgrade. Only a Developer ID Application certificate can be notarized, so no other ships.

@@ -138,8 +138,7 @@ export const predictHelp = {
 } satisfies CommandMetadata;
 
 export const psHelp = {
-	description:
-		"List and control daemon-supervised background processes (logs, stop, kill, restart) and the daemon itself (daemon stop|restart)",
+	description: "List and control daemon-supervised background processes (logs, stop, kill, restart)",
 } satisfies CommandMetadata;
 
 export const readHelp = {

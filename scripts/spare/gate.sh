@@ -5,8 +5,7 @@
 #           hand-written struct literal that misses a new wire field breaks it (E0063).
 #   go      `go build` + `go vet` of the Go RPC SDK (sdk/go/omp-rpc).
 #   python  import (every module) of the Python RPC SDK (sdk/python/omp-rpc).
-#   natives the tests of what the stack changes in crates/natives, on the host addon built from this tree (cargo, the
-#           nightly of rust-toolchain.toml, cmake): upstream's published addon, which `ts` runs on, lacks those changes.
+#   natives exercises the daemon against a host addon built from this tree (cargo, the pinned nightly, cmake).
 # No argument runs every section; arguments run only those (CI runs each in an image that has its toolchain).
 # check:rs stays upstream's; a release whose stack changes crates/ builds its addons from source (build-release.ts).
 set -euo pipefail
@@ -23,14 +22,11 @@ gate_ts() {
     packages/browser-relay/test/panel-rpc-session.test.ts \
     packages/coding-agent/test/rpc-composer-prediction.test.ts \
     packages/coding-agent/test/rpc-composer-prediction-e2e.test.ts \
-    packages/coding-agent/test/rpc-owner-review.test.ts \
-    packages/coding-agent/test/rpc-owner-review-e2e.test.ts \
     packages/coding-agent/test/rpc-client-session-events.test.ts \
     packages/coding-agent/test/rpc-fork.test.ts \
     packages/coding-agent/test/rpc-input-frame.test.ts \
     packages/ai/test/openai-codex-live-steering.test.ts \
     packages/ai/test/openai-codex-stream.test.ts \
-    packages/ai/test/openai-codex-tool-turn-proof.test.ts \
     packages/utils/test/stream.test.ts \
     packages/coding-agent/test/composer-prediction-controller.test.ts \
     packages/coding-agent/test/rpc-wire \
@@ -47,22 +43,15 @@ gate_ts() {
     packages/coding-agent/test/task/executor-soft-budget.test.ts \
     packages/coding-agent/test/task/executor-yield-loop.test.ts \
     packages/coding-agent/test/task/task-guards.test.ts \
-    packages/coding-agent/test/task/spawn-max-runtime.test.ts \
     packages/coding-agent/test/task/structured-subagent.test.ts \
     packages/coding-agent/test/task/restore.test.ts \
     packages/coding-agent/test/tools/wait-structured.test.ts \
     packages/coding-agent/test/tools/proc-service.test.ts \
-    packages/ai/test/credential-key-file.test.ts \
-    packages/ai/test/credential-key-takeover.test.ts \
-    packages/ai/test/credential-key-reader-record.test.ts \
     packages/ai/test/auth-storage-sealed-credentials.test.ts \
     packages/coding-agent/test/secrets-store.test.ts \
-    packages/coding-agent/test/agent-dir-shared-group.test.ts \
     packages/coding-agent/test/oauth-discovery.test.ts \
     packages/coding-agent/test/oauth-flow.test.ts \
-    packages/ai/test/credential-external-reload.test.ts \
     packages/coding-agent/test/daemon/build.test.ts \
-    packages/coding-agent/test/daemon/ps-daemon.test.ts \
     scripts/hermetic-test-env.test.ts \
     packages/ai/test/auth-broker-disabled-credentials.test.ts \
     packages/ai/test/auth-broker-local-providers.test.ts \
@@ -84,7 +73,9 @@ gate_python() {
 
 gate_natives() {
   bun --cwd=packages/natives run build
-  bun scripts/hermetic-test-env.ts bun test packages/coding-agent/test/daemon/shared-group-sockets.test.ts
+  bun scripts/hermetic-test-env.ts bun test \
+    packages/coding-agent/test/daemon/client.test.ts \
+    packages/coding-agent/test/daemon/touch.test.ts
 }
 
 sections=("$@")

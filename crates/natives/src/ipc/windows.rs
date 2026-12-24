@@ -234,7 +234,7 @@ impl Listener {
 
 /// Create the first instance of `endpoint` (see `IpcServer.listen`).
 #[allow(clippy::unused_async, reason = "async on Unix; one shared call shape")]
-pub async fn listen(endpoint: &str, _shared_group: bool) -> Result<(Listener, Bound), IpcError> {
+pub async fn listen(endpoint: &str) -> Result<(Listener, Bound), IpcError> {
 	let security = PipeSecurity::current_user_only()
 		.map_err(|error| IpcError::io(&error, "build pipe security descriptor"))?;
 	let first = security.create_instance(endpoint, true).map_err(|error| {
@@ -250,11 +250,7 @@ pub async fn listen(endpoint: &str, _shared_group: bool) -> Result<(Listener, Bo
 
 /// Dial `endpoint`, waiting out `ERROR_PIPE_BUSY` until `timeout`, then
 /// verify the server process runs as our user.
-pub async fn connect(
-	endpoint: &str,
-	timeout: Duration,
-	_shared_group: bool,
-) -> Result<Stream, IpcError> {
+pub async fn connect(endpoint: &str, timeout: Duration) -> Result<Stream, IpcError> {
 	let deadline = Instant::now() + timeout;
 	let client = loop {
 		match ClientOptions::new().open(endpoint) {

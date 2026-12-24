@@ -8,31 +8,16 @@ class Omp < Formula
   version "{{VERSION}}"
   license "MIT"
 
-  # previous-signing-team: the 19.4.9-spare.5 build, the last one signed by team G8B3Z5UKYV. omp runs it once, on its
-  # first start, to read the credential master key that team's builds stored in the Keychain, which only that team's
-  # builds open without a dialog, then stores the key again as itself (FORK.md, "Switching signing team").
   on_macos do
     on_arm do
       url "{{URL:darwin-arm64}}",
           using: GitHubReleaseAssetDownloadStrategy
       sha256 "{{SHA256:darwin-arm64}}"
-
-      resource "previous-signing-team" do
-        url "https://github.com/Les-Sherpas/homebrew-tap/releases/download/omp-v19.4.9-spare.5/omp-darwin-arm64",
-            using: GitHubReleaseAssetDownloadStrategy
-        sha256 "34980c1688b70e60a95619ec802b55777a85a28b6f71693dd5b703fcad7935a5"
-      end
     end
     on_intel do
       url "{{URL:darwin-x64}}",
           using: GitHubReleaseAssetDownloadStrategy
       sha256 "{{SHA256:darwin-x64}}"
-
-      resource "previous-signing-team" do
-        url "https://github.com/Les-Sherpas/homebrew-tap/releases/download/omp-v19.4.9-spare.5/omp-darwin-x64",
-            using: GitHubReleaseAssetDownloadStrategy
-        sha256 "56c9a0604ed162461b35ae422db69d82aefcbfcb3a5f36e627ed436aa805b4b5"
-      end
     end
   end
 
@@ -55,25 +40,6 @@ class Omp < Formula
     with_env(HOME: buildpath) do
       generate_completions_from_executable(bin/"omp", "completions", shells: [:bash, :zsh, :fish])
     end
-    return unless OS.mac?
-
-    resource("previous-signing-team").stage do
-      libexec.install Dir["omp-*"].first => "omp-previous-signing-team"
-    end
-    (libexec/"omp-previous-signing-team").chmod 0555
-  end
-
-  def caveats
-    return unless OS.mac?
-
-    <<~EOS
-      Releases after 19.4.9-spare.5 are signed by the Les Sherpas team (2A799699M5), earlier ones by G8B3Z5UKYV.
-      On its first start after an upgrade across that line, omp moves its credential master key to the new team
-      by itself, with no dialog. To do it now, run this; it must not ask for a password:
-        omp auth key >/dev/null
-      If it does, see "Switching signing team" in
-        https://github.com/Les-Sherpas/oh-my-pi/blob/les-sherpas/FORK.md
-    EOS
   end
 
   test do

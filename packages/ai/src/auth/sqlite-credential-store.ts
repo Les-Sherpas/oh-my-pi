@@ -12,11 +12,8 @@ import { parseAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/aliba
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { parseOtariCredential } from "@oh-my-pi/pi-catalog/wire/otari";
 import {
-	agentDirMode,
-	agentFileMode,
 	getAgentDbPath,
 	getDbBusyTimeoutMs,
-	hardenModeSync,
 	initializeSqliteSchema,
 	isSqliteBusyError,
 	isSqliteCorruptionError,
@@ -710,14 +707,18 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			.then(s => s.isDirectory())
 			.catch(() => false);
 		if (!dirExists) {
-			await fs.mkdir(dir, { recursive: true, mode: agentDirMode() });
+			await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 		}
 
 		let preservedPath: string | undefined;
 		const store = await openSqliteDatabase(
 			dbPath,
 			async db => {
-				hardenModeSync(dbPath, agentFileMode());
+				try {
+					await fs.chmod(dbPath, 0o600);
+				} catch {
+					// Ignore chmod failures (e.g., Windows)
+				}
 				SqliteAuthCredentialStore.#ensureAuthCredentialRefreshLeasesTable(db);
 				return new SqliteAuthCredentialStore(db);
 			},
@@ -758,7 +759,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					(await credentialVaultAvailable()));
 		}
 		if (!this.#cipher && (encrypt || sealedRows)) {
-			this.#cipher = await loadCredentialCipher({ create: encrypt, dbPath: this.#db.filename });
+			this.#cipher = await loadCredentialCipher({ create: encrypt });
 		}
 		if (this.#cipher && this.#sealedIdentityKeysPending) this.#backfillSealedIdentityKeys();
 		this.#encrypt = encrypt && this.#cipher !== undefined;
@@ -843,7 +844,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 */
 	async rekey(masterKey: Uint8Array): Promise<number> {
 		const next = new CredentialCipher(masterKey);
-		this.#cipher ??= await loadCredentialCipher({ dbPath: this.#db.filename });
+		this.#cipher ??= await loadCredentialCipher();
 		const current = this.#cipher;
 		// A row neither key opens fails here, before the vault changes.
 		this.#openSealedRows(current, next);

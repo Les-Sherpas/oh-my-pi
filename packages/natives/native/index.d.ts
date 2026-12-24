@@ -1245,7 +1245,7 @@ export declare class TextPredictor {
 }
 
 export declare class TouchBroker {
-  static listen(endpoint: string, token: string, onLivenessChange: () => void, sharedGroup?: boolean | undefined | null): Promise<TouchBroker>
+  static listen(endpoint: string, token: string, onLivenessChange: () => void): Promise<TouchBroker>
   get active(): boolean
   stopIfIdle(): boolean
   stopAccepting(): void
@@ -1258,7 +1258,7 @@ export declare class TouchOwner {
    * Connect to a local broker and complete the versioned hello before
    * exposing the session.
    */
-  static connect(endpoint: string, token: string, sharedGroup?: boolean | undefined | null): Promise<TouchOwner>
+  static connect(endpoint: string, token: string): Promise<TouchOwner>
   get closed(): boolean
   /** Reserve one route for a step; the returned opaque ID goes to its writers. */
   open(step: string): Promise<string>
@@ -3774,11 +3774,6 @@ export interface IpcConnectOptions {
   timeoutMs?: number
   /** Max bytes of one received line (lines framing). Default 64 MiB. */
   maxFrameBytes?: number
-  /**
-   * Unix: accept a server run by another uid of our group (see
-   * `IpcListenOptions.sharedGroup`). Default false. Ignored on Windows.
-   */
-  sharedGroup?: boolean
 }
 
 /**
@@ -3804,12 +3799,6 @@ export interface IpcListenOptions {
    * Exceeding closes that connection with reason "EMSGSIZE: …".
    */
   maxFrameBytes?: number
-  /**
-   * Unix: socket `0660` and every peer the group lets connect accepted
-   * (authenticate in-band), for one server shared by the accounts of a
-   * group. Default false: `0600`, peers of our uid only. Ignored on Windows.
-   */
-  sharedGroup?: boolean
 }
 
 /** Shared credential basename policy for host change tracking and jfind. */

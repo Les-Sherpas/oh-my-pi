@@ -1,26 +1,13 @@
-import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { mkdir } from "node:fs/promises";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as path from "node:path";
-import { Effort, type Model } from "@oh-my-pi/pi-ai";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
-import { AUTH_EXPORT_VERSION, type AuthExport } from "@oh-my-pi/pi-coding-agent/commands/auth";
-import { rebuildScopedModels } from "@oh-my-pi/pi-coding-agent/main";
-import {
-	pageRpcEntries,
-	RpcEntriesPageError,
-	type RpcEntriesPage,
-	selectRpcEntries,
-} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
-import { encodeRpcFrame, MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
-import { queryRpcModelPicker, RpcWordPredictor } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
-import { RpcModelPicker } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
+import { selectRpcEntries } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
+import { RpcWordPredictor } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import type { TextPrediction } from "@oh-my-pi/pi-coding-agent/predict/client";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
-import { sonnet, userMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { userMessage } from "./helpers/agent-session-8";
 
 const chain = (count: number): SessionEntry[] =>
 	Array.from({ length: count }, (_, index) => ({
@@ -57,115 +44,6 @@ describe("RPC Pi-compatible get_entries slice", () => {
 
 	test("unknown since fails explicitly", () => {
 		expect(() => selectRpcEntries(chain(1), "e1", "missing")).toThrow("Unknown entries cursor: missing");
-	});
-});
-
-describe("RPC paged get_entries", () => {
-	/** Entries whose serialized form is roughly `bytes` long, so the byte budget is what decides a page. */
-	const sized = (count: number, bytes: number): SessionEntry[] =>
-		Array.from({ length: count }, (_, index) => ({
-			type: "custom",
-			id: `e${index + 1}`,
-			parentId: index === 0 ? null : `e${index}`,
-			timestamp: new Date().toISOString(),
-			customType: "probe",
-			data: `${index + 1}:${"x".repeat(bytes)}`,
-		}));
-	const ids = (page: RpcEntriesPage) => page.entries.map(entry => entry.id);
-
-	test("a window under the budget comes back whole, in append order", () => {
-		const entries = sized(10, 1024);
-		const page = pageRpcEntries(entries, "e10", { limit: 100 });
-		expect(ids(page)).toEqual(entries.map(entry => entry.id));
-		expect(page).toMatchObject({ leafId: "e10", hasMore: false, totalEntries: 10 });
-		expect(page.entryExceedsBudget).toBeUndefined();
-	});
-
-	test("the byte budget stops a page before `limit` does", () => {
-		// Two 400 KiB entries fit neither 768 KiB together nor the limit of 10.
-		const entries = sized(4, 400 * 1024);
-		const first = pageRpcEntries(entries, "e4", { limit: 10 });
-		expect(ids(first)).toEqual(["e4"]);
-		expect(first).toMatchObject({ hasMore: true, totalEntries: 4 });
-
-		const second = pageRpcEntries(entries, "e4", { before: "e4", limit: 10 });
-		expect(ids(second)).toEqual(["e3"]);
-		expect(second).toMatchObject({ hasMore: true, totalEntries: 4 });
-	});
-
-	test("one entry larger than the budget is returned alone and flagged, not dropped", () => {
-		const page = pageRpcEntries(sized(3, 800 * 1024), "e3", { limit: 10 });
-		expect(ids(page)).toEqual(["e3"]);
-		expect(page.entryExceedsBudget).toBe(true);
-		expect(page).toMatchObject({ hasMore: true, totalEntries: 3 });
-	});
-
-	test("walking backward with `before` visits every entry once and ends with hasMore false", () => {
-		const entries = sized(40, 32 * 1024);
-		const pages: RpcEntriesPage[] = [];
-		let before: string | undefined;
-		do {
-			const page = pageRpcEntries(entries, "e40", { before, limit: 256 });
-			const encoded = encodeRpcFrame({
-				id: `page-${pages.length}`,
-				type: "response",
-				command: "get_entries",
-				success: true,
-				data: page,
-			});
-			expect(Buffer.byteLength(encoded, "utf8")).toBeLessThanOrEqual(MAX_RPC_FRAME_BYTES);
-			expect(JSON.parse(encoded).data.entries).toEqual(page.entries);
-			pages.push(page);
-			// The total is the whole window, so every page of the walk reports the same one.
-			expect(page.totalEntries).toBe(entries.length);
-			before = page.entries[0]?.id;
-		} while (pages.at(-1)!.hasMore);
-
-		expect(pages.length).toBeGreaterThan(1);
-		// Pages arrive newest-first, so the oldest page holds the head of append order.
-		const walked = pages.toReversed().flatMap(page => page.entries);
-		expect(walked).toEqual(entries);
-	});
-
-	test("`before` at both ends: the oldest entry yields an empty page, an unknown id fails", () => {
-		const entries = sized(3, 1024);
-		const oldest = pageRpcEntries(entries, "e3", { before: "e1", limit: 10 });
-		expect(oldest).toMatchObject({ entries: [], hasMore: false, totalEntries: 3 });
-
-		const fromNewest = pageRpcEntries(entries, "e3", { before: "e3", limit: 10 });
-		expect(ids(fromNewest)).toEqual(["e1", "e2"]);
-		expect(fromNewest).toMatchObject({ hasMore: false, totalEntries: 3 });
-
-		expect(() => pageRpcEntries(entries, "e3", { before: "missing" })).toThrow("Unknown entries cursor: missing");
-		try {
-			pageRpcEntries(entries, "e3", { before: "missing" });
-			throw new Error("expected a paging failure");
-		} catch (error) {
-			expect(error).toBeInstanceOf(RpcEntriesPageError);
-			expect((error as RpcEntriesPageError).code).toBe("unknown_before");
-		}
-	});
-
-	test("`since` keeps its own contract: a since-only call still returns every later entry", () => {
-		// The browser panel walks forward with `since` alone and appends whatever it gets,
-		// so paging must never withhold the tail of that window behind a `hasMore` it ignores.
-		const page = pageRpcEntries(sized(30, 32 * 1024), "e30", { since: "e1" });
-		expect(ids(page)).toEqual(Array.from({ length: 29 }, (_, index) => `e${index + 2}`));
-		expect(page).toMatchObject({ hasMore: false, totalEntries: 29 });
-
-		expect(() => pageRpcEntries(sized(3, 16), "e3", { since: "missing" })).toThrow("Unknown entries cursor: missing");
-	});
-
-	test("`limit` outside 1..256 is refused with a machine-readable code", () => {
-		for (const limit of [0, -1, 257, 1.5]) {
-			try {
-				pageRpcEntries(chain(3), "e3", { limit });
-				throw new Error(`expected limit ${limit} to be refused`);
-			} catch (error) {
-				expect(error).toBeInstanceOf(RpcEntriesPageError);
-				expect((error as RpcEntriesPageError).code).toBe("invalid_limit");
-			}
-		}
 	});
 });
 
@@ -223,56 +101,6 @@ describe("RPC durable history (persisted SessionManager)", () => {
 	});
 });
 
-describe("RPC model picker scope", () => {
-	const harness = useSessionHarness();
-
-	test("reconciles each RPC scope and active effort after discovery already finished", async () => {
-		const initial: Model = {
-			...sonnet(),
-			thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
-		};
-		const replacement: Model = { ...initial, thinking: { mode: "effort", efforts: [Effort.Low] } };
-		const other = getBundledModel("anthropic", "claude-opus-4-5");
-		if (!other) throw new Error("Missing fallback fixture model");
-		let catalog = [initial, other];
-		spyOn(harness.modelRegistry, "getAvailable").mockImplementation(() => catalog);
-		spyOn(harness.modelRegistry, "find").mockImplementation((provider, id) => {
-			return catalog.find(model => model.provider === provider && model.id === id);
-		});
-		Object.defineProperty(harness.modelRegistry, "availableCatalogRevision", {
-			configurable: true,
-			get: () => catalog,
-		});
-		spyOn(harness.modelRegistry, "refreshIfStale").mockResolvedValue(false);
-		const parsed = parseArgs(["--models", `anthropic/${initial.id}`]);
-		const scopedSession = (level: Effort.High | "auto") => {
-			const { session, settings } = harness.create({
-				model: initial,
-				config: { scopedModels: [{ model: initial }] },
-			});
-			session.setScopedModelsRefresher(async () => {
-				await rebuildScopedModels(session, parsed, session.modelRegistry, settings);
-			});
-			session.setThinkingLevel(level);
-			const picker = new RpcModelPicker(session);
-			return { session, pick: () => queryRpcModelPicker(session, picker, "", 100) };
-		};
-		const fixed = scopedSession(Effort.High);
-		const automatic = scopedSession("auto");
-
-		for (const { pick } of [fixed, automatic]) {
-			expect((await pick()).rows).toMatchObject([{ id: initial.id, thinking: ["auto", "off", "low", "high"] }]);
-		}
-		catalog = [replacement, other];
-		for (const { session, pick } of [fixed, automatic]) {
-			expect((await pick()).rows).toMatchObject([{ id: initial.id, thinking: ["auto", "off", "low"] }]);
-			expect(session.model?.thinking).toEqual(replacement.thinking);
-		}
-		expect(fixed.session.configuredThinkingLevel()).toBe(Effort.Low);
-		expect(automatic.session.configuredThinkingLevel()).toBe("auto");
-	});
-});
-
 type RpcFrame = Record<string, unknown>;
 
 /**
@@ -284,7 +112,6 @@ interface RpcServer {
 	send(frame: object): void;
 	sendRaw(line: string): void;
 	next(): Promise<RpcFrame>;
-	importCredentials(data: AuthExport): Promise<void>;
 	close(): Promise<void>;
 }
 
@@ -293,37 +120,12 @@ interface RpcServer {
  * @param sessionArgs CLI flags choosing the session; defaults to no persisted session.
  * @returns The server handle.
  */
-async function startRpcServer(
-	sessionArgs: string[] = ["--no-session"],
-	discovery?: { preload: string; models: string },
-): Promise<RpcServer> {
+async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise<RpcServer> {
 	const temp = await TempDir.create("rpc-compatible-primitives-");
-	const cliPath = path.join(import.meta.dir, "..", "src", "cli.ts");
-	if (discovery) {
-		await mkdir(temp.join("agent"));
-		await Bun.write(temp.join("agent", "models.yml"), discovery.models);
-	}
-	const preloadArgs = discovery ? ["--preload", discovery.preload] : [];
-	const context = {
-		cwd: temp.path(),
-		env: {
-			PATH: Bun.env.PATH,
-			HOME: temp.join("home"),
-			PI_CODING_AGENT_DIR: temp.join("agent"),
-			XDG_CONFIG_HOME: temp.join("config"),
-			XDG_DATA_HOME: temp.join("data"),
-			XDG_CACHE_HOME: temp.join("cache"),
-			CI: "true",
-			PI_NO_TITLE: "1",
-			// NODE_ENV isolates the credential vault without disabling registry discovery in CLI entrypoints.
-			...(discovery ? { NODE_ENV: "test" } : { PI_TEST_RUNTIME: "1" }),
-		},
-	};
 	const child = Bun.spawn(
 		[
 			process.execPath,
-			...preloadArgs,
-			cliPath,
+			path.join(import.meta.dir, "..", "src", "cli.ts"),
 			"--mode",
 			"rpc",
 			"--no-extensions",
@@ -335,7 +137,24 @@ async function startRpcServer(
 			"--model",
 			"claude-sonnet-4-5",
 		],
-		{ ...context, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+		{
+			cwd: temp.path(),
+			env: {
+				PATH: Bun.env.PATH,
+				HOME: temp.join("home"),
+				PI_CODING_AGENT_DIR: temp.join("agent"),
+				XDG_CONFIG_HOME: temp.join("config"),
+				XDG_DATA_HOME: temp.join("data"),
+				XDG_CACHE_HOME: temp.join("cache"),
+				CI: "true",
+				PI_NO_TITLE: "1",
+				// Test runtime: keeps the child off the OS keychain.
+				PI_TEST_RUNTIME: "1",
+			},
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+		},
 	);
 	const stderr = new Response(child.stderr).text().catch(() => "");
 	const frames = readJsonl<unknown>(child.stdout)[Symbol.asyncIterator]();
@@ -353,16 +172,6 @@ async function startRpcServer(
 				if (isRecord(value) && value.type === "response") return value;
 			}
 		},
-		importCredentials: async data => {
-			const writer = Bun.spawn([process.execPath, ...preloadArgs, cliPath, "auth", "import", "-"], {
-				...context,
-				stdin: new Blob([JSON.stringify(data)]),
-				stdout: "ignore",
-				stderr: "pipe",
-			});
-			const [code, error] = await Promise.all([writer.exited, new Response(writer.stderr).text()]);
-			if (code !== 0) throw new Error(`Writing fixture credentials failed (${code}): ${error}`);
-		},
 		close: async () => {
 			child.kill();
 			await child.exited.catch(() => {});
@@ -370,111 +179,6 @@ async function startRpcServer(
 		},
 	};
 }
-
-test("RPC picks and switches model and effort after another process stores a login", async () => {
-	const provider = "openrouter";
-	const modelId = "fixture/rpc-login-only";
-	let chatCatalogRequested = false;
-	using catalog = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		fetch(request) {
-			const authorization = request.headers.get("authorization");
-			if (authorization !== "Bearer fixture-key" && authorization !== "Bearer fixture-less-effort") {
-				return new Response(null, { status: 401 });
-			}
-			const url = new URL(request.url);
-			if (url.pathname !== "/api/v1/models" || url.search) return Response.json({ data: [] });
-			chatCatalogRequested = true;
-			return Response.json({
-				data: [
-					{
-						id: modelId,
-						name: "RPC login fixture",
-						context_length: 200_000,
-						supported_parameters: ["tools", "reasoning"],
-						reasoning: { supported_efforts: authorization === "Bearer fixture-key" ? ["low", "high"] : ["low"] },
-					},
-				],
-			});
-		},
-	});
-	const baseUrl = new URL("/api/v1", catalog.url).href;
-	await using temp = await TempDir.create("rpc-provider-catalog-");
-	const preload = temp.join("fetch.mjs");
-	await Bun.write(
-		preload,
-		`const fetchLoopback = globalThis.fetch;
-		globalThis.fetch = (input, init) => {
-			const url = new URL(input instanceof Request ? input.url : String(input));
-			if (url.origin !== ${JSON.stringify(catalog.url.origin)}) {
-				return Promise.reject(new Error("RPC fixture blocked non-loopback fetch"));
-			}
-			return fetchLoopback(input, { ...init, redirect: "error" });
-		};`,
-	);
-	const server = await startRpcServer(["--no-session", "--offline", "--api-key", "fixture-initial-key"], {
-		preload,
-		models: `providers:\n  openrouter:\n    baseUrl: ${baseUrl}\n`,
-	});
-	try {
-		const request = (frame: object) => {
-			server.send(frame);
-			return server.next();
-		};
-		const pick = () => request({ type: "get_model_picker", query: `${provider}/${modelId}` });
-		expect(await pick()).toMatchObject({ success: true, data: { rows: [] } });
-		await server.importCredentials({
-			version: AUTH_EXPORT_VERSION,
-			credentials: [{ provider, credential: { type: "api_key", key: "fixture-key", source: "login" } }],
-		});
-		expect(await pick()).toMatchObject({
-			success: true,
-			data: {
-				rows: [
-					expect.objectContaining({
-						provider,
-						id: modelId,
-						name: "RPC login fixture",
-						thinking: ["auto", "off", "low", "high"],
-					}),
-				],
-			},
-		});
-		expect(chatCatalogRequested).toBe(true);
-		expect(await request({ type: "set_model", provider, modelId, thinkingLevel: "high" })).toMatchObject({
-			success: true,
-			data: { provider, id: modelId, baseUrl },
-		});
-		expect(await request({ type: "get_state" })).toMatchObject({
-			success: true,
-			data: { model: { provider, id: modelId }, configuredThinkingLevel: "high" },
-		});
-
-		await server.importCredentials({
-			version: AUTH_EXPORT_VERSION,
-			credentials: [{ provider, credential: { type: "api_key", key: "fixture-less-effort", source: "login" } }],
-		});
-		expect(await pick()).toMatchObject({
-			success: true,
-			data: { rows: [{ provider, id: modelId, thinking: ["auto", "off", "low"] }] },
-		});
-		expect(await request({ type: "get_available_thinking_levels" })).toMatchObject({
-			success: true,
-			data: { levels: ["off", "low"] },
-		});
-		expect(await request({ type: "get_state" })).toMatchObject({
-			success: true,
-			data: {
-				model: { provider, id: modelId },
-				configuredThinkingLevel: "low",
-				thinkingLevels: ["off", "auto", "low"],
-			},
-		});
-	} finally {
-		await server.close();
-	}
-}, 30_000);
 
 describe("RPC local handoff (live server)", () => {
 	test("saves the brief of a persisted session and returns its path without changing the session", async () => {

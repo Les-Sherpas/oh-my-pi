@@ -20,7 +20,6 @@ import type { McpServerTest, McpTestFailure } from "@oh-my-pi/pi-coding-agent/mc
 import type { McpReauthFailure } from "@oh-my-pi/pi-coding-agent/mcp/reauth-outcome";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import type { RpcGoalResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
-import type { RpcEntriesPage } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
 import type { RpcLoopState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-loop";
 import type {
 	LoopConditionConfig,
@@ -305,7 +304,6 @@ export type State = Assert<
 		sessionStatsTokens: Outbound<SessionStats["tokens"], Wire.TokenUsage>;
 		sessionCredits: Outbound<NonNullable<SessionStats["credits"]>, Wire.SessionCredits>;
 		messagesPage: Outbound<RpcMessagesPage, Wire.MessagesPage>;
-		entriesPage: Outbound<RpcEntriesPage, Wire.SessionEntries>;
 		openSession: Outbound<RpcOpenSessionResult, Wire.OpenSessionResult>;
 		abortAndRestoreQueue: Outbound<RpcAbortAndRestoreQueueResult, Wire.AbortAndRestoreQueueResult>;
 		restoredQueuedMessage: Outbound<RestoredQueuedMessage, Wire.RestoredQueuedMessage>;

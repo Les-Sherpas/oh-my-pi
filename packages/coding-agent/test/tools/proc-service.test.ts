@@ -467,14 +467,12 @@ describe("proc:// background jobs", () => {
 			const proc = new ProcProtocolHandler();
 			const rows = (await proc.resolve(parseProc(), { session })).content.split("\n");
 			expect(rows.find(row => row.startsWith(taskId))).toMatch(
-				/ \[task\] running up \S+ — AcpSurface — waiting for model · 90 req · \$18\.40 · ctx 160K\/1M$/,
+				/ \[task\] running up \S+ — AcpSurface — 90 req · \$18\.40 · ctx 160K\/1M$/,
 			);
 			expect(rows.find(row => row.startsWith(bashId))).toMatch(/ \[bash\] running up \S+ — sleep 60$/);
 			const single = await proc.resolve(parseProc(taskId), { session });
 			expect(single.content.split("\n")[0]).toMatch(
-				new RegExp(
-					`^${taskId} \\[task\\] — running — AcpSurface — \\S+ · waiting for model · 90 req · \\$18\\.40 · ctx 160K/1M$`,
-				),
+				new RegExp(`^${taskId} \\[task\\] — running — AcpSurface — \\S+ · 90 req · \\$18\\.40 · ctx 160K/1M$`),
 			);
 		} finally {
 			pending.resolve("done");

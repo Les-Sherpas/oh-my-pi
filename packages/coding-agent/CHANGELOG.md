@@ -2,9 +2,12 @@
 
 ## [Unreleased]
 
-### Added
+### Changed
 
-- Managed RPC clients can request exact-revision GitHub PR reviews and retrieve receipts only after analysis completes.
+- Credentials use the OS vault when available without prompting, with an owner-only local plaintext fallback. File-backed keys and automatic Keychain takeover are gone; see [Credential cutover](../../FORK.md#credential-cutover).
+- The RPC `get_entries` command accepts only the stock `since` cursor. Restart an open session to pick up models made available by a login from another process.
+- The daemon and agent stores are per-user again. `omp ps daemon stop` and `restart` are no longer available.
+- Subagents follow upstream reporting, time limits, and session recovery.
 
 ## [19.8.11] - 2026-12-23
 

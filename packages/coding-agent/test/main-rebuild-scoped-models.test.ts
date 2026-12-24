@@ -226,25 +226,6 @@ describe("rebuilding the scope once more models are available", () => {
 	);
 });
 
-it("rebuilds the scope when discovery replaces the effort ladder under an unchanged model ID", async () => {
-	const settings = Settings.isolated();
-	const parsed = parseArgs(["--models", "prov/a:high"]);
-	const before = {
-		...model("a"),
-		reasoning: true,
-		thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] } as const,
-	};
-	const registry = new FakeRegistry([before]);
-	const session = new FakeSession(await startupScope(["prov/a:high"], registry, settings));
-	expect(session.scopedModels[0]?.thinkingLevel).toBe(Effort.High);
-
-	const after: Model = { ...before, thinking: { mode: "effort", efforts: [Effort.Low] } };
-	registry.available = [after];
-	await rebuildScopedModels(session, parsed, registry, settings);
-	expect(session.scopedModels[0]?.model.thinking).toEqual(after.thinking);
-	expect(session.scopedModels[0]?.thinkingLevel).toBe(Effort.Low);
-});
-
 it("resolveScopedModels refreshes a collapsed all-discovery --models scope before session model selection", async () => {
 	const registry = new FakeRegistry([], () => {
 		registry.available = [model("b")];

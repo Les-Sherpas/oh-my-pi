@@ -21,14 +21,12 @@ import {
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import { resolveSamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
-import { CODEX_BASE_URL } from "@oh-my-pi/pi-catalog/wire/codex";
 import { $env, logger } from "@oh-my-pi/pi-utils";
 import { getCustomApi } from "./api-registry";
 import {
 	type ApiKey,
 	type ApiKeyResolution,
 	createAuthRetryKeyState,
-	NO_AUTH_SENTINEL,
 	isApiKeyResolver,
 	preferAuthRetryError,
 	resolvedApiKeyBearer,
@@ -59,12 +57,10 @@ import type { GoogleVertexOptions } from "./providers/google-vertex";
 import { streamKimi } from "./providers/kimi";
 import type { KiroOptions } from "./providers/kiro/stream";
 import type { OllamaChatOptions } from "./providers/ollama";
-import type { OpenAICodexResponsesOptions } from "./providers/openai-codex-responses";
 import type { OpenAICompletionsOptions } from "./providers/openai-completions";
 import { streamPiNative } from "./providers/pi-native-client";
 import { streamSynthetic } from "./providers/synthetic";
 import {
-	codexAuthoritativeTool,
 	streamAnthropic,
 	streamAntigravityCli,
 	streamAppleFoundationModels,
@@ -95,7 +91,6 @@ import type {
 	SimpleStreamOptions,
 	StreamOptions,
 	ThinkingBudgets,
-	ToolCall,
 	ToolChoice,
 } from "./types";
 import { getHeaderCaseInsensitive, resolveCacheRetention } from "./utils";
@@ -589,46 +584,6 @@ function prepareProviderRequest(model: Model<Api>, options: StreamOptions): Prep
 	const definition = getProviderDefinition(model.provider);
 	const requestModel = definition?.prepareModel?.(model) ?? model;
 	return definition?.prepareRequest?.(requestModel, options) ?? { model: requestModel, options };
-}
-
-/**
- * Complete one direct, full-SSE Codex tool turn without extension hooks, gateway routing, or recovery replay.
- * `call` is supplied only by the native decoder after the same stream positively completes that exact tool item.
- */
-export async function completeNativeCodexToolTurn(
-	model: Model<"openai-codex-responses">,
-	context: Context,
-	options: {
-		apiKey: string;
-		signal: AbortSignal;
-		sessionId: string;
-		maxTokens: number;
-		maxInFlightRequests?: Record<string, number>;
-	},
-): Promise<{ message: AssistantMessage; call?: ToolCall }> {
-	assertProviderEnabled(model.provider);
-	if (model.baseUrl !== CODEX_BASE_URL || !options.apiKey || options.apiKey === NO_AUTH_SENTINEL) {
-		throw new Error("Native Codex tool review requires the official endpoint and an authenticated session.");
-	}
-	let call: ToolCall | undefined;
-	const requestOptions: OpenAICodexResponsesOptions = {
-		apiKey: options.apiKey,
-		signal: options.signal,
-		sessionId: options.sessionId,
-		maxTokens: options.maxTokens,
-		maxInFlightRequests: options.maxInFlightRequests,
-		reasoning: requireSupportedEffort(model, Effort.High),
-		responsesLite: false,
-		codexSseMaxAttempts: 1,
-		[codexAuthoritativeTool]: value => {
-			call = value;
-		},
-	};
-	const message = await withProviderInFlightLimit(model, context, requestOptions, limited =>
-		streamOpenAICodexResponses(model, context, { ...requestOptions, waitForTerminalDrain: limited }),
-	).result();
-	options.signal.throwIfAborted();
-	return { message, call: message.stopReason === "toolUse" ? call : undefined };
 }
 
 function streamDispatch<TApi extends Api>(

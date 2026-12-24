@@ -6,7 +6,7 @@ import {
 	credentialVaultAvailable,
 	loadCredentialCipher,
 } from "@oh-my-pi/pi-ai/auth/credential-cipher";
-import { agentDirMode, agentFileMode, getAgentDbPath, getAgentDir, hardenModeSync, logger } from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, getAgentDir, logger } from "@oh-my-pi/pi-utils";
 import { openSqliteDatabase } from "@oh-my-pi/pi-utils/sqlite";
 import { normalizeSecretId } from "./id";
 
@@ -50,7 +50,7 @@ async function resolveCipher(db: Database, explicit?: CredentialCipher): Promise
 	const hasSealed = db.query("SELECT 1 FROM user_secrets WHERE salt IS NOT NULL LIMIT 1").get() !== null;
 	const encrypt = hasSealed || (await credentialVaultAvailable());
 	if (!encrypt) return undefined;
-	return loadCredentialCipher({ create: true, dbPath: db.filename });
+	return loadCredentialCipher({ create: true });
 }
 
 /**
@@ -74,11 +74,15 @@ export class UserSecretStore {
 
 	static async open(agentDir = getAgentDir(), options: { cipher?: CredentialCipher } = {}): Promise<UserSecretStore> {
 		const dbPath = getAgentDbPath(agentDir);
-		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: agentDirMode() });
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
 		return openSqliteDatabase(
 			dbPath,
 			async db => {
-				hardenModeSync(dbPath, agentFileMode());
+				try {
+					fs.chmodSync(dbPath, 0o600);
+				} catch {
+					// Ignore chmod failures (e.g., Windows)
+				}
 				db.run(SCHEMA);
 				const cipher = await resolveCipher(db, options.cipher);
 				return new UserSecretStore(db, cipher);

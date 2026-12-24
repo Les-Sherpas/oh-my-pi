@@ -223,7 +223,7 @@ class RemoteCredentials
 		this.#remote = remote;
 	}
 
-	onGeneration(listener: (generation: number, externalProvider?: string) => void): () => void {
+	onGeneration(listener: (generation: number) => void): () => void {
 		return remoteUnsubscribe(this.#remote.callSync("credentials.onGeneration", listener));
 	}
 	onDisabled(listener: (event: CredentialDisabledEvent) => void | Promise<void>): () => void {

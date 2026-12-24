@@ -134,10 +134,6 @@ pub struct IpcListenOptions {
 	/// Max bytes of one received line (lines framing). Default 64 MiB.
 	/// Exceeding closes that connection with reason "EMSGSIZE: …".
 	pub max_frame_bytes: Option<u32>,
-	/// Unix: socket `0660` and every peer the group lets connect accepted
-	/// (authenticate in-band), for one server shared by the accounts of a
-	/// group. Default false: `0600`, peers of our uid only. Ignored on Windows.
-	pub shared_group:    Option<bool>,
 }
 
 /// Options for `IpcConnection.connect` / `IpcConnection.connectTcp`.
@@ -151,9 +147,6 @@ pub struct IpcConnectOptions {
 	pub timeout_ms:      Option<u32>,
 	/// Max bytes of one received line (lines framing). Default 64 MiB.
 	pub max_frame_bytes: Option<u32>,
-	/// Unix: accept a server run by another uid of our group (see
-	/// `IpcListenOptions.sharedGroup`). Default false. Ignored on Windows.
-	pub shared_group:    Option<bool>,
 }
 
 /// Platform endpoint for `name` scoped to directory `dir`.
@@ -256,9 +249,8 @@ impl IpcServer {
 		options: IpcListenOptions,
 		on_connection: Function<'_, IpcConnection, UnknownReturnValue>,
 	) -> Result<PromiseRaw<'env, Self>> {
-		let shared_group = options.shared_group.unwrap_or(false);
 		Self::serve(env, &options, &on_connection, async move {
-			let (listener, bound) = platform::listen(&endpoint, shared_group).await?;
+			let (listener, bound) = platform::listen(&endpoint).await?;
 			Ok(Bind { listener: Listener::Local(listener), bound: Some(bound), endpoint, port: None })
 		})
 	}
@@ -460,11 +452,9 @@ impl IpcConnection {
 		let max_frame_bytes = options.max_frame_bytes.unwrap_or(DEFAULT_MAX_FRAME_BYTES) as usize;
 		let timeout =
 			Duration::from_millis(u64::from(options.timeout_ms.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS)));
-		let shared_group = options.shared_group.unwrap_or(false);
 		env.spawn_future_with_callback(
 			async move {
-				let connected =
-					tokio::time::timeout(timeout, platform::connect(&endpoint, timeout, shared_group))
+				let connected = tokio::time::timeout(timeout, platform::connect(&endpoint, timeout))
 					.await
 					.map_err(|_| {
 						IpcError::new(

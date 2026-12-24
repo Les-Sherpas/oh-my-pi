@@ -3896,12 +3896,6 @@ func (v *AvailableSlashCommand) decodeFrom(raw map[string]json.RawMessage) error
 type SessionEntries struct {
 	Entries []map[string]json.RawMessage `json:"entries"`
 	LeafID  *string                      `json:"leafId"`
-	// Older entries of the selected window remain, so another `before` page follows.
-	HasMore *bool `json:"hasMore,omitempty"`
-	// Entries the `since` window holds, whatever `before` trimmed.
-	TotalEntries *int64 `json:"totalEntries,omitempty"`
-	// The newest entry alone exceeds the page byte budget; it is returned alone in its page.
-	EntryExceedsBudget *bool `json:"entryExceedsBudget,omitempty"`
 }
 
 func (v *SessionEntries) UnmarshalJSON(data []byte) error {
@@ -3913,9 +3907,6 @@ func (v *SessionEntries) decodeFrom(raw map[string]json.RawMessage) error {
 	d := fieldDecoder{raw: raw, owner: "SessionEntries"}
 	d.required("entries", &out.Entries)
 	d.nullable("leafId", &out.LeafID)
-	d.optional("hasMore", &out.HasMore)
-	d.optional("totalEntries", &out.TotalEntries)
-	d.optional("entryExceedsBudget", &out.EntryExceedsBudget)
 	if d.err != nil {
 		return d.err
 	}
@@ -5598,8 +5589,6 @@ type ReadyEvent struct {
 	SupportsBashExcludeFromContext *bool `json:"supportsBashExcludeFromContext,omitempty"`
 	// `get_composer_prediction` and `composer_prediction` frames exist; require exactly true before offering next-prompt predictions.
 	SupportsComposerPredictions *bool `json:"supportsComposerPredictions,omitempty"`
-	// Owner-review receipt protocol supported by this host.
-	OwnerReviewReceiptVersion *int64 `json:"ownerReviewReceiptVersion,omitempty"`
 }
 
 func (v *ReadyEvent) UnmarshalJSON(data []byte) error {
@@ -5616,7 +5605,6 @@ func (v *ReadyEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("maxReassembledFrameBytes", &out.MaxReassembledFrameBytes)
 	d.optional("supportsBashExcludeFromContext", &out.SupportsBashExcludeFromContext)
 	d.optional("supportsComposerPredictions", &out.SupportsComposerPredictions)
-	d.optional("ownerReviewReceiptVersion", &out.OwnerReviewReceiptVersion)
 	if d.err != nil {
 		return d.err
 	}
@@ -6404,147 +6392,6 @@ func (v *CommandOutputEvent) decodeFrom(raw map[string]json.RawMessage) error {
 func (v CommandOutputEvent) MarshalJSON() ([]byte, error) {
 	type plain CommandOutputEvent
 	return encodeObject(plain(v), `"type":"command_output"`, nil)
-}
-
-// Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone. On blocking clients, schedule the lookup outside the receive callback so the reader can deliver its reply.
-type OwnerReviewReceiptEvent struct {
-	// Receipt format version. This implementation emits 1.
-	Version      int64                          `json:"version"`
-	RunID        string                         `json:"runId"`
-	SessionID    string                         `json:"sessionId"`
-	Repository   string                         `json:"repository"`
-	PullRequest  int64                          `json:"pullRequest"`
-	Head         string                         `json:"head"`
-	MergeBase    string                         `json:"mergeBase"`
-	Method       OwnerReviewReceiptEventMethod  `json:"method"`
-	StartedAt    string                         `json:"startedAt"`
-	CompletedAt  string                         `json:"completedAt"`
-	Verdict      OwnerReviewReceiptEventVerdict `json:"verdict"`
-	OpenFindings int64                          `json:"openFindings"`
-	Summary      string                         `json:"summary"`
-}
-
-func (v *OwnerReviewReceiptEvent) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "OwnerReviewReceiptEvent", v.decodeFrom)
-}
-
-func (v *OwnerReviewReceiptEvent) decodeFrom(raw map[string]json.RawMessage) error {
-	var out OwnerReviewReceiptEvent
-	d := fieldDecoder{raw: raw, owner: "OwnerReviewReceiptEvent"}
-	d.constant("type", "owner_review_receipt")
-	d.required("version", &out.Version)
-	d.required("runId", &out.RunID)
-	d.required("sessionId", &out.SessionID)
-	d.required("repository", &out.Repository)
-	d.required("pullRequest", &out.PullRequest)
-	d.required("head", &out.Head)
-	d.required("mergeBase", &out.MergeBase)
-	d.required("method", &out.Method)
-	d.required("startedAt", &out.StartedAt)
-	d.required("completedAt", &out.CompletedAt)
-	d.required("verdict", &out.Verdict)
-	d.required("openFindings", &out.OpenFindings)
-	d.required("summary", &out.Summary)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
-func (v OwnerReviewReceiptEvent) MarshalJSON() ([]byte, error) {
-	type plain OwnerReviewReceiptEvent
-	return encodeObject(plain(v), `"type":"owner_review_receipt"`, nil)
-}
-
-type OwnerReviewReceiptEventMethod string
-
-const (
-	OwnerReviewReceiptEventMethodOmpReview   OwnerReviewReceiptEventMethod = "omp-review"
-	OwnerReviewReceiptEventMethodOcrDelegate OwnerReviewReceiptEventMethod = "ocr-delegate"
-)
-
-func (v *OwnerReviewReceiptEventMethod) UnmarshalJSON(data []byte) error {
-	s, err := decodeString(data, "OwnerReviewReceiptEventMethod")
-	if err != nil {
-		return err
-	}
-	switch value := OwnerReviewReceiptEventMethod(s); value {
-	case OwnerReviewReceiptEventMethodOmpReview, OwnerReviewReceiptEventMethodOcrDelegate:
-		*v = value
-		return nil
-	}
-	return unknownValue("OwnerReviewReceiptEventMethod", s)
-}
-
-type OwnerReviewReceiptEventVerdict string
-
-const (
-	OwnerReviewReceiptEventVerdictClean    OwnerReviewReceiptEventVerdict = "clean"
-	OwnerReviewReceiptEventVerdictFindings OwnerReviewReceiptEventVerdict = "findings"
-)
-
-func (v *OwnerReviewReceiptEventVerdict) UnmarshalJSON(data []byte) error {
-	s, err := decodeString(data, "OwnerReviewReceiptEventVerdict")
-	if err != nil {
-		return err
-	}
-	switch value := OwnerReviewReceiptEventVerdict(s); value {
-	case OwnerReviewReceiptEventVerdictClean, OwnerReviewReceiptEventVerdictFindings:
-		*v = value
-		return nil
-	}
-	return unknownValue("OwnerReviewReceiptEventVerdict", s)
-}
-
-// Terminal notice for an admitted run that cannot yield a receipt. Not approval evidence.
-type OwnerReviewFailedEvent struct {
-	Version int64                        `json:"version"`
-	RunID   string                       `json:"runId"`
-	Status  OwnerReviewFailedEventStatus `json:"status"`
-}
-
-func (v *OwnerReviewFailedEvent) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "OwnerReviewFailedEvent", v.decodeFrom)
-}
-
-func (v *OwnerReviewFailedEvent) decodeFrom(raw map[string]json.RawMessage) error {
-	var out OwnerReviewFailedEvent
-	d := fieldDecoder{raw: raw, owner: "OwnerReviewFailedEvent"}
-	d.constant("type", "owner_review_failed")
-	d.required("version", &out.Version)
-	d.required("runId", &out.RunID)
-	d.required("status", &out.Status)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
-func (v OwnerReviewFailedEvent) MarshalJSON() ([]byte, error) {
-	type plain OwnerReviewFailedEvent
-	return encodeObject(plain(v), `"type":"owner_review_failed"`, nil)
-}
-
-type OwnerReviewFailedEventStatus string
-
-const (
-	OwnerReviewFailedEventStatusFailed    OwnerReviewFailedEventStatus = "failed"
-	OwnerReviewFailedEventStatusCancelled OwnerReviewFailedEventStatus = "cancelled"
-)
-
-func (v *OwnerReviewFailedEventStatus) UnmarshalJSON(data []byte) error {
-	s, err := decodeString(data, "OwnerReviewFailedEventStatus")
-	if err != nil {
-		return err
-	}
-	switch value := OwnerReviewFailedEventStatus(s); value {
-	case OwnerReviewFailedEventStatusFailed, OwnerReviewFailedEventStatusCancelled:
-		*v = value
-		return nil
-	}
-	return unknownValue("OwnerReviewFailedEventStatus", s)
 }
 
 // Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`).
@@ -8202,8 +8049,6 @@ func (BtwRecordEvent) isRpcNotification()               {}
 func (ComposerPredictionEvent) isRpcNotification()      {}
 func (McpReauthResultEvent) isRpcNotification()         {}
 func (CommandOutputEvent) isRpcNotification()           {}
-func (OwnerReviewReceiptEvent) isRpcNotification()      {}
-func (OwnerReviewFailedEvent) isRpcNotification()       {}
 func (SessionInfoUpdateEvent) isRpcNotification()       {}
 func (ConfigUpdateEvent) isRpcNotification()            {}
 func (LoopUpdatedEvent) isRpcNotification()             {}
@@ -8302,10 +8147,6 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[McpReauthResultEvent](raw)
 	case "command_output":
 		value, err = decodeVariant[CommandOutputEvent](raw)
-	case "owner_review_receipt":
-		value, err = decodeVariant[OwnerReviewReceiptEvent](raw)
-	case "owner_review_failed":
-		value, err = decodeVariant[OwnerReviewFailedEvent](raw)
 	case "session_info_update":
 		value, err = decodeVariant[SessionInfoUpdateEvent](raw)
 	case "config_update":
@@ -8434,8 +8275,6 @@ func (BtwRecordEvent) isRpcServerFrame()               {}
 func (ComposerPredictionEvent) isRpcServerFrame()      {}
 func (McpReauthResultEvent) isRpcServerFrame()         {}
 func (CommandOutputEvent) isRpcServerFrame()           {}
-func (OwnerReviewReceiptEvent) isRpcServerFrame()      {}
-func (OwnerReviewFailedEvent) isRpcServerFrame()       {}
 func (SessionInfoUpdateEvent) isRpcServerFrame()       {}
 func (ConfigUpdateEvent) isRpcServerFrame()            {}
 func (LoopUpdatedEvent) isRpcServerFrame()             {}
@@ -8544,10 +8383,6 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[McpReauthResultEvent](raw)
 	case "command_output":
 		value, err = decodeVariant[CommandOutputEvent](raw)
-	case "owner_review_receipt":
-		value, err = decodeVariant[OwnerReviewReceiptEvent](raw)
-	case "owner_review_failed":
-		value, err = decodeVariant[OwnerReviewFailedEvent](raw)
 	case "session_info_update":
 		value, err = decodeVariant[SessionInfoUpdateEvent](raw)
 	case "config_update":
@@ -8650,44 +8485,6 @@ func (v *NegotiateProtocolResult) decodeFrom(raw map[string]json.RawMessage) err
 	var out NegotiateProtocolResult
 	d := fieldDecoder{raw: raw, owner: "NegotiateProtocolResult"}
 	d.required("protocolVersion", &out.ProtocolVersion)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
-type OwnerReviewResult struct {
-	RunID string `json:"runId"`
-}
-
-func (v *OwnerReviewResult) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "OwnerReviewResult", v.decodeFrom)
-}
-
-func (v *OwnerReviewResult) decodeFrom(raw map[string]json.RawMessage) error {
-	var out OwnerReviewResult
-	d := fieldDecoder{raw: raw, owner: "OwnerReviewResult"}
-	d.required("runId", &out.RunID)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
-type TakeOwnerReviewReceiptResult struct {
-	Receipt *OwnerReviewReceiptEvent `json:"receipt"`
-}
-
-func (v *TakeOwnerReviewReceiptResult) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "TakeOwnerReviewReceiptResult", v.decodeFrom)
-}
-
-func (v *TakeOwnerReviewReceiptResult) decodeFrom(raw map[string]json.RawMessage) error {
-	var out TakeOwnerReviewReceiptResult
-	d := fieldDecoder{raw: raw, owner: "TakeOwnerReviewReceiptResult"}
-	d.nullable("receipt", &out.Receipt)
 	if d.err != nil {
 		return d.err
 	}
@@ -9467,56 +9264,6 @@ func (c Commands) Prompt(ctx context.Context, p PromptCommand) (PromptAck, error
 	return out, err
 }
 
-// OwnerReviewCommand holds the parameters of "owner_review".
-type OwnerReviewCommand struct {
-	RunID       string                   `json:"runId"`
-	ExpiresAtMs int64                    `json:"expiresAtMs"`
-	Repository  string                   `json:"repository"`
-	PullRequest int64                    `json:"pullRequest"`
-	Head        string                   `json:"head"`
-	MergeBase   string                   `json:"mergeBase"`
-	Method      OwnerReviewCommandMethod `json:"method"`
-}
-
-// OwnerReview sends "owner_review": Start a supervisor-admitted review of a pinned GitHub pull request. `expiresAtMs` is a UTC Unix-millisecond admission deadline, strictly in the future and at most five minutes away. The response is admission, not completion. `omp-review` requires bundled SOL at high effort over native Codex SSE. `ocr-delegate` is reserved and rejected.
-func (c Commands) OwnerReview(ctx context.Context, p OwnerReviewCommand) (OwnerReviewResult, error) {
-	var out OwnerReviewResult
-	err := c.call(ctx, "owner_review", p, 0, &out)
-	return out, err
-}
-
-type OwnerReviewCommandMethod string
-
-const (
-	OwnerReviewCommandMethodOmpReview   OwnerReviewCommandMethod = "omp-review"
-	OwnerReviewCommandMethodOcrDelegate OwnerReviewCommandMethod = "ocr-delegate"
-)
-
-func (v *OwnerReviewCommandMethod) UnmarshalJSON(data []byte) error {
-	s, err := decodeString(data, "OwnerReviewCommandMethod")
-	if err != nil {
-		return err
-	}
-	switch value := OwnerReviewCommandMethod(s); value {
-	case OwnerReviewCommandMethodOmpReview, OwnerReviewCommandMethodOcrDelegate:
-		*v = value
-		return nil
-	}
-	return unknownValue("OwnerReviewCommandMethod", s)
-}
-
-// TakeOwnerReviewReceiptCommand holds the parameters of "take_owner_review_receipt".
-type TakeOwnerReviewReceiptCommand struct {
-	RunID string `json:"runId"`
-}
-
-// TakeOwnerReviewReceipt sends "take_owner_review_receipt": Read a completed review from this child's native memory. Repeated reads return the same receipt while current; unknown, failed and superseded runs return null.
-func (c Commands) TakeOwnerReviewReceipt(ctx context.Context, p TakeOwnerReviewReceiptCommand) (TakeOwnerReviewReceiptResult, error) {
-	var out TakeOwnerReviewReceiptResult
-	err := c.call(ctx, "take_owner_review_receipt", p, 0, &out)
-	return out, err
-}
-
 // SteerCommand holds the parameters of "steer".
 type SteerCommand struct {
 	Message string `json:"message"`
@@ -9704,12 +9451,10 @@ func (c Commands) GetAvailableCommands(ctx context.Context) ([]AvailableSlashCom
 
 // GetEntriesCommand holds the parameters of "get_entries".
 type GetEntriesCommand struct {
-	Since  *string `json:"since,omitempty"`
-	Before *string `json:"before,omitempty"`
-	Limit  *int64  `json:"limit,omitempty"`
+	Since *string `json:"since,omitempty"`
 }
 
-// GetEntries sends "get_entries": Read the append-history; with `since`, only entries strictly after that durable entry id. `limit` or `before` pages it newest-first.
+// GetEntries sends "get_entries": Read the append-history; with `since`, only entries strictly after that durable entry id.
 func (c Commands) GetEntries(ctx context.Context, p GetEntriesCommand) (SessionEntries, error) {
 	var out SessionEntries
 	err := c.call(ctx, "get_entries", p, 0, &out)

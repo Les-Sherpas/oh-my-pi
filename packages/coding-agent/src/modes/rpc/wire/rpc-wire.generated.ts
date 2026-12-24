@@ -920,12 +920,6 @@ export interface AvailableSlashCommand {
 export interface SessionEntries {
 	entries: Record<string, unknown>[];
 	leafId: string | null;
-	/** Older entries of the selected window remain, so another `before` page follows. */
-	hasMore?: boolean;
-	/** Entries the `since` window holds, whatever `before` trimmed. */
-	totalEntries?: number;
-	/** The newest entry alone exceeds the page byte budget; it is returned alone in its page. */
-	entryExceedsBudget?: boolean;
 }
 
 /** Raw session tree roots. */
@@ -1323,8 +1317,6 @@ export interface ReadyEvent {
 	supportsBashExcludeFromContext?: boolean;
 	/** `get_composer_prediction` and `composer_prediction` frames exist; require exactly true before offering next-prompt predictions. */
 	supportsComposerPredictions?: boolean;
-	/** Owner-review receipt protocol supported by this host. */
-	ownerReviewReceiptVersion?: number;
 }
 
 export type PromptStatus = "completed" | "aborted" | "error";
@@ -1506,33 +1498,6 @@ export interface ComposerPredictionEvent {
 export interface CommandOutputEvent {
 	type: "command_output";
 	text: string;
-}
-
-/** Wake from a managed owner review. Verify by reading the same child with `take_owner_review_receipt`; never authorize from this notification alone. On blocking clients, schedule the lookup outside the receive callback so the reader can deliver its reply. */
-export interface OwnerReviewReceiptEvent {
-	type: "owner_review_receipt";
-	/** Receipt format version. This implementation emits 1. */
-	version: number;
-	runId: string;
-	sessionId: string;
-	repository: string;
-	pullRequest: number;
-	head: string;
-	mergeBase: string;
-	method: "omp-review" | "ocr-delegate";
-	startedAt: string;
-	completedAt: string;
-	verdict: "clean" | "findings";
-	openFindings: number;
-	summary: string;
-}
-
-/** Terminal notice for an admitted run that cannot yield a receipt. Not approval evidence. */
-export interface OwnerReviewFailedEvent {
-	type: "owner_review_failed";
-	version: number;
-	runId: string;
-	status: "failed" | "cancelled";
 }
 
 /** Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`). */
@@ -1917,7 +1882,7 @@ export interface McpReauthResultEvent {
 }
 
 /** Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`. */
-export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | McpReauthResultEvent | CommandOutputEvent | OwnerReviewReceiptEvent | OwnerReviewFailedEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent;
+export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | ComposerPredictionEvent | McpReauthResultEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent;
 
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;
@@ -1935,28 +1900,6 @@ export interface PromptParams {
 	/** Images attached to the message. */
 	images?: ImageContent[];
 	streamingBehavior?: StreamingBehavior;
-}
-
-export interface OwnerReviewParams {
-	runId: string;
-	expiresAtMs: number;
-	repository: string;
-	pullRequest: number;
-	head: string;
-	mergeBase: string;
-	method: "omp-review" | "ocr-delegate";
-}
-
-export interface OwnerReviewResult {
-	runId: string;
-}
-
-export interface TakeOwnerReviewReceiptParams {
-	runId: string;
-}
-
-export interface TakeOwnerReviewReceiptResult {
-	receipt: OwnerReviewReceiptEvent | null;
 }
 
 export interface SteerParams {
@@ -2038,8 +1981,6 @@ export interface GetAvailableCommandsResult {
 
 export interface GetEntriesParams {
 	since?: string;
-	before?: string;
-	limit?: number;
 }
 
 export interface SetTodosParams {
@@ -2405,8 +2346,6 @@ export interface McpReauthResult {
 export interface RpcWireCommands {
 	negotiate_protocol: { params: NegotiateProtocolParams; result: NegotiateProtocolResult };
 	prompt: { params: PromptParams; result: PromptAck };
-	owner_review: { params: OwnerReviewParams; result: OwnerReviewResult };
-	take_owner_review_receipt: { params: TakeOwnerReviewReceiptParams; result: TakeOwnerReviewReceiptResult };
 	steer: { params: SteerParams; result: undefined };
 	follow_up: { params: FollowUpParams; result: undefined };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };

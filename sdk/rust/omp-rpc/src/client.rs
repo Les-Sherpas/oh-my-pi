@@ -828,7 +828,6 @@ impl Client {
 				max_reassembled_frame_bytes:        None,
 				supports_bash_exclude_from_context: None,
 				supports_composer_predictions:      None,
-				owner_review_receipt_version:       None,
 			},
 			shared,
 			child,

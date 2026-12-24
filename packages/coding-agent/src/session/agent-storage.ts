@@ -9,13 +9,10 @@ import {
 } from "@oh-my-pi/pi-ai";
 import {
 	AsyncDrain,
-	agentDirMode,
-	agentFileMode,
 	checkpointWal,
 	getAgentDbPath,
 	getDbBusyTimeoutMs,
 	getStatsDbPath,
-	hardenModeSync,
 	initializeSqliteConnection,
 	initializeSqliteSchema,
 	isRecord,
@@ -631,7 +628,7 @@ FROM model_usage_legacy
 	static async open(dbPath: string = getAgentDbPath()): Promise<AgentStorage> {
 		let storage = instances.get(dbPath);
 		if (!storage) {
-			fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: agentDirMode() });
+			fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
 			storage = new AgentStorage(dbPath);
 			instances.set(dbPath, storage);
 			cancelExitCleanup ??= postmortem.register("agent-storage", () => AgentStorage.close(), { exitOnly: true });
@@ -1119,9 +1116,30 @@ ON CONFLICT(model_key) DO UPDATE SET
 		}
 	}
 
-	/** Restricts the agent dir and the db to {@link agentDirMode} and {@link agentFileMode}. */
+	/**
+	 * Restricts the agent dir to 0700 and the db to 0600, touching each only when
+	 * its mode differs. POSIX modes are meaningless on Windows, so it is a no-op there.
+	 */
 	#hardenPermissions(dbPath: string): void {
-		hardenModeSync(path.dirname(dbPath), agentDirMode());
-		hardenModeSync(dbPath, agentFileMode());
+		if (process.platform === "win32") return;
+		const dir = path.dirname(dbPath);
+		AgentStorage.#chmodIfNeeded(dir, 0o700, "AgentStorage failed to chmod agent dir");
+		AgentStorage.#chmodIfNeeded(dbPath, 0o600, "AgentStorage failed to chmod db file");
+	}
+
+	static #chmodIfNeeded(target: string, mode: number, failureMessage: string): void {
+		let current: number;
+		try {
+			current = fs.statSync(target).mode & 0o777;
+		} catch {
+			// Missing target (e.g. db not yet materialized): nothing to harden.
+			return;
+		}
+		if (current === mode) return;
+		try {
+			fs.chmodSync(target, mode);
+		} catch (error) {
+			logger.warn(failureMessage, { path: target, error: String(error) });
+		}
 	}
 }

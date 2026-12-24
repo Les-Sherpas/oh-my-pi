@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, type Mock, setSystemTime, vi } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
@@ -11,18 +11,10 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import {
-	recordSessionActivation,
-	SESSION_EXIT_CUSTOM_TYPE,
-	type SessionExitData,
-} from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
-import {
-	recoverSubagents as recoverResumed,
-	restoreSession,
-	type SubagentRecovery,
-} from "@oh-my-pi/pi-coding-agent/task/restore";
+import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { taskResult } from "../helpers/Ucodingagen10";
@@ -173,7 +165,7 @@ describe("restoreSession (omp --restore)", () => {
 
 		const outcome = await restoreSession(session);
 
-		expect(outcome).toEqual({ turn: true, subagents: ["Cut"], lost: [] });
+		expect(outcome).toEqual({ turn: true, subagents: ["Cut"] });
 		expect(followUp).toHaveBeenCalledTimes(1);
 		expect(followUp.mock.calls[0]![0]).toMatchObject({
 			id: "Cut",
@@ -395,177 +387,6 @@ describe("restoreSession (omp --restore)", () => {
 			restoreInterruptedTurn: async () => true,
 		} as unknown as AgentSession;
 
-		expect(await restoreSession(session)).toEqual({ turn: true, subagents: [], lost: [] });
-	});
-});
-
-describe("recoverSubagents (a resumed session after its process was stopped)", () => {
-	let tempDir: TempDir | undefined;
-	let manager: AsyncJobManager | undefined;
-	let resumed: SessionManager | undefined;
-
-	afterEach(async () => {
-		setSystemTime();
-		vi.restoreAllMocks();
-		AgentRegistry.global().unregister("Tuna");
-		await manager?.dispose({ timeoutMs: 1000 });
-		manager = undefined;
-		await resumed?.close();
-		resumed = undefined;
-		tempDir?.removeSync();
-		tempDir = undefined;
-	});
-
-	const sigterm = (at: string): SessionExitData => ({ reason: "sigterm", kind: "signal", recordedAt: at });
-
-	/**
-	 * The overlord restart: the parent spawned reviewer `Tuna`, ended its own turn and sat idle while
-	 * `Tuna` kept working (one yielded finding, then a grep whose result it never answered); SIGTERM
-	 * then stopped both, and the host resumed the parent with `--resume`, a new activation.
-	 */
-	async function stopMidReview(isolated: boolean): Promise<void> {
-		tempDir = TempDir.createSync("pi-resume-lost-child-");
-		const cwd = tempDir.path();
-		setSystemTime(new Date("2026-12-13T11:48:44Z"));
-		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		recordSessionActivation(main);
-		main.appendMessage({ role: "user", content: "review PR #68", timestamp: Date.now() });
-		const mainFile = main.getSessionFile();
-		if (!mainFile) throw new Error("Expected a persisted session file");
-
-		setSystemTime(new Date("2026-12-13T17:37:53Z"));
-		const file = path.join(mainFile.slice(0, -6), "Tuna.jsonl");
-		const child = await SessionManager.open(file, undefined, undefined, {
-			initialCwd: cwd,
-			parentSession: mainFile,
-			suppressBreadcrumb: true,
-		});
-		child.appendSessionInit({
-			systemPrompt: ["reviewer prompt"],
-			task: "Review PR #68",
-			tools: ["bash", "yield"],
-			agent: "reviewer",
-			parentToolCallId: "call_spawn",
-			isolated,
-		});
-		child.appendMessage({ role: "user", content: "Review PR #68", timestamp: Date.now() });
-		child.appendMessage(
-			assistant({
-				content: [{ type: "toolCall", id: "call_y", name: "yield", arguments: {} }],
-				stopReason: "toolUse",
-			}),
-		);
-		child.appendMessage({
-			role: "toolResult",
-			toolCallId: "call_y",
-			toolName: "yield",
-			content: [{ type: "text", text: "recorded" }],
-			details: { status: "success", type: ["findings"], data: { finding: "reload drops HISTORY" } },
-			isError: false,
-			timestamp: Date.now(),
-		});
-		setSystemTime(new Date("2026-12-13T18:31:31Z"));
-		child.appendMessage(
-			assistant({
-				content: [
-					{ type: "text", text: "Checking whether reload re-reads the history fold." },
-					{ type: "toolCall", id: "call_g", name: "bash", arguments: { command: "grep -rn reload web/src" } },
-				],
-				stopReason: "toolUse",
-			}),
-		);
-		child.appendMessage({
-			role: "toolResult",
-			toolCallId: "call_g",
-			toolName: "bash",
-			content: [{ type: "text", text: "web/src/reload.ts:12" }],
-			isError: false,
-			timestamp: Date.now(),
-		});
-
-		setSystemTime(new Date("2026-12-13T18:31:02Z"));
-		main.appendMessage(assistant({ content: [{ type: "text", text: "Recording the verdict." }] }));
-		setSystemTime(new Date("2026-12-13T18:31:48Z"));
-		child.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, sigterm("2026-12-13T18:31:48.979Z"));
-		await child.close();
-		main.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, sigterm("2026-12-13T18:31:48.980Z"));
-		await main.ensureOnDisk();
-		await main.close();
-
-		setSystemTime(new Date("2026-12-13T18:32:11Z"));
-		resumed = await SessionManager.open(mainFile);
-		recordSessionActivation(resumed);
-		setSystemTime();
-	}
-
-	async function resume(): Promise<{
-		outcome: SubagentRecovery;
-		delivered: Map<string, string>;
-		restoreTurn: Mock<() => Promise<boolean>>;
-	}> {
-		manager = new AsyncJobManager({});
-		const delivered = new Map<string, string>();
-		manager.registerDeliverySink(MAIN_AGENT_ID, (jobId, text) => {
-			delivered.set(jobId, text);
-		});
-		const restoreTurn = vi.fn(async () => true);
-		const session = {
-			sessionManager: resumed,
-			asyncJobManager: manager,
-			settings: Settings.isolated(),
-			restoreInterruptedTurn: restoreTurn,
-		} as unknown as AgentSession;
-		const outcome = await recoverResumed(session);
-		await manager.getJob("Tuna")?.promise.catch(() => undefined);
-		await manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });
-		return { outcome, delivered, restoreTurn };
-	}
-
-	it("revives a child cut off mid-turn as its idle parent's job and delivers its answer", async () => {
-		await stopMidReview(false);
-		const followUp = vi
-			.spyOn(executorModule, "runSubagentFollowUpTurn")
-			.mockResolvedValue(
-				taskResult("Tuna", "reviewer", { agentSource: "user", task: "Review PR #68", output: "verdict: approve" }),
-			);
-
-		const { outcome, delivered, restoreTurn } = await resume();
-
-		expect(outcome).toEqual({ subagents: ["Tuna"], lost: [] });
-		expect(followUp).toHaveBeenCalledTimes(1);
-		expect(followUp.mock.calls[0]![0]).toMatchObject({ id: "Tuna", restore: true, message: "Review PR #68" });
-		expect(restoreTurn).not.toHaveBeenCalled();
-		expect([...delivered.keys()]).toEqual(["Tuna"]);
-		expect(delivered.get("Tuna")).toContain("verdict: approve");
-	});
-
-	it("reports a child that cannot be revived to its parent as a failed task with what it had produced", async () => {
-		await stopMidReview(true);
-		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn");
-
-		const { outcome, delivered } = await resume();
-
-		expect(outcome).toEqual({ subagents: [], lost: ["Tuna"] });
-		expect(followUp).not.toHaveBeenCalled();
-		expect(manager?.getJob("Tuna")?.status).toBe("failed");
-		const report = delivered.get("Tuna") ?? "";
-		expect(report).toContain('status="failed');
-		expect(report).toContain("isolated worktree");
-		expect(report).toContain("2 requests");
-		expect(report).toContain("reload drops HISTORY");
-		expect(report).toContain("Checking whether reload re-reads the history fold.");
-	});
-
-	it("reports a child whose revival fails with what it had produced, not only the error", async () => {
-		await stopMidReview(false);
-		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockRejectedValue(new Error("model unavailable"));
-
-		const { outcome, delivered } = await resume();
-
-		expect(outcome).toEqual({ subagents: ["Tuna"], lost: [] });
-		const report = delivered.get("Tuna") ?? "";
-		expect(report).toContain("its revival failed: model unavailable");
-		expect(report).toContain("reload drops HISTORY");
-		expect(report).toContain("Checking whether reload re-reads the history fold.");
+		expect(await restoreSession(session)).toEqual({ turn: true, subagents: [] });
 	});
 });

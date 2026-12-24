@@ -43,19 +43,6 @@ function hangingSession(hooks: FakeSessionHooks = {}): FakeSession {
 	});
 }
 
-/** A session whose every prompt hangs until the next abort; `onAbort` gets the abort's 1-based ordinal. */
-function stalledSession(onAbort?: (fake: FakeSession, ordinal: number) => unknown): FakeSession {
-	let hang = Promise.withResolvers<void>();
-	return fakeSession({
-		onPrompt: () => hang.promise,
-		onAbort: async fake => {
-			await onAbort?.(fake, fake.aborts);
-			hang.resolve();
-			hang = Promise.withResolvers<void>();
-		},
-	});
-}
-
 function run(settings: Record<string, number>, fake: FakeSession, overrides = {}) {
 	mockCreateAgentSession(fake.session);
 	return runSubprocess(executorOptions({ settings: Settings.isolated(settings), ...overrides }));
@@ -67,49 +54,15 @@ describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 		AgentRegistry.resetGlobalForTests();
 	});
 
-	it("stops a running subagent at the limit and returns its forced final report", async () => {
-		let abortsAtReminder: number | undefined;
-		const fake = hangingSession({
-			onPrompt: (handle, index) => {
-				if (index !== 2) return;
-				abortsAtReminder = handle.aborts;
-				handle.emit(yieldEnd({ report: "partial findings" }, { id: "tool-forced-yield" }));
-			},
-		});
-
-		const result = await run({ "task.maxRuntimeMs": 50 }, fake, { outputSchema: {} });
-
-		expect(abortsAtReminder).toBe(1);
-		expect(fake.prompts).toHaveLength(2);
-		expect(fake.prompts[1]?.text).toContain("Runtime limit reached");
-		expect(fake.prompts[1]?.options).toMatchObject({ synthetic: true });
-		expect(result).toMatchObject({ aborted: false, exitCode: 0 });
-		expect(result.abortReason).toBeUndefined();
-		expect(JSON.parse(result.output)).toEqual({ report: "partial findings" });
-	});
-
-	it("fails with a runtime-limit reason when the forced report never comes", async () => {
+	it("aborts a stalled subagent and surfaces a runtime-limit reason", async () => {
 		const fake = hangingSession();
 
-		const result = await run({ "task.maxRuntimeMs": 50 }, fake, { outputSchema: {} });
+		const result = await run({ "task.maxRuntimeMs": 50 }, fake);
 
-		expect(fake.prompts).toHaveLength(2);
 		expect(result).toMatchObject({ aborted: true, exitCode: 1 });
-		expect(result.abortReason).toBe(
-			"Subagent runtime limit exceeded (maxRuntimeMs=50) — agent did not report when force-stopped",
-		);
-	});
-
-	it("hard-aborts when the forced report turn itself hangs past the grace", async () => {
-		const fake = stalledSession();
-
-		const result = await run({ "task.maxRuntimeMs": 40 }, fake, { outputSchema: {} });
-
-		// One abort stops the free-running turn, the second ends the hung report turn.
-		expect(fake.aborts).toBeGreaterThanOrEqual(2);
-		expect(fake.prompts).toHaveLength(2);
-		expect(result).toMatchObject({ aborted: true, exitCode: 1 });
-		expect(result.abortReason).toContain("runtime limit exceeded (maxRuntimeMs=40)");
+		expect(result.abortReason).toContain("runtime limit exceeded");
+		expect(result.abortReason).toContain("task.maxRuntimeMs=50");
+		expect(fake.aborts).toBeGreaterThanOrEqual(1);
 	});
 
 	it("does not abort early when the runtime budget is unlimited", async () => {
@@ -131,7 +84,7 @@ describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 		const result = await runSubprocess(executorOptions({ settings: Settings.isolated({ "task.maxRuntimeMs": 30 }) }));
 
 		expect(result).toMatchObject({ aborted: true, exitCode: 1 });
-		expect(result.abortReason).toBe("Subagent runtime limit exceeded (maxRuntimeMs=30)");
+		expect(result.abortReason).toContain("task.maxRuntimeMs=30");
 		expect(fake.prompts).toHaveLength(0);
 	});
 
@@ -191,13 +144,10 @@ describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 	});
 
 	it("a late successful yield does not flip a timed-out run to success", async () => {
-		// The forced report turn hangs; the subagent emits a successful `yield` only while the
-		// executor tears it down after the grace's hard abort.
-		const fake = stalledSession((handle, ordinal) => {
-			if (ordinal === 2) handle.emit(yieldEnd({ lateButLanded: true }));
-		});
+		// A hung subagent emits a successful `yield` while the executor tears it down after the timer abort.
+		const fake = hangingSession({ onAbort: handle => handle.emit(yieldEnd({ lateButLanded: true })) });
 
-		const result = await run({ "task.maxRuntimeMs": 30 }, fake, { outputSchema: {} });
+		const result = await run({ "task.maxRuntimeMs": 30 }, fake);
 
 		expect(fake.aborts).toBeGreaterThanOrEqual(1);
 		expect(result).toMatchObject({ aborted: true, exitCode: 1 });
@@ -218,7 +168,7 @@ describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 			},
 		});
 
-		const result = await run({ "task.softRequestBudget": 2 }, fake);
+		const result = await run({ "task.softRequestBudget": 1 }, fake);
 
 		expect(abortsBeforeYieldEnd).toBe(0);
 		expect(result).toMatchObject({ aborted: false, exitCode: 0, requests: 2 });
@@ -248,10 +198,10 @@ describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 			},
 		});
 
-		const result = await run({ "task.softRequestBudget": 2 }, fake);
+		const result = await run({ "task.softRequestBudget": 1 }, fake);
 
 		// The rejected yield is suppressed only while it is validating (#5006): no abort before its
-		// execution end. Once it errors the run has reached its budget of 2, so the deferred
+		// execution end. Once it errors the run is 2 requests into a budget of 1, so the deferred
 		// budget check stops the turn and the reminder collects a valid yield.
 		expect(abortsBeforeYieldEnd).toEqual([0, 1]);
 		expect(fake.prompts[1]?.options?.synthetic).toBe(true);
@@ -290,7 +240,7 @@ describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 			},
 		});
 
-		const result = await run({ "task.softRequestBudget": 2 }, fake);
+		const result = await run({ "task.softRequestBudget": 1 }, fake);
 
 		expect(abortsBeforeYieldEnd).toBe(0);
 		expect(abortsAfterFollowingTurn).toBe(1);

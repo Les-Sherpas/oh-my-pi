@@ -197,7 +197,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"credentials.onGeneration": (storage, listener) =>
 			trackWorkerSubscription(
 				state.subscriptions,
-				storage.credentials.onGeneration((generation, provider) => settleQuietly(listener(generation, provider))),
+				storage.credentials.onGeneration(generation => settleQuietly(listener(generation))),
 			),
 		"credentials.onDisabled": (storage, listener) =>
 			trackWorkerSubscription(state.subscriptions, storage.credentials.onDisabled(listener)),
@@ -401,7 +401,7 @@ function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, Model
 		refreshInBackground: (registry, strategy) => registry.refreshInBackground(strategy),
 		isBackgroundRefreshPending: registry => registry.isBackgroundRefreshPending(),
 		awaitBackgroundRefresh: registry => registry.awaitBackgroundRefresh(),
-		refreshIfStale: (registry, provider) => registry.refreshIfStale(provider),
+		refreshIfStale: registry => registry.refreshIfStale(),
 		awaitInitialBackgroundRefresh: (registry, signal) => registry.awaitInitialBackgroundRefresh(signal),
 	};
 }

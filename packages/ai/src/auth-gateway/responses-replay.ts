@@ -1,14 +1,7 @@
 import type { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import {
-	agentDirMode,
-	agentFileMode,
-	getAgentCacheDir,
-	hardenModeSync,
-	openSqliteDatabaseSync,
-	stableStringifyJson,
-} from "@oh-my-pi/pi-utils";
+import { getAgentCacheDir, logger, openSqliteDatabaseSync, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import { isSameModelTurn } from "../providers/transform-messages";
 import type { AssistantMessage, Model } from "../types";
 import { createOpenAIResponsesHistoryPayload } from "../utils";
@@ -65,10 +58,16 @@ export class CodexResponsesReplayStore {
 	#open(): Database {
 		if (this.#db) return this.#db;
 		const dir = path.join(getAgentCacheDir(), "codex-responses-replay");
-		fs.mkdirSync(dir, { recursive: true, mode: agentDirMode() });
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 		const file = path.join(dir, "issued.db");
 		return (this.#db = openSqliteDatabaseSync(file, db => {
-			hardenModeSync(file, agentFileMode());
+			if (process.platform !== "win32") {
+				try {
+					if ((fs.statSync(file).mode & 0o777) !== 0o600) fs.chmodSync(file, 0o600);
+				} catch (error) {
+					logger.warn("Failed to harden permissions", { path: file, mode: "600", error: String(error) });
+				}
+			}
 			db.run("CREATE TABLE IF NOT EXISTS issued (digest TEXT NOT NULL UNIQUE)");
 			return db;
 		}));
